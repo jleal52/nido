@@ -2534,13 +2534,24 @@ impl AppState {
             let others = self.group.others();
             let mut learned = false;
             for m in &others {
-                let r = crate::voice_memory::sync_with(&self.voice_memory, |params| async move {
-                    self.peer_member(m, crate::voice_memory::SYNC_METHOD, params)
-                        .await
-                        .map_err(|(_, e)| e)
+                // El código del error del otro equipo (0: no vino de él, sino de lo que contestó).
+                let code = std::sync::atomic::AtomicU16::new(0);
+                let r = crate::voice_memory::sync_with(&self.voice_memory, |params| {
+                    let code = &code;
+                    async move {
+                        self.peer_member(m, crate::voice_memory::SYNC_METHOD, params)
+                            .await
+                            .map_err(|(c, e)| {
+                                code.store(c, std::sync::atomic::Ordering::Relaxed);
+                                e
+                            })
+                    }
                 })
                 .await;
-                learned |= r.unwrap_or(false);
+                match r {
+                    Ok(l) => learned |= l,
+                    Err(e) => memory_sync_failed(&m.name, code.into_inner(), &e),
+                }
             }
             if !learned || others.len() < 2 {
                 break;
@@ -2666,6 +2677,25 @@ fn spawn_group(state: Arc<AppState>) {
             }
         }
     });
+}
+
+/// Un equipo con el que no se pudo juntar la memoria de la voz. Que no conteste (apagado, sin
+/// conexión: 502) o no conozca la copia (un nido de antes: 400, 404 o 501) es normal y no se
+/// apunta: ya se juntará. Lo demás (un error suyo al leer o guardar, una respuesta que no se
+/// entiende) sí, como mucho una vez cada hora.
+fn memory_sync_failed(name: &str, code: u16, e: &str) {
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if matches!(code, 400 | 404 | 501 | 502) {
+        return;
+    }
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+        return;
+    }
+    *said = Some(std::time::Instant::now());
+    eprintln!("nido: no se pudo juntar la memoria de la voz con {name}: {e}");
 }
 
 /// La memoria de la voz, en todos los equipos del grupo: se junta con la de los demás con cada
