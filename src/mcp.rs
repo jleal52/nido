@@ -720,7 +720,9 @@ instructions.
 
 `answer` and `close` only work on sessions this session opened with `open`. `answer` never \
 answers Claude's question of whether to trust a folder: only the user can, and nido tells them. \
-`alert` notifies the user on their phone: use it when the user asked to be notified of something.
+`alert` notifies the user on their phone: use it when the user asked to be notified of something. \
+Its urgency is urgent only for a serious incident that needs the user right away (an outage, data \
+loss, a security problem) or when the user asked for it, and low for something merely informative.
 
 `start` and `stop` work on any Claude session of the group: `stop` keeps its conversation and \
 `start` resumes it. Don't stop a session that is working unless the user asked to.
@@ -1435,6 +1437,9 @@ mod tests {
         ] {
             assert!(about.contains(want), "{want}: {about}");
         }
+        // Y las instrucciones del MCP lo dicen también.
+        assert!(INSTRUCTIONS.contains("urgent only for a serious incident"));
+        assert!(INSTRUCTIONS.contains("low for something merely informative"));
 
         let r = call(&mut st, "alert", json!({"text": "x", "urgency": "alta"}));
         assert_eq!(r["isError"], true);

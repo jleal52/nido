@@ -160,7 +160,14 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   trabajando, tiene una pregunta pendiente o tiene subagentes u órdenes en segundo plano, salvo con
   `force`; una sesión no se para a sí misma.
 - `alert`: un aviso a tu móvil (y una 🔔 en `nido ls` y en las apps), para cuando pediste que te
-  avisaran de algo.
+  avisaran de algo. Admite una urgencia (`urgency`) opcional: `low` (algo que solo informa: llega
+  en silencio), `normal` (sin ella) o `urgent` (una incidencia grave que te necesita ya, o cuando
+  lo pediste así). Una urgente sale al momento, fuera del límite de un aviso cada 30 segundos por
+  sesión, con «⚠️» delante del título; suena aunque hayas puesto en pausa los avisos de la app y
+  puede pasar el No molestar o la Concentración si lo permites (en iOS es *time-sensitive*; en
+  Android va por el canal «Urgentes»). Como mucho una urgente por minuto y sesión: las demás van
+  como normales. La urgencia va dentro del aviso cifrado: el hub no la ve, y una app antigua
+  trata todas las alertas como normales.
 - `secret`: te pide un token o una contraseña sin que pase por la conversación (ver
   [Secretos, textos y ficheros](#secretos-textos-y-ficheros)).
 - `clipboard`: un texto para que lo copies (un recuadro con un botón Copiar en la web y la app),
