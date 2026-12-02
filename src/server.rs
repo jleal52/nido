@@ -578,6 +578,20 @@ fn push_text(name: &str, host: &str, h: &Held) -> (String, String) {
     (format!("{icon} {name} ({host})"), body)
 }
 
+/// La clave de colapso de un aviso: agrupa en la pantalla de bloqueo los de la misma sesión (el
+/// siguiente sustituye al anterior), sin decirle al hub cuál es. Una urgente lleva otra (el hash
+/// de `session!`): así el siguiente aviso de la sesión no la sustituye.
+fn collapse_key(session: &str, urgency: Urgency) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if urgency == Urgency::Urgent {
+        format!("{session}!").hash(&mut h);
+    } else {
+        session.hash(&mut h);
+    }
+    format!("{:x}", h.finish())
+}
+
 /// El texto de una alerta, sin caracteres de control (salvo saltos de línea y tabuladores: ni
 /// secuencias de escape, que pintarían en la terminal de `nido alerts`), sin espacios alrededor y
 /// recortado. `None` si queda vacío.
@@ -2004,13 +2018,7 @@ impl AppState {
         if urgency != Urgency::Normal {
             content["urgency"] = serde_json::json!(urgency);
         }
-        // Agrupa en la pantalla de bloqueo los de la misma sesión, sin decirle al hub cuál es.
-        let collapse = format!("{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            session.hash(&mut h);
-            h.finish()
-        });
+        let collapse = collapse_key(session, urgency);
         let mut failed = Vec::new();
         for p in phones {
             let (Some(handle), Some(e)) = (p.handle.as_deref(), hub::seal(&p.push_key, &content))
@@ -8728,6 +8736,34 @@ mod tests {
             assert!(failed.is_empty(), "{failed:?}");
             assert_eq!(next_push(&mut rec, &phone).await, want, "{urgency:?}");
         }
+    }
+
+    /// Una urgente lleva su propia clave de colapso: el siguiente aviso de la sesión no la
+    /// sustituye en el teléfono. Las demás, la de la sesión.
+    #[tokio::test]
+    async fn an_urgent_push_has_its_own_collapse_key() {
+        assert_eq!(
+            collapse_key("s1", Urgency::Low),
+            collapse_key("s1", Urgency::Normal)
+        );
+        assert_ne!(
+            collapse_key("s1", Urgency::Urgent),
+            collapse_key("s1", Urgency::Normal)
+        );
+        assert_ne!(
+            collapse_key("s1", Urgency::Normal),
+            collapse_key("s2", Urgency::Normal)
+        );
+        // La que llega al hub.
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _, mut rec, _) = pushing_state(tmp.path()).await;
+        let mut keys = Vec::new();
+        for urgency in [Urgency::Normal, Urgency::Urgent] {
+            st.push_all("t", "b", "s1", 0, urgency).await;
+            keys.push(rec.next("push").await["collapse"].clone());
+        }
+        assert_eq!(keys[0], json!(collapse_key("s1", Urgency::Normal)));
+        assert_eq!(keys[1], json!(collapse_key("s1", Urgency::Urgent)));
     }
 
     /// Una alerta baja sale baja; una normal, sin el campo.
