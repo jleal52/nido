@@ -8853,6 +8853,70 @@ mod tests {
         assert_eq!(t.pending("s"), 0);
     }
 
+    /// Justo después del push 🔑 de un secreto (que cuenta para el freno), una urgente sale
+    /// igual, al momento.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_alert_right_after_a_secret_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        let host = <AppState as e2e::Host>::host_name(&st);
+        st.secret_push(&id, "token").await;
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["title"], format!("🔑 api ({host})"));
+        assert_eq!(v.get("urgency"), None);
+        st.session_alert(&id, "se cayó la base", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["title"], format!("⚠️ 🔔 api ({host})"));
+        assert_eq!(v["urgency"], "urgent");
+    }
+
+    /// Con una normal esperando al freno, una urgente sale al momento y la que esperaba sale
+    /// igual, a su hora (sola: la urgente no se juntó con ella).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_alert_leaves_the_waiting_ones_on_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        let host = <AppState as e2e::Host>::host_name(&st);
+        let t0 = Instant::now();
+        st.session_alert(&id, "una", Urgency::Normal).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["body"], "una");
+        // Esta espera al freno (30 s desde la de antes).
+        st.session_alert(&id, "dos", Urgency::Normal).await.unwrap();
+        assert_eq!(st.alert_throttle.lock().unwrap().pending(&id), 1);
+        st.session_alert(&id, "se cayó la base", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["body"], "se cayó la base");
+        assert_eq!(v["urgency"], "urgent");
+        assert!(t0.elapsed() < ALERT_EVERY);
+        assert_eq!(st.alert_throttle.lock().unwrap().pending(&id), 1);
+        // La que esperaba, a su hora, con lo suyo.
+        let p = rec
+            .next_in("push", ALERT_EVERY + Duration::from_secs(15))
+            .await;
+        assert!(
+            t0.elapsed() >= ALERT_EVERY - Duration::from_secs(1),
+            "{:?}",
+            t0.elapsed()
+        );
+        let v: serde_json::Value = serde_json::from_str(&hub::fake::unseal(
+            &phone.push_key,
+            p["e"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(v["title"], format!("🔔 api ({host})"));
+        assert_eq!(v["body"], "dos");
+        assert_eq!(v.get("urgency"), None);
+    }
+
     /// El minuto de la urgente se devuelve si su push no sale; uno viejo no quita uno nuevo.
     #[test]
     fn an_urgent_that_did_not_go_out_does_not_spend_the_minute() {

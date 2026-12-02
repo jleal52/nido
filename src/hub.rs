@@ -2563,6 +2563,11 @@ pub(crate) mod fake {
         /// Lo de dentro del siguiente texto del nido que sea `{kind: …}` (los demás se saltan).
         /// La firma (`pub`) es lo primero de cada conexión.
         pub async fn next(&mut self, kind: &str) -> serde_json::Value {
+            self.next_in(kind, Duration::from_secs(10)).await
+        }
+
+        /// Como [`Recorder::next`], esperando como mucho `limit`.
+        pub async fn next_in(&mut self, kind: &str, limit: Duration) -> serde_json::Value {
             let wait = async {
                 loop {
                     let mut v = self.got.recv().await.expect("el hub de mentira se cerró");
@@ -2571,7 +2576,7 @@ pub(crate) mod fake {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(10), wait)
+            tokio::time::timeout(limit, wait)
                 .await
                 .unwrap_or_else(|_| panic!("no llegó «{kind}»"))
         }
