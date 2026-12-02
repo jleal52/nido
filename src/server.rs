@@ -500,6 +500,14 @@ impl AlertThrottle {
         true
     }
 
+    /// La urgente que contó en `at` no salió (sin teléfonos, ya leída, el hub no la dio por
+    /// enviada): su minuto no cuenta. Si entre tanto contó otra, se queda la de esa.
+    fn spare_urgent(&mut self, session: &str, at: std::time::Instant) {
+        if self.urgent.get(session) == Some(&at) {
+            self.urgent.remove(session);
+        }
+    }
+
     /// Si puede salir un push ahora; si puede, cuenta desde ahora.
     fn allow(&mut self, session: &str, now: std::time::Instant) -> bool {
         if self
@@ -2004,6 +2012,18 @@ impl AppState {
         badge: usize,
         urgency: Urgency,
     ) -> Vec<String> {
+        self.push_sent(title, body, session, badge, urgency).await.1
+    }
+
+    /// Como [`AppState::push_all`], y además a cuántos teléfonos salió.
+    async fn push_sent(
+        &self,
+        title: &str,
+        body: &str,
+        session: &str,
+        badge: usize,
+        urgency: Urgency,
+    ) -> (usize, Vec<String>) {
         let phones: Vec<e2e::Phone> = self
             .phones
             .lock()
@@ -2020,6 +2040,7 @@ impl AppState {
             content["urgency"] = serde_json::json!(urgency);
         }
         let collapse = collapse_key(session, urgency);
+        let mut sent = 0;
         let mut failed = Vec::new();
         for p in phones {
             let (Some(handle), Some(e)) = (p.handle.as_deref(), hub::seal(&p.push_key, &content))
@@ -2027,7 +2048,7 @@ impl AppState {
                 continue;
             };
             match self.hub.push(handle, e, &collapse).await {
-                Ok(()) => {}
+                Ok(()) => sent += 1,
                 Err(hub::PushError::Gone(r)) => {
                     eprintln!("nido: {} ya no recibe avisos ({r})", p.name);
                     let _ = self.phones.lock().expect("teléfonos").forget_handle(handle);
@@ -2039,7 +2060,7 @@ impl AppState {
                 }
             }
         }
-        failed
+        (sent, failed)
     }
 
     /// La vista de una sesión y el número del icono, según la última lista.
@@ -2220,9 +2241,9 @@ impl AppState {
         if kind == Some(NoteKind::Secret) || !self.can_push() {
             return Ok(());
         }
+        let now = std::time::Instant::now();
         let offer = {
             let mut throttle = self.alert_throttle.lock().expect("freno");
-            let now = std::time::Instant::now();
             if urgency == Urgency::Urgent && throttle.urgent(&id, now) {
                 None
             } else {
@@ -2233,7 +2254,16 @@ impl AppState {
         let st = self.clone();
         let Some(offer) = offer else {
             let text = text.to_owned();
-            tokio::spawn(async move { st.urgent_push(&id, kind, &text).await });
+            tokio::spawn(async move {
+                // El minuto ya contó (así otra que llegue entre tanto no sale también urgente);
+                // si no sale, se devuelve.
+                if !st.urgent_push(&id, kind, &text).await {
+                    st.alert_throttle
+                        .lock()
+                        .expect("freno")
+                        .spare_urgent(&id, now);
+                }
+            });
             return Ok(());
         };
         match offer {
@@ -2277,14 +2307,14 @@ impl AppState {
     }
 
     /// Una alerta urgente: sale sola y al momento (sin juntarse con las que esperan al freno),
-    /// con «⚠️ » delante del título, si aún no se ha leído.
-    async fn urgent_push(&self, id: &str, kind: Option<NoteKind>, text: &str) {
+    /// con «⚠️ » delante del título, si aún no se ha leído. Dice si salió (a algún teléfono).
+    async fn urgent_push(&self, id: &str, kind: Option<NoteKind>, text: &str) -> bool {
         if !self.can_push() {
-            return;
+            return false;
         }
         let (view, badge) = self.view_and_badge(id);
         let Some(v) = view.filter(|v| still_alerting(v, AlertKind::Requested)) else {
-            return;
+            return false;
         };
         let host = <Self as e2e::Host>::host_name(self);
         let held = Held {
@@ -2295,8 +2325,10 @@ impl AppState {
             urgency: Urgency::Urgent,
         };
         let (title, body) = push_text(&v.name, &host, &held);
-        self.push_all(&format!("⚠️ {title}"), &body, id, badge, Urgency::Urgent)
+        let (sent, _) = self
+            .push_sent(&format!("⚠️ {title}"), &body, id, badge, Urgency::Urgent)
             .await;
+        sent > 0
     }
 
     /// Una sesión pide un secreto nuevo: push al momento («🔑 sesión (equipo)» / «pide
@@ -8696,6 +8728,14 @@ mod tests {
     async fn pushing_state(
         dir: &std::path::Path,
     ) -> (Arc<AppState>, e2e::Phone, hub::fake::Recorder, String) {
+        pushing_state_with(dir, hub::fake::pushing().await).await
+    }
+
+    /// Como [`pushing_state`], con el hub de mentira `rec`.
+    async fn pushing_state_with(
+        dir: &std::path::Path,
+        rec: hub::fake::Recorder,
+    ) -> (Arc<AppState>, e2e::Phone, hub::fake::Recorder, String) {
         let st = hub_state(dir);
         let phone = st
             .phones
@@ -8703,7 +8743,6 @@ mod tests {
             .unwrap()
             .add(&[1u8; 32], "tel", Some("tel-en-el-hub".into()))
             .unwrap();
-        let rec = hub::fake::pushing().await;
         hub::fake::connect(&st.hub, st.clone(), rec.addr).await;
         let id = st
             .registry
@@ -8812,6 +8851,59 @@ mod tests {
         assert!(t.urgent("s", at(60)));
         assert!(!t.urgent("s", at(61)));
         assert_eq!(t.pending("s"), 0);
+    }
+
+    /// El minuto de la urgente se devuelve si su push no sale; uno viejo no quita uno nuevo.
+    #[test]
+    fn an_urgent_that_did_not_go_out_does_not_spend_the_minute() {
+        let mut t = AlertThrottle::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(t.urgent("s", t0));
+        t.spare_urgent("s", t0);
+        assert!(t.urgent("s", at(1)));
+        // El de antes ya no es el suyo: no lo quita.
+        t.spare_urgent("s", t0);
+        assert!(!t.urgent("s", at(2)));
+    }
+
+    /// Si el hub no da por enviada una urgente, su minuto no cuenta: la siguiente sale urgente.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_push_that_fails_does_not_spend_the_minute() {
+        use hub::fake::Reply;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let rec = hub::fake::recording(move |v| {
+            let req = v.get("push")?["req"].clone();
+            let fail = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            Some(Reply::Send(if fail {
+                json!({ "pushed": { "req": req, "ok": false, "error": "no salió" } })
+            } else {
+                json!({ "pushed": { "req": req, "ok": true } })
+            }))
+        })
+        .await;
+        let (st, phone, mut rec, id) = pushing_state_with(tmp.path(), rec).await;
+        st.session_alert(&id, "uno", Urgency::Urgent).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["urgency"], "urgent");
+        // Hasta que se entera de que no salió.
+        let spared = async {
+            while st.alert_throttle.lock().unwrap().urgent.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), spared)
+            .await
+            .expect("el minuto de la urgente que no salió sigue gastado");
+        st.session_alert(&id, "dos", Urgency::Urgent).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(
+            (&v["body"], &v["urgency"]),
+            (&json!("dos"), &json!("urgent"))
+        );
     }
 
     /// Una urgente sale al momento, con «⚠️ » delante del título, aunque acabe de salir otra
