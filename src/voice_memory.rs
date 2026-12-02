@@ -339,11 +339,14 @@ fn random_id() -> u64 {
 /// de nota que la web no guarda exactos ni ids repetidos (de una nota, la última; de una llamada,
 /// la que gana al juntar). Las lápidas viejas se van, y las notas con lápida también. De lo que
 /// sobre, se quedan las notas y las llamadas más nuevas. Todo en orden de hora (y de id): dos
-/// equipos con lo mismo lo tienen igual.
+/// equipos con lo mismo lo tienen igual. Lo de más de [`FUTURE_MS`] por delante de `now` se va,
+/// como si llegara de otro equipo (`merge_items`): con el reloj vuelto atrás, una nota del futuro
+/// ganaría al juntar para siempre, y el otro equipo no la querría.
 fn tidy(mut data: Data, now: u64) -> Data {
+    let horizon = now.saturating_add(FUTURE_MS);
     data.notes.retain_mut(|n| {
         n.text = note_text(&n.text);
-        !n.text.is_empty() && n.id <= MAX_NOTE_ID
+        !n.text.is_empty() && n.id <= MAX_NOTE_ID && n.at <= horizon
     });
     last_of_each(&mut data.notes);
     if data.version < VERSION {
@@ -356,7 +359,10 @@ fn tidy(mut data: Data, now: u64) -> Data {
 
     let mut gone: BTreeMap<u64, u64> = BTreeMap::new();
     for f in &data.forgotten {
-        if (1..=MAX_NOTE_ID).contains(&f.id) && f.at.saturating_add(FORGOTTEN_LIFE_MS) >= now {
+        if (1..=MAX_NOTE_ID).contains(&f.id)
+            && f.at.saturating_add(FORGOTTEN_LIFE_MS) >= now
+            && f.at <= horizon
+        {
             let at = gone.entry(f.id).or_insert(f.at);
             *at = (*at).max(f.at);
         }
@@ -373,7 +379,7 @@ fn tidy(mut data: Data, now: u64) -> Data {
 
     data.calls.retain_mut(|c| {
         c.text = call_text(&c.text);
-        !c.text.is_empty() && check_call_id(&c.id).is_ok()
+        !c.text.is_empty() && check_call_id(&c.id).is_ok() && c.at <= horizon
     });
     let mut best: HashMap<&str, usize> = HashMap::new();
     for (i, c) in data.calls.iter().enumerate() {
@@ -448,8 +454,10 @@ fn digest(data: &Data) -> Digest {
 
 /// Lo de `data` que gana a lo que tiene el otro (`theirs`): lo que le falta o tiene más viejo.
 /// Lo que él tiraría al juntar (una nota o una llamada más vieja que todas las suyas, si ya está
-/// lleno) no va, ni las lápidas a punto de caducar: si no, se mandaría en cada vuelta.
+/// lleno) no va, ni las lápidas a punto de caducar, ni lo de más de [`FUTURE_MS`] por delante de
+/// nuestro reloj: si no, se mandaría en cada vuelta.
 fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
+    let horizon = now.saturating_add(FUTURE_MS);
     let notes: HashMap<u64, u64> = theirs.notes.iter().map(|s| (s.id, s.at)).collect();
     let gone: HashMap<u64, u64> = theirs.forgotten.iter().map(|s| (s.id, s.at)).collect();
     let calls: HashMap<&str, (bool, u64)> = theirs
@@ -468,14 +476,15 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
         forgotten: data
             .forgotten
             .iter()
-            .filter(|f| fresh(f.at) && !gone.contains_key(&f.id))
+            .filter(|f| fresh(f.at) && f.at <= horizon && !gone.contains_key(&f.id))
             .copied()
             .collect(),
         notes: data
             .notes
             .iter()
             .filter(|n| {
-                gone.get(&n.id).is_none_or(|&at| at < n.at)
+                n.at <= horizon
+                    && gone.get(&n.id).is_none_or(|&at| at < n.at)
                     && notes.get(&n.id).is_none_or(|&at| at < n.at)
                     && (notes.contains_key(&n.id) || oldest_note.is_none_or(|o| (n.at, n.id) > o))
             })
@@ -484,6 +493,7 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
         calls: data
             .calls
             .iter()
+            .filter(|c| c.at <= horizon)
             .filter(|c| match calls.get(c.id.as_str()) {
                 Some(&theirs) => (c.kind == CallKind::Resumen, c.at) > theirs,
                 None => oldest_call.is_none_or(|o| (c.at, c.id.as_str()) > o),
@@ -816,8 +826,9 @@ impl VoiceMemory {
 
 /// Junta la memoria con la de otro equipo: `exchange` le lleva la petición ([`SyncRequest`], los
 /// `params` de [`SYNC_METHOD`]) y trae lo que conteste ([`SyncReply`]). Va en vueltas hasta que
-/// ninguno de los dos tiene nada que darle al otro (como mucho [`MAX_ROUNDS`]: lo que quede, en
-/// la siguiente). Devuelve si se aprendió algo; si el otro no contesta, no conoce la copia (un
+/// ninguno de los dos tiene nada que darle al otro, o hasta que lo que se le da al otro no le
+/// cambia nada (no lo quiere: con los relojes desfasados, va más de un día por delante del suyo)
+/// y no tiene más que dar (como mucho [`MAX_ROUNDS`]: lo que quede, en la siguiente). Devuelve si se aprendió algo; si el otro no contesta, no conoce la copia (un
 /// nido de antes) o contesta algo que no se entiende, el error, y aquí no se toca nada más.
 pub async fn sync_with<F, Fut>(mem: &Arc<VoiceMemory>, mut exchange: F) -> Result<bool, String>
 where
@@ -841,7 +852,11 @@ where
         if !items.is_empty() {
             learned |= blocking(mem, move |m| m.take(items).map(|(_, c)| c)).await?;
         }
+        let stuck = !more && theirs.as_ref() == Some(&reply.have);
         theirs = Some(reply.have);
+        if stuck {
+            break;
+        }
     }
     Ok(learned)
 }
@@ -2064,5 +2079,36 @@ mod tests {
         sync(&b, &a).await;
         assert!(!changes.has_changed().unwrap());
         assert_eq!(texts(&a.get().unwrap()), vec!["de b"]);
+    }
+
+    /// Un equipo con el reloj dos días adelantado: lo suyo no entra en el otro (va más de un día
+    /// por delante) y no se queda mandándolo vuelta tras vuelta, pida quien pida. Cuando el reloj
+    /// del otro llega, entra.
+    #[tokio::test]
+    async fn a_clock_two_days_ahead_does_not_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(a, ca), (b, cb)] = two(dir.path());
+        set(&ca, 10 * DAY_MS);
+        set(&cb, 12 * DAY_MS);
+        b.add_note("del futuro").unwrap();
+        b.put_call("c1", CallKind::Resumen, "r").unwrap();
+        a.add_note("de ahora").unwrap();
+        for (from, to) in [(&b, &a), (&a, &b)] {
+            let rounds = Arc::new(AtomicU64::new(0));
+            let _ = sync_with(from, link(to.clone(), rounds.clone())).await;
+            assert!(rounds.load(Ordering::SeqCst) <= 2, "{rounds:?} vueltas");
+        }
+        assert_eq!(texts(&a.get().unwrap()), vec!["de ahora"]);
+        assert_eq!(a.get().unwrap().calls, vec![]);
+        assert_eq!(texts(&b.get().unwrap()), vec!["de ahora", "del futuro"]);
+        set(&ca, 12 * DAY_MS);
+        sync(&a, &b).await;
+        assert_eq!(a.get().unwrap(), b.get().unwrap());
+
+        // Lo que ya está en el fichero y va más de un día por delante (el reloj volvió atrás)
+        // tampoco sale: igual que si llegara de otro equipo.
+        set(&ca, 10 * DAY_MS);
+        assert_eq!(texts(&a.get().unwrap()), vec!["de ahora"]);
+        assert_eq!(a.get().unwrap().calls, vec![]);
     }
 }
