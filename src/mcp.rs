@@ -434,9 +434,12 @@ const TOOLS: &[Tool] = &[
         about: "Notify the user on their phone. Use it when the user asked to be notified \
                 about something. Set urgency to urgent only for a serious incident that needs \
                 the user's attention right away (an outage, data loss, a security problem) or \
-                when the user asked for it: it rings even when the user has paused notifications \
-                and can break through the phone's Do Not Disturb or Focus. Set it to low for \
-                something merely informative: it arrives silently.",
+                when the user explicitly asked for an urgent alert; otherwise leave it normal \
+                (the default). An urgent alert rings even when the user has paused \
+                notifications and can break through the phone's Do Not Disturb or Focus; at \
+                most one urgent alert per minute and session goes out as such, the rest go as \
+                normal ones. Set it to low for something merely informative: it arrives \
+                silently.",
         args: &[
             req("text", "string", "What to tell the user."),
             Arg {
@@ -446,7 +449,9 @@ const TOOLS: &[Tool] = &[
                     "string",
                     "low, normal (the default) or urgent: urgent only for a serious incident \
                      that needs the user's attention right away (an outage, data loss, a \
-                     security problem) or when the user asked for it; low for something merely \
+                     security problem) or when the user explicitly asked for an urgent alert; \
+                     otherwise leave it normal (the default). At most one urgent alert per \
+                     minute and session; the rest go as normal ones. low for something merely \
                      informative.",
                 )
             },
@@ -722,7 +727,9 @@ instructions.
 answers Claude's question of whether to trust a folder: only the user can, and nido tells them. \
 `alert` notifies the user on their phone: use it when the user asked to be notified of something. \
 Its urgency is urgent only for a serious incident that needs the user right away (an outage, data \
-loss, a security problem) or when the user asked for it, and low for something merely informative.
+loss, a security problem) or when the user explicitly asked for an urgent alert; otherwise leave it \
+normal (the default). At most one urgent alert per minute and session; the rest go as normal ones. \
+Use low for something merely informative.
 
 `start` and `stop` work on any Claude session of the group: `stop` keeps its conversation and \
 `start` resumes it. Don't stop a session that is working unless the user asked to.
@@ -1429,17 +1436,24 @@ mod tests {
         assert_eq!(urgency["type"], "string");
         assert_eq!(urgency["enum"], json!(["low", "normal", "urgent"]));
         assert_eq!(alert["inputSchema"]["required"], json!(["text"]));
-        let about = alert["description"].as_str().unwrap();
-        for want in [
+        let wants = [
             "urgent only for a serious incident",
-            "or when the user asked for it",
+            "or when the user explicitly asked for an urgent alert; otherwise leave it normal \
+             (the default)",
+            "most one urgent alert per minute and session",
+            "the rest go as normal",
             "low for something merely informative",
-        ] {
-            assert!(about.contains(want), "{want}: {about}");
+        ];
+        // En la herramienta, en su argumento y en las instrucciones del MCP.
+        let about = alert["description"].as_str().unwrap();
+        let arg = urgency["description"].as_str().unwrap();
+        for text in [about, arg, INSTRUCTIONS] {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for want in wants {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+            assert!(!text.contains("or when the user asked for it"), "{text}");
         }
-        // Y las instrucciones del MCP lo dicen también.
-        assert!(INSTRUCTIONS.contains("urgent only for a serious incident"));
-        assert!(INSTRUCTIONS.contains("low for something merely informative"));
 
         let r = call(&mut st, "alert", json!({"text": "x", "urgency": "alta"}));
         assert_eq!(r["isError"], true);

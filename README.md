@@ -163,8 +163,9 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   `force`; a session can't stop itself.
 - `alert`: a notification to your phone (and a 🔔 in `nido ls` and in the apps), for when you
   asked to be told about something. It takes an optional `urgency`: `low` (something merely
-  informative: it arrives silently), `normal` (the default) or `urgent` (a serious incident that
-  needs you right away, or when you asked for it). An urgent alert goes out at once, outside the
+  informative: it arrives silently), `normal` (the default) or `urgent` (only for a serious incident
+  that needs you right away, or when you explicitly asked for an urgent alert; otherwise it stays
+  normal). An urgent alert goes out at once, outside the
   limit of one notification every 30 seconds per session, with «⚠️» before its title; it rings
   even when you have paused notifications in the app and can break through Do Not Disturb or Focus
   if you allow it (on iOS it is *time-sensitive*; on Android it goes through the «Urgent»
