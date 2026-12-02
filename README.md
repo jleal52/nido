@@ -482,12 +482,15 @@ new note can be taken until some are forgotten) and the newest 20 calls. New not
 up to nine digits, so two computers don't repeat one; the notes of an older nido (counted from 1 on
 each computer) get new ids of that kind when read. An older nido in the group neither sends nor
 receives the copy. Only a paired phone or browser can read or change it (`403` with the token in
-`~/.config/nido/token`). To wipe it, delete that file on every computer of the group: nido reads it
-on every request, so it takes effect immediately, even while nido is running, but another computer
-that still has it gives it back.
+`~/.config/nido/token`). To wipe it on every computer of the group, use
+`DELETE /api/v1/voice/memory` (below) or, from the console, `nido voice forget-all`: it is forgotten
+here at once and on the others when they merge (within 5 minutes), including what a computer that
+hadn't heard yet brings back later; what is noted after that stays. Deleting the file no longer
+wipes it: another computer that still has it gives it back.
 
 - `GET /api/v1/voice/memory` → `{"notes": [{"id", "text", "at"}], "calls": [{"id", "at",
   "kind": "resumen" | "bitácora", "text"}]}` (`at` in ms since 1970).
+  `DELETE /api/v1/voice/memory` → `204`: forgets all of it, on every computer of the group.
 - `POST /api/v1/voice/memory/notes` `{"text"}` → `{"id"}`; `409` if there are already 50 notes.
   `DELETE /api/v1/voice/memory/notes/{id}` → `204`, or `404` if there is no such note.
 - `POST /api/v1/voice/memory/calls` `{"id", "kind", "text"}` → `204`: saves the summary

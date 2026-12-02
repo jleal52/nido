@@ -159,6 +159,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<PhonesCmd>,
     },
+    /// La memoria de la voz (la de Cuco).
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCmd,
+    },
     /// Cuentas de Claude y lo que lleva gastado cada una.
     Accounts {
         #[command(subcommand)]
@@ -209,6 +214,13 @@ enum Cmd {
         #[command(subcommand)]
         action: ServiceCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum VoiceCmd {
+    /// Olvida toda la memoria de la voz (notas y llamadas), en este equipo y en los demás del
+    /// grupo (les llega al juntar, en 5 minutos como mucho).
+    ForgetAll,
 }
 
 #[derive(Subcommand)]
@@ -293,6 +305,20 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(e),
         },
+        // Sin token ni gestor: la memoria es de los dispositivos emparejados, no del token de este
+        // equipo; desde la consola se cambia en el disco.
+        Cmd::Voice {
+            action: VoiceCmd::ForgetAll,
+        } => match voice_forget_all(&paths) {
+            Ok(()) => {
+                println!(
+                    "Memoria de la voz olvidada. Los demás equipos del grupo la olvidan al juntar \
+                     (en 5 minutos como mucho)."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
         // Sin token ni gestor: lee el secreto del disco.
         Cmd::Secrets {
             action: Some(SecretsCmd::Run { name, var, command }),
@@ -316,6 +342,14 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `nido voice forget-all`: olvida la memoria de la voz en el fichero de este equipo, con la
+/// marca que la olvida también en los demás del grupo al juntar.
+fn voice_forget_all(paths: &Paths) -> Result<(), String> {
+    nido::voice_memory::VoiceMemory::new(paths.state.clone())
+        .forget_all()
+        .map_err(|e| e.to_string())
 }
 
 /// Cuánto se espera a registrar el MCP en Claude antes de restaurar las sesiones: a partir de
@@ -1036,6 +1070,7 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
         Cmd::Serve { .. }
         | Cmd::Holder { .. }
         | Cmd::Mcp { .. }
+        | Cmd::Voice { .. }
         | Cmd::Secrets {
             action: Some(SecretsCmd::Run { .. }),
         } => unreachable!(),
@@ -1612,6 +1647,29 @@ fn pair_hint(link: bool, days: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `nido voice forget-all` olvida la memoria de la voz de este equipo en el disco, con la
+    /// marca que la olvida también en los demás del grupo al juntar.
+    #[test]
+    fn voice_forget_all_clears_the_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            runtime: tmp.path().join("run"),
+            data: tmp.path().join("data"),
+            state: tmp.path().join("state"),
+            config: tmp.path().join("config"),
+            home: tmp.path().to_owned(),
+            server: None,
+        };
+        let memory = nido::voice_memory::VoiceMemory::new(paths.state.clone());
+        memory.add_note("una").unwrap();
+        voice_forget_all(&paths).unwrap();
+        assert_eq!(memory.get().unwrap().notes, vec![]);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.state.join("voice-memory.json")).unwrap())
+                .unwrap();
+        assert!(raw["cleared_at"].as_u64().unwrap() > 0, "{raw}");
+    }
 
     fn t(year: i32, month: u32, day: u32, hour: u32, min: u32) -> LocalTime {
         LocalTime {

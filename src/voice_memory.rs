@@ -5,8 +5,8 @@
 //! conversación con Gemini no está aquí: lo guarda el hub.)
 //!
 //! El fichero es la memoria: cada operación lo lee, lo cambia y lo escribe entero (en un temporal
-//! que se renombra), todo con el cerrojo tomado. Así, borrar el fichero la borra también con nido
-//! en marcha (en este equipo: si hay otros en el grupo, al juntar vuelve lo que tengan ellos). Uno
+//! que se renombra), todo con el cerrojo tomado. Borrar el fichero no la borra si hay otros equipos
+//! en el grupo (al juntar vuelve lo que tengan ellos): para eso, [`VoiceMemory::forget_all`]. Uno
 //! que falte es una memoria vacía; uno que no se entienda se aparta como `voice-memory.json.bad`
 //! (o `.bad.<ms>`, si ya hay uno) y la memoria empieza vacía; si no se puede apartar, es un error,
 //! para que nada lo pise. Lo que se lee pasa por las mismas limpiezas y límites que lo que llega
@@ -135,6 +135,9 @@ struct Data {
     calls: Vec<Call>,
     /// Las lápidas de las notas borradas.
     forgotten: Vec<Stamp>,
+    /// Cuándo se olvidó todo (ms; 0, nunca): lo de esa hora o antes (notas, llamadas y lápidas)
+    /// se va, también lo que llegue después de otro equipo. Se junta quedándose con la más nueva.
+    cleared_at: u64,
     /// [`VERSION`]. Va lo último: un fichero que sea una lista (`[1]`) no se entiende, como antes.
     version: u32,
 }
@@ -154,6 +157,9 @@ pub struct Digest {
     pub notes: Vec<Stamp>,
     pub forgotten: Vec<Stamp>,
     pub calls: Vec<CallStamp>,
+    /// Cuándo se olvidó todo (0, nunca).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cleared: u64,
 }
 
 /// Las entradas que se mandan a otro equipo.
@@ -163,12 +169,22 @@ pub struct Items {
     pub notes: Vec<Note>,
     pub forgotten: Vec<Stamp>,
     pub calls: Vec<Call>,
+    /// Cuándo se olvidó todo, si el otro no lo sabe (0, nada).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cleared: u64,
 }
 
 impl Items {
     fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.forgotten.is_empty() && self.calls.is_empty()
+        self.notes.is_empty()
+            && self.forgotten.is_empty()
+            && self.calls.is_empty()
+            && self.cleared == 0
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Lo que pide un equipo (`params` de [`SYNC_METHOD`]): lo que tiene y lo que le da al otro.
@@ -366,6 +382,13 @@ fn tidy_counting(mut data: Data, now: u64) -> (Data, usize) {
         last_of_each(&mut data.notes);
         data.version = VERSION;
     }
+    if data.cleared_at > horizon {
+        data.cleared_at = 0;
+    }
+    let cleared = data.cleared_at;
+    data.notes.retain(|n| n.at > cleared);
+    data.calls.retain(|c| c.at > cleared);
+    data.forgotten.retain(|f| f.at > cleared);
 
     let mut gone: BTreeMap<u64, u64> = BTreeMap::new();
     for f in &data.forgotten {
@@ -414,6 +437,9 @@ fn tidy_counting(mut data: Data, now: u64) -> (Data, usize) {
 fn merge_items(data: &mut Data, items: Items, now: u64) -> bool {
     let before = data.clone();
     let horizon = now.saturating_add(FUTURE_MS);
+    if items.cleared <= horizon {
+        data.cleared_at = data.cleared_at.max(items.cleared);
+    }
     data.forgotten
         .extend(items.forgotten.into_iter().filter(|f| f.at <= horizon));
     for mut n in items.notes {
@@ -466,6 +492,7 @@ fn digest(data: &Data) -> Digest {
                 kind: c.kind,
             })
             .collect(),
+        cleared: data.cleared_at,
     }
 }
 
@@ -517,6 +544,11 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
             })
             .cloned()
             .collect(),
+        cleared: if data.cleared_at > theirs.cleared && data.cleared_at <= horizon {
+            data.cleared_at
+        } else {
+            0
+        },
     }
 }
 
@@ -535,7 +567,10 @@ fn fit(items: Items) -> (Items, bool) {
             false
         }
     };
-    let mut out = Items::default();
+    let mut out = Items {
+        cleared: items.cleared,
+        ..Items::default()
+    };
     for f in items.forgotten.into_iter().rev() {
         if take(json_len(&f)) {
             out.forgotten.push(f);
@@ -745,7 +780,9 @@ impl VoiceMemory {
                 .map(|_| (self.ids)())
                 .find(|id| (1..NOTE_ID_SPACE).contains(id) && !taken.contains(id))
                 .ok_or(MemoryError::Full)?;
-            data.notes.push(Note { id, text, at: now });
+            // Después de olvidarlo todo, aunque sea en el mismo milisegundo.
+            let at = now.max(data.cleared_at.saturating_add(1));
+            data.notes.push(Note { id, text, at });
             Ok((id, true))
         })
     }
@@ -778,7 +815,7 @@ impl VoiceMemory {
             return Err(MemoryError::EmptyText);
         }
         self.change(|data, now| {
-            let mut at = now;
+            let mut at = now.max(data.cleared_at.saturating_add(1));
             if let Some(i) = data.calls.iter().position(|c| c.id == id) {
                 if data.calls[i].kind == CallKind::Resumen && kind == CallKind::Bitacora {
                     return Ok(((), false));
@@ -802,6 +839,29 @@ impl VoiceMemory {
                 data.calls.remove(oldest);
             }
             Ok(((), true))
+        })
+    }
+
+    /// Lo olvida todo: las notas, las llamadas y las lápidas, aquí y, al juntar, en los demás
+    /// equipos del grupo (también lo que traiga después uno que aún no se había enterado). Lo que
+    /// se apunte después se queda.
+    pub fn forget_all(&self) -> Result<(), MemoryError> {
+        self.change(|data, now| {
+            let newest = data
+                .notes
+                .iter()
+                .map(|n| n.at)
+                .chain(data.calls.iter().map(|c| c.at))
+                .chain(data.forgotten.iter().map(|f| f.at))
+                .max()
+                .unwrap_or(0);
+            let cleared = data.cleared_at.max(now).max(newest);
+            let changed = cleared != data.cleared_at;
+            data.cleared_at = cleared;
+            data.notes.clear();
+            data.calls.clear();
+            data.forgotten.clear();
+            Ok(((), changed))
         })
     }
 
@@ -2179,5 +2239,46 @@ mod tests {
         assert_eq!(s.notes.len(), MAX_JOINED_NOTES);
         assert_eq!(s.notes[0].text, "a10");
         assert_eq!(s.notes[MAX_JOINED_NOTES - 1].text, "c9");
+    }
+
+    /// Olvidarlo todo llega a todos los equipos: se va lo de antes (notas, llamadas y lápidas),
+    /// también lo que traiga después un equipo que aún no se había enterado; lo de después se
+    /// queda.
+    #[tokio::test]
+    async fn forgetting_everything_reaches_every_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(a, _), (b, cb)] = two(dir.path());
+        let (c, cc) = mem_from(&dir.path().join("c"), 5001);
+        let c = Arc::new(c);
+        a.add_note("vieja").unwrap();
+        a.put_call("c1", CallKind::Resumen, "r").unwrap();
+        let borrada = a.add_note("borrada").unwrap();
+        a.delete_note(borrada).unwrap();
+        sync(&b, &a).await;
+        sync(&c, &a).await;
+
+        let changes = b.subscribe();
+        set(&cb, 2000);
+        b.forget_all().unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(b.get().unwrap(), Snapshot::default());
+        // Lo que se apunta después, aunque sea en el mismo milisegundo, se queda.
+        b.add_note("nueva").unwrap();
+        sync(&a, &b).await;
+        assert_eq!(texts(&a.get().unwrap()), vec!["nueva"]);
+        assert_eq!(a.get().unwrap().calls, vec![]);
+
+        // C no se había enterado: lo suyo de antes no vuelve, lo de después sí, y se entera.
+        set(&cc, 3000);
+        c.put_call("c2", CallKind::Bitacora, "después").unwrap();
+        sync(&c, &a).await;
+        assert_eq!(a.get().unwrap(), c.get().unwrap());
+        assert_eq!(texts(&c.get().unwrap()), vec!["nueva"]);
+        let ids: Vec<String> = c.get().unwrap().calls.into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["c2"]);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&c.path).unwrap()).unwrap();
+        assert_eq!(raw["cleared_at"], 2000);
+        assert_eq!(raw["forgotten"], serde_json::json!([]));
     }
 }

@@ -3024,7 +3024,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/board/keys", get(api_board_keys))
         // La memoria de la voz: cada ruta tiene que mirar `paired_device` antes que nada y estar
         // en `memory_routes()` de las pruebas, que comprueban que el token de este equipo no vale.
-        .route("/api/v1/voice/memory", get(api_voice_memory))
+        .route(
+            "/api/v1/voice/memory",
+            get(api_voice_memory).delete(api_voice_memory_forget),
+        )
         .route(
             "/api/v1/voice/memory/notes",
             post(api_voice_note_add).layer(DefaultBodyLimit::max(MEMORY_BODY)),
@@ -3558,6 +3561,21 @@ async fn api_voice_memory(
     }
     match with_memory(&st, |m| m.get()).await {
         Ok(snapshot) => Json(snapshot).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// `DELETE /api/v1/voice/memory`: la olvida entera (204), aquí y, al juntar, en los demás equipos
+/// del grupo (ver `VoiceMemory::forget_all`).
+async fn api_voice_memory_forget(
+    State(st): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !paired_device(&st, &headers) {
+        return error(StatusCode::FORBIDDEN, MEMORY_DENIED);
+    }
+    match with_memory(&st, |m| m.forget_all()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(r) => r,
     }
 }
@@ -7051,6 +7069,7 @@ mod tests {
     fn memory_routes() -> Vec<(&'static str, &'static str, Option<serde_json::Value>)> {
         vec![
             ("GET", "/api/v1/voice/memory", None),
+            ("DELETE", "/api/v1/voice/memory", None),
             (
                 "POST",
                 "/api/v1/voice/memory/notes",
@@ -7224,10 +7243,16 @@ mod tests {
             assert_eq!(code, 404, "{method}");
         }
 
-        // Borrar el fichero la borra, ya.
-        std::fs::remove_file(st.paths.state.join("voice-memory.json")).unwrap();
+        // Olvidarla entera (en todos los equipos del grupo, al juntar).
+        let (code, _) = call("DELETE", MEMORY, None).await;
+        assert_eq!(code, 204);
         let (code, r) = call("GET", MEMORY, None).await;
         assert_eq!((code, r), (200, json!({"notes": [], "calls": []})));
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(st.paths.state.join("voice-memory.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(raw["cleared_at"].as_u64().unwrap() > 0, "{raw}");
     }
 
     /// Un nido en `dir/name`, sin hub (a los demás equipos se llega con `set_peer_link`).
