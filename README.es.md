@@ -452,12 +452,19 @@ más larga se corta), el resumen de cada una de las últimas 20 llamadas (o, si 
 una bitácora de lo que se dijo y se hizo, hasta 4000 caracteres; de un texto más largo se queda el
 final, desde el principio de una línea). No guarda el handle para retomar una conversación con el
 modelo de voz: eso es del hub. Se guarda en `<state>/voice-memory.json` (`<state>` como en
-«Secretos, textos y ficheros»: normalmente `~/.local/state/nido`), solo legible por tu usuario, en
-el equipo que recibe las peticiones (la web y la app usan el equipo con el que se emparejaron). Cada equipo del
-grupo tiene la suya y no se sincronizan; tampoco va al hub. Solo un teléfono o un navegador
-emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`). Para borrarla,
-borra ese fichero: nido lo lee en cada petición, así que vale al momento, también con nido en
-marcha.
+«Secretos, textos y ficheros»: normalmente `~/.local/state/nido`), solo legible por tu usuario.
+Cada equipo del grupo tiene una copia: cada cambio sale a los demás por el canal cifrado entre
+nidos (por el hub, que no puede leerlo), y se vuelven a juntar al conectar, al entrar un equipo en
+el grupo y cada 5 minutos. Así el agente de voz tiene la misma memoria hable con el equipo que
+hable, aunque alguno esté apagado. Las notas se juntan por id (borrar una deja una lápida de 30
+días, para que no vuelva de un equipo que aún no se había enterado), las llamadas por id (el
+resumen gana a la bitácora; si no, la más nueva), y lo junto tiene los mismos límites (las 50 notas
+y las 20 llamadas más nuevas). Los ids de las notas nuevas son al azar, de hasta nueve cifras, para
+que dos equipos no repitan uno; las de un nido anterior (contadas desde 1 en cada equipo) toman al
+leerlas ids de ese tipo. Un nido anterior en el grupo ni manda ni recibe la copia. Solo un teléfono
+o un navegador emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`).
+Para borrarla, borra ese fichero en todos los equipos del grupo: nido lo lee en cada petición, así
+que vale al momento, también con nido en marcha, pero otro equipo que aún la tenga la devuelve.
 
 - `GET /api/v1/voice/memory` → `{"notes": [{"id", "text", "at"}], "calls": [{"id", "at",
   "kind": "resumen" | "bitácora", "text"}]}` (`at` en ms desde 1970).

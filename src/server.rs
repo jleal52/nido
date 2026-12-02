@@ -2525,6 +2525,29 @@ impl AppState {
         }
     }
 
+    /// Junta la memoria de la voz con la de cada equipo del grupo (`voice_memory::sync_with`, por
+    /// el canal «peer»). Con uno que no contesta o no la conoce (un nido de antes), nada: ya se
+    /// juntará otra vez. Si de alguno se aprendió algo y hay más, se repite una vez para que les
+    /// llegue a todos.
+    pub async fn sync_voice_memory(&self) {
+        for _ in 0..2 {
+            let others = self.group.others();
+            let mut learned = false;
+            for m in &others {
+                let r = crate::voice_memory::sync_with(&self.voice_memory, |params| async move {
+                    self.peer_member(m, crate::voice_memory::SYNC_METHOD, params)
+                        .await
+                        .map_err(|(_, e)| e)
+                })
+                .await;
+                learned |= r.unwrap_or(false);
+            }
+            if !learned || others.len() < 2 {
+                break;
+            }
+        }
+    }
+
     /// Pide `method` (una herramienta del MCP, con quien llama en `params.caller`) al nido de otro
     /// equipo del grupo, por su id en el hub o su nombre, por el canal «peer» (`e2e::MODE_PEER`).
     /// Devuelve lo que conteste: lo de la herramienta o su error (en español), con el estado HTTP
@@ -2640,6 +2663,57 @@ fn spawn_group(state: Arc<AppState>) {
                 state.sync_group().await;
             } else {
                 state.apply_group();
+            }
+        }
+    });
+}
+
+/// La memoria de la voz, en todos los equipos del grupo: se junta con la de los demás con cada
+/// cambio de aquí (un momento después, por si vienen juntos), al conectar con el hub, cuando
+/// entra o sale un equipo del grupo y cada 5 min (por lo que se perdiera estando sin conexión).
+fn spawn_voice_memory(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut changes = st.voice_memory.subscribe();
+        let mut status = st.hub.status.subscribe();
+        let mut revision = st.group.subscribe();
+        let ids = |st: &AppState| -> Vec<String> {
+            st.group.others().into_iter().map(|m| m.id).collect()
+        };
+        let mut members = ids(&st);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                r = changes.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    changes.borrow_and_update();
+                }
+                r = status.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    if !status.borrow_and_update().connected {
+                        continue;
+                    }
+                }
+                r = revision.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    revision.borrow_and_update();
+                    let now = ids(&st);
+                    if now == members {
+                        continue;
+                    }
+                    members = now;
+                }
+            }
+            if st.hub.status.borrow().connected && !st.group.others().is_empty() {
+                st.sync_voice_memory().await;
             }
         }
     });
@@ -2824,6 +2898,7 @@ fn spawn_cleanup(state: Arc<AppState>) {
 /// Cada 2 s (o al pedirlo) vuelve a mirar el estado.
 pub fn spawn_scanner(state: Arc<AppState>) {
     spawn_group(state.clone());
+    spawn_voice_memory(state.clone());
     spawn_background(state.clone());
     spawn_startup_watch(state.clone());
     spawn_delivery_watch(state.clone());
@@ -6962,18 +7037,20 @@ mod tests {
     }
 
     /// Como el token de voz: el token de este equipo no vale, ni con un cuerpo que no se entiende
-    /// (se mira quién pide antes que lo que pide), y no se toca nada: ni la nota 1, que existe.
+    /// (se mira quién pide antes que lo que pide), y no se toca nada: ni la nota que se borra,
+    /// que existe.
     #[tokio::test(flavor = "multi_thread")]
     async fn only_a_paired_device_uses_the_voice_memory() {
         let tmp = tempfile::tempdir().unwrap();
         let (st, addr, _) = memory_server(tmp.path()).await;
-        assert_eq!(st.voice_memory.add_note("guardada"), Ok(1));
+        let id = st.voice_memory.add_note("guardada").unwrap();
         let file = st.paths.state.join("voice-memory.json");
         let before = std::fs::read(&file).unwrap();
         let denied = "only a paired phone or browser can use the voice memory";
         for (method, path, body) in memory_routes() {
+            let path = path.replace("/notes/1", &format!("/notes/{id}"));
             for body in [body.clone(), Some(json!("no es lo que se espera"))] {
-                let (code, r) = memory_call(addr, "local", method, path, body).await;
+                let (code, r) = memory_call(addr, "local", method, &path, body).await;
                 assert_eq!(
                     (code, r["error"].as_str()),
                     (403, Some(denied)),
@@ -7005,10 +7082,19 @@ mod tests {
         assert_eq!((code, r), (200, json!({"notes": [], "calls": []})));
 
         // Las notas.
+        // Con ids al azar, de hasta nueve cifras (no chocan con los de otros equipos).
         let (code, r) = call("POST", NOTES, Some(json!({"text": "  hola  "}))).await;
-        assert_eq!((code, r), (200, json!({"id": 1})));
+        assert_eq!(code, 200);
+        let first = r["id"].as_u64().unwrap();
         let (code, r) = call("POST", NOTES, Some(json!({"text": "segunda"}))).await;
-        assert_eq!((code, r), (200, json!({"id": 2})));
+        assert_eq!(code, 200);
+        let second = r["id"].as_u64().unwrap();
+        assert_ne!(first, second);
+        assert!(
+            [first, second]
+                .iter()
+                .all(|id| (1..1_000_000_000).contains(id))
+        );
         let (code, r) = call("POST", NOTES, Some(json!({"text": " \n "}))).await;
         assert_eq!(
             (code, r["error"].as_str()),
@@ -7019,9 +7105,10 @@ mod tests {
             assert_eq!(code, 400, "{body}: {r}");
             assert!(r["error"].as_str().is_some(), "{r}");
         }
-        let (code, _) = call("DELETE", "/api/v1/voice/memory/notes/1", None).await;
+        let (code, _) =
+            memory_call(addr, &phone, "DELETE", &format!("{NOTES}/{first}"), None).await;
         assert_eq!(code, 204);
-        for gone in ["1", "99", "abc", "-1"] {
+        for gone in [first.to_string().as_str(), "0", "abc", "-1"] {
             let path = format!("{NOTES}/{gone}");
             let (code, r) = memory_call(addr, &phone, "DELETE", &path, None).await;
             assert_eq!(
@@ -7035,7 +7122,7 @@ mod tests {
             addr,
             &phone,
             "DELETE",
-            "/api/v1/voice/memory/notes/1",
+            &format!("{NOTES}/{first}"),
             None,
             Some("es"),
         )
@@ -7096,7 +7183,7 @@ mod tests {
         assert_eq!(
             without_times(r),
             json!({
-                "notes": [{"id": 2, "text": "segunda", "at": 0}],
+                "notes": [{"id": second, "text": "segunda", "at": 0}],
                 "calls": [{"id": "c1", "at": 0, "kind": "resumen", "text": "el resumen"}],
             })
         );
@@ -7111,6 +7198,71 @@ mod tests {
         std::fs::remove_file(st.paths.state.join("voice-memory.json")).unwrap();
         let (code, r) = call("GET", MEMORY, None).await;
         assert_eq!((code, r), (200, json!({"notes": [], "calls": []})));
+    }
+
+    /// Un nido en `dir/name`, sin hub (a los demás equipos se llega con `set_peer_link`).
+    fn plain_state(dir: &std::path::Path, name: &str) -> Arc<AppState> {
+        let dir = dir.join(name);
+        let paths = Paths {
+            runtime: dir.join("run"),
+            data: dir.join("data"),
+            state: dir.join("state"),
+            config: dir.join("config"),
+            home: dir.clone(),
+            server: None,
+        };
+        AppState::new(paths, Launcher::Detached, None, true).unwrap()
+    }
+
+    /// La memoria de la voz se copia a los demás equipos del grupo por el canal entre nidos
+    /// (`voice_memory`), en los dos sentidos; un nido de antes, que no la conoce, no rompe nada.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_voice_memory_is_copied_to_the_other_machines() {
+        use crate::voice_memory::{CallKind, SYNC_METHOD};
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (plain_state(tmp.path(), "a"), plain_state(tmp.path(), "b"));
+        a.group.add_member("b-id", "YmJi", "B");
+        let me_a = crate::group::Member {
+            id: "a-id".into(),
+            key: "YWFh".into(),
+            name: "A".into(),
+            at: 1,
+            removed: false,
+        };
+        let (to_b, from_a) = (b.clone(), me_a.clone());
+        assert!(a.set_peer_link(Box::new(move |_, method, params| {
+            let (b, me) = (to_b.clone(), from_a.clone());
+            Box::pin(async move { crate::mcp_api::peer_call(&b, &me, &method, params).await })
+        })));
+        let id = a.voice_memory.add_note("en A").unwrap();
+        b.voice_memory
+            .put_call("c1", CallKind::Resumen, "en B")
+            .unwrap();
+        a.sync_voice_memory().await;
+        let mem = a.voice_memory.get().unwrap();
+        assert_eq!(mem, b.voice_memory.get().unwrap());
+        assert_eq!(mem.notes[0].id, id);
+        assert_eq!(mem.calls[0].text, "en B");
+        // Lo que no se entiende, 400.
+        let bad = crate::mcp_api::peer_call(&b, &me_a, SYNC_METHOD, json!({"items": 5})).await;
+        assert_eq!(bad.unwrap_err().0, 400);
+
+        // Un nido de antes: no se copia nada y aquí no cambia nada.
+        let c = plain_state(tmp.path(), "c");
+        c.group.add_member("viejo-id", "b2xk", "Viejo");
+        assert!(c.set_peer_link(Box::new(|_, method, _| {
+            Box::pin(async move {
+                Err((
+                    400,
+                    format!("«{method}» no se puede pedir desde otro equipo"),
+                ))
+            })
+        })));
+        c.voice_memory.add_note("en C").unwrap();
+        let file = c.paths.state.join("voice-memory.json");
+        let before = std::fs::read(&file).unwrap();
+        c.sync_voice_memory().await;
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 
     /// Un cuerpo enorme ni se lee (413); el de un texto de llamada largo y escapado, sí.
@@ -7156,10 +7308,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_st, addr, phone) = memory_server(tmp.path()).await;
         const NOTES: &str = "/api/v1/voice/memory/notes";
+        let mut ids = vec![];
         for i in 1..=50u64 {
             let body = json!({ "text": format!("nota {i}") });
             let (code, r) = memory_call(addr, &phone, "POST", NOTES, Some(body)).await;
-            assert_eq!((code, r), (200, json!({ "id": i })));
+            assert_eq!(code, 200, "{r}");
+            ids.push(r["id"].as_u64().unwrap());
         }
         let body = json!({"text": "una más"});
         let (code, r) = memory_call(addr, &phone, "POST", NOTES, Some(body.clone())).await;
@@ -7167,10 +7321,13 @@ mod tests {
             (code, r["error"].as_str()),
             (409, Some("there are 50 notes: forget one"))
         );
-        let (code, _) = memory_call(addr, &phone, "DELETE", &format!("{NOTES}/7"), None).await;
+        let (code, _) =
+            memory_call(addr, &phone, "DELETE", &format!("{NOTES}/{}", ids[6]), None).await;
         assert_eq!(code, 204);
         let (code, r) = memory_call(addr, &phone, "POST", NOTES, Some(body)).await;
-        assert_eq!((code, r), (200, json!({"id": 51})));
+        assert_eq!(code, 200, "{r}");
+        // Un id nuevo: ni el de una que hay ni el de la borrada.
+        assert!(!ids.contains(&r["id"].as_u64().unwrap()), "{r}");
     }
 
     /// Un fichero que no se puede leer: 500 con el error, también `GET` (y no se pisa).
