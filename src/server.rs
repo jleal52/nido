@@ -2550,7 +2550,7 @@ impl AppState {
                 .await;
                 match r {
                     Ok(l) => learned |= l,
-                    Err(e) => memory_sync_failed(&m.name, code.into_inner(), &e),
+                    Err(e) => memory_sync_failed(m, code.into_inner(), &e),
                 }
             }
             if !learned || others.len() < 2 {
@@ -2679,23 +2679,54 @@ fn spawn_group(state: Arc<AppState>) {
     });
 }
 
-/// Un equipo con el que no se pudo juntar la memoria de la voz. Que no conteste (apagado, sin
-/// conexión: 502) o no conozca la copia (un nido de antes: 400, 404 o 501) es normal y no se
-/// apunta: ya se juntará. Lo demás (un error suyo al leer o guardar, una respuesta que no se
-/// entiende) sí, como mucho una vez cada hora.
-fn memory_sync_failed(name: &str, code: u16, e: &str) {
-    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    if matches!(code, 400 | 404 | 501 | 502) {
-        return;
+/// Lo que se apunta de un equipo con el que no se pudo juntar la memoria de la voz, o nada si es
+/// lo normal: que no conteste (apagado, sin conexión: 502) o no conozca la copia (un nido de
+/// antes: 404, 501, o el 400 de «no se puede pedir desde otro equipo»); ya se juntará. Lo demás sí:
+/// otro 400 (lo que se manda no se entiende allí), un error suyo al leer o guardar, una respuesta
+/// que no se entiende (sin código, 0) o el 409 de una petición caducada, que suele ser el reloj.
+fn memory_sync_message(name: &str, code: u16, e: &str) -> Option<String> {
+    let old_nido = code == 400 && e.contains("no se puede pedir desde otro equipo");
+    if old_nido || matches!(code, 404 | 501 | 502) {
+        return None;
     }
-    let mut said = SAID
+    let mut said = format!("no se pudo juntar la memoria de la voz con {name}: {e}");
+    if code == 409 {
+        said.push_str(" (¿va mal el reloj de uno de los dos equipos?)");
+    }
+    Some(said)
+}
+
+/// ¿Se apunta ahora lo de `key`? Como mucho una vez cada hora por equipo: lo dicho de uno no
+/// calla a otro.
+fn memory_sync_say_now(
+    said: &std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    key: &str,
+    now: std::time::Instant,
+) -> bool {
+    let mut said = said
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if said.is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
-        return;
+    if said
+        .get(key)
+        .is_some_and(|&t| now.saturating_duration_since(t) < Duration::from_secs(3600))
+    {
+        return false;
     }
-    *said = Some(std::time::Instant::now());
-    eprintln!("nido: no se pudo juntar la memoria de la voz con {name}: {e}");
+    said.insert(key.to_owned(), now);
+    true
+}
+
+/// Un equipo con el que no se pudo juntar la memoria de la voz: se apunta si toca (ver
+/// `memory_sync_message` y `memory_sync_say_now`).
+fn memory_sync_failed(m: &crate::group::Member, code: u16, e: &str) {
+    static SAID: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(msg) = memory_sync_message(&m.name, code, e)
+        && memory_sync_say_now(&SAID, &m.id, std::time::Instant::now())
+    {
+        eprintln!("nido: {msg}");
+    }
 }
 
 /// La memoria de la voz, en todos los equipos del grupo: se junta con la de los demás con cada
@@ -7253,6 +7284,53 @@ mod tests {
         )
         .unwrap();
         assert!(raw["cleared_at"].as_u64().unwrap() > 0, "{raw}");
+    }
+
+    /// Lo que se apunta al no poder juntar la memoria de la voz con otro equipo.
+    #[test]
+    fn what_is_said_when_the_voice_memory_cannot_be_joined() {
+        // Lo normal (apagado, sin conexión o un nido de antes), nada.
+        for (code, e) in [
+            (502, e2e::NO_PEER),
+            (404, "no hay ninguna herramienta \"voice_memory\""),
+            (501, "este equipo no atiende peticiones de otros"),
+            (400, "«voice_memory» no se puede pedir desde otro equipo"),
+        ] {
+            assert_eq!(memory_sync_message("Mac", code, e), None, "{code} {e}");
+        }
+        // Otro 400 (lo que se manda no se entiende allí), sí.
+        assert_eq!(
+            memory_sync_message("Mac", 400, "petición no válida: x").as_deref(),
+            Some("no se pudo juntar la memoria de la voz con Mac: petición no válida: x")
+        );
+        // El 409 de la hora de la petición: el reloj.
+        let skew = memory_sync_message("Mac", 409, "petición caducada o repetida").unwrap();
+        assert!(skew.contains("reloj"), "{skew}");
+        assert!(memory_sync_message("Mac", 500, "disco lleno").is_some());
+        assert!(memory_sync_message("Mac", 0, "respuesta no válida del otro equipo: x").is_some());
+    }
+
+    /// Como mucho una vez cada hora por equipo: lo dicho de uno no calla a otro.
+    #[test]
+    fn memory_sync_failures_are_said_once_an_hour_per_machine() {
+        let said = std::sync::Mutex::new(std::collections::HashMap::new());
+        let t0 = std::time::Instant::now();
+        assert!(memory_sync_say_now(&said, "mac", t0));
+        assert!(!memory_sync_say_now(
+            &said,
+            "mac",
+            t0 + Duration::from_secs(60)
+        ));
+        assert!(memory_sync_say_now(
+            &said,
+            "wsl",
+            t0 + Duration::from_secs(60)
+        ));
+        assert!(memory_sync_say_now(
+            &said,
+            "mac",
+            t0 + Duration::from_secs(3601)
+        ));
     }
 
     /// Un nido en `dir/name`, sin hub (a los demás equipos se llega con `set_peer_link`).
