@@ -1018,6 +1018,9 @@ struct AnswerArgs {
 #[serde(deny_unknown_fields)]
 struct AlertArgs {
     text: String,
+    /// `low`, `normal` (sin ella) o `urgent`: ver [`server::Urgency::of_json`].
+    #[serde(default)]
+    urgency: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -2600,6 +2603,8 @@ async fn tool_alert(st: &Arc<AppState>, caller: &Session, args: Value) -> Reply 
     let Some(text) = server::alert_text(&a.text) else {
         return Err(fail(StatusCode::BAD_REQUEST, "la alerta no tiene texto"));
     };
+    let _urgency = server::Urgency::of_json(a.urgency.as_ref())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     st.session_alert(&caller.id, &text)
         .await
         .map_err(Fail::from)?;
@@ -4594,6 +4599,10 @@ mod tests {
         );
         assert_eq!(en("modelo no válido: \"-x\""), "invalid model: \"-x\"");
         assert_eq!(en("argumentos no válidos: x"), "invalid arguments: x");
+        assert_eq!(
+            en("urgencia no válida: «alta» (low, normal o urgent)"),
+            "invalid urgency: «alta» (low, normal or urgent)"
+        );
         assert_eq!(
             en("no hay ninguna herramienta \"send\""),
             "there is no tool \"send\""

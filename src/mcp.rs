@@ -208,6 +208,8 @@ struct Arg {
     about: &'static str,
     /// Para un `array`: el esquema de cada elemento.
     items: Option<fn() -> Value>,
+    /// Para un `string` que solo admite unos valores: cuáles (`enum` en el esquema).
+    choices: &'static [&'static str],
 }
 
 struct Tool {
@@ -225,6 +227,7 @@ const fn req(name: &'static str, ty: &'static str, about: &'static str) -> Arg {
         required: true,
         about,
         items: None,
+        choices: &[],
     }
 }
 
@@ -235,6 +238,7 @@ const fn opt(name: &'static str, ty: &'static str, about: &'static str) -> Arg {
         required: false,
         about,
         items: None,
+        choices: &[],
     }
 }
 
@@ -264,6 +268,7 @@ const PHASES: Arg = Arg {
     required: true,
     about: "The phases, in order, each with its tasks in order.",
     items: Some(phases_items),
+    choices: &[],
 };
 
 /// El esquema de una fase de `plan_set`.
@@ -427,8 +432,25 @@ const TOOLS: &[Tool] = &[
         any_of: &[],
         name: "alert",
         about: "Notify the user on their phone. Use it when the user asked to be notified \
-                about something.",
-        args: &[req("text", "string", "What to tell the user.")],
+                about something. Set urgency to urgent only for a serious incident that needs \
+                the user's attention right away (an outage, data loss, a security problem) or \
+                when the user asked for it: it rings even when the user has paused notifications \
+                and can break through the phone's Do Not Disturb or Focus. Set it to low for \
+                something merely informative: it arrives silently.",
+        args: &[
+            req("text", "string", "What to tell the user."),
+            Arg {
+                choices: &["low", "normal", "urgent"],
+                ..opt(
+                    "urgency",
+                    "string",
+                    "low, normal (the default) or urgent: urgent only for a serious incident \
+                     that needs the user's attention right away (an outage, data loss, a \
+                     security problem) or when the user asked for it; low for something merely \
+                     informative.",
+                )
+            },
+        ],
     },
     Tool {
         any_of: &[],
@@ -737,6 +759,9 @@ fn schema(tool: &Tool) -> Value {
                 if let Some(items) = a.items {
                     p["items"] = items();
                 }
+                if !a.choices.is_empty() {
+                    p["enum"] = json!(a.choices);
+                }
                 p
             })
         })
@@ -787,6 +812,9 @@ fn bad_value(a: &Arg, v: &Value) -> Option<String> {
         "number" if !v.is_number() => Some(format!("`{k}` must be a number")),
         "integer" if !v.is_u64() => Some(format!("`{k}` must be an integer >= 0")),
         "array" if !v.is_array() => Some(format!("`{k}` must be an array")),
+        _ if !a.choices.is_empty() && !v.as_str().is_some_and(|s| a.choices.contains(&s)) => {
+            Some(format!("`{k}` must be one of: {}", a.choices.join(", ")))
+        }
         _ => None,
     }
 }
@@ -1383,6 +1411,60 @@ mod tests {
         // Aparcado por un Claude fuera de nido, o por nadie: sin sesión, aunque la herede.
         assert_eq!(session_through(own(), Some(None)), None);
         assert_eq!(session_through(own(), Some(Some("../x".into()))), None);
+    }
+
+    /// `alert` lleva la urgencia, opcional y de una lista: un valor de fuera no llega a nido.
+    #[test]
+    fn alert_takes_an_urgency() {
+        let (mut st, f) = with(Ok(json!({"ok": true})));
+        let out = handle(
+            &mut st,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        let tools = out[0]["result"]["tools"].as_array().unwrap();
+        let alert = tools.iter().find(|t| t["name"] == "alert").unwrap();
+        let urgency = &alert["inputSchema"]["properties"]["urgency"];
+        assert_eq!(urgency["type"], "string");
+        assert_eq!(urgency["enum"], json!(["low", "normal", "urgent"]));
+        assert_eq!(alert["inputSchema"]["required"], json!(["text"]));
+        let about = alert["description"].as_str().unwrap();
+        for want in [
+            "urgent only for a serious incident",
+            "or when the user asked for it",
+            "low for something merely informative",
+        ] {
+            assert!(about.contains(want), "{want}: {about}");
+        }
+
+        let r = call(&mut st, "alert", json!({"text": "x", "urgency": "alta"}));
+        assert_eq!(r["isError"], true);
+        let e = r["content"][0]["text"].as_str().unwrap();
+        assert!(
+            e.contains("`urgency` must be one of: low, normal, urgent"),
+            "{e}"
+        );
+        let r = call(&mut st, "alert", json!({"text": "x", "urgency": 1}));
+        assert_eq!(r["isError"], true);
+        assert!(f.calls.lock().unwrap().is_empty());
+
+        let r = call(
+            &mut st,
+            "alert",
+            json!({"text": "se cayó la base", "urgency": "urgent"}),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        let r = call(&mut st, "alert", json!({"text": "listo"}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            [
+                (
+                    "alert".to_owned(),
+                    json!({"text": "se cayó la base", "urgency": "urgent"})
+                ),
+                ("alert".to_owned(), json!({"text": "listo"})),
+            ]
+        );
     }
 
     #[test]

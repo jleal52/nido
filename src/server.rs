@@ -378,6 +378,45 @@ struct Alert {
     kind: AlertKind,
 }
 
+/// Cuánto urge una alerta (`alert`), de menos a más. Va dentro del aviso cifrado (`urgency`, sin
+/// el campo si es normal): la app calla las bajas siempre y deja sonar las urgentes aunque
+/// esté en pausa. Lo demás («Te necesita», «Terminó», los envíos, los secretos) es normal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    /// Algo que solo informa: llega en silencio.
+    Low,
+    #[default]
+    Normal,
+    /// Una incidencia grave o algo que el usuario pidió así: suena aunque la app esté en pausa.
+    Urgent,
+}
+
+impl Urgency {
+    /// La urgencia de su nombre (`low`, `normal`, `urgent`); sin ella, normal. Con otra cosa, el
+    /// error que se le da a quien la pidió.
+    pub(crate) fn parse(name: Option<&str>) -> Result<Urgency, String> {
+        match name {
+            None | Some("normal") => Ok(Urgency::Normal),
+            Some("low") => Ok(Urgency::Low),
+            Some("urgent") => Ok(Urgency::Urgent),
+            Some(other) => Err(format!(
+                "urgencia no válida: «{other}» (low, normal o urgent)"
+            )),
+        }
+    }
+
+    /// Como [`Urgency::parse`], de lo que llegó en el JSON de la petición (`null`: sin ella).
+    /// Se mira aquí y no al leer el JSON: así el error es un 400 que dice cuáles valen.
+    pub(crate) fn of_json(v: Option<&serde_json::Value>) -> Result<Urgency, String> {
+        match v {
+            None | Some(serde_json::Value::Null) => Urgency::parse(None),
+            Some(serde_json::Value::String(s)) => Urgency::parse(Some(s)),
+            Some(other) => Urgency::parse(Some(&other.to_string())),
+        }
+    }
+}
+
 /// Antes de avisar se espera un poco: si en ese tiempo la ves (en la web, en la app) o sigue
 /// sola, no hace falta.
 const ALERT_DELAY: Duration = Duration::from_secs(6);
@@ -4226,6 +4265,9 @@ async fn api_seen(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Re
 #[derive(Deserialize)]
 struct AlertRequest {
     text: String,
+    /// `low`, `normal` (sin ella) o `urgent`: ver [`Urgency::of_json`].
+    #[serde(default)]
+    urgency: Option<serde_json::Value>,
 }
 
 /// La sesión avisa al usuario (la herramienta `alert` del MCP de nido).
@@ -4236,6 +4278,10 @@ async fn api_alert(
 ) -> Response {
     let Some(text) = alert_text(&req.text) else {
         return error(StatusCode::BAD_REQUEST, "la alerta no tiene texto");
+    };
+    let _urgency = match Urgency::of_json(req.urgency.as_ref()) {
+        Ok(u) => u,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     match st.session_alert(&id, &text).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
@@ -8443,6 +8489,97 @@ mod tests {
         assert!(!registers_mcp(Some("/tmp/nido-a".into()), None));
         assert!(!registers_mcp(Some("/tmp/nido-a".into()), Some("0".into())));
         assert!(registers_mcp(Some("/tmp/nido-a".into()), Some("1".into())));
+    }
+
+    /// Una sesión de prueba (parada, sin Claude) en `cwd`.
+    fn plain_session(name: &str, cwd: &std::path::Path) -> Session {
+        Session {
+            id: new_id(),
+            name: name.into(),
+            cwd: cwd.to_owned(),
+            argv: vec!["true".into()],
+            env: vec![],
+            autostart: false,
+            created: 0,
+            claude: None,
+            folder: None,
+            finished: 0,
+            stopped: 0,
+            seen: 0,
+            opened_by: None,
+            alerts: vec![],
+        }
+    }
+
+    #[test]
+    fn urgency_from_its_name() {
+        assert_eq!(Urgency::parse(None), Ok(Urgency::Normal));
+        assert_eq!(Urgency::parse(Some("low")), Ok(Urgency::Low));
+        assert_eq!(Urgency::parse(Some("normal")), Ok(Urgency::Normal));
+        assert_eq!(Urgency::parse(Some("urgent")), Ok(Urgency::Urgent));
+        for bad in ["alta", "Urgent", "", " low"] {
+            assert_eq!(
+                Urgency::parse(Some(bad)),
+                Err(format!(
+                    "urgencia no válida: «{bad}» (low, normal o urgent)"
+                ))
+            );
+        }
+        // De menos a más: lo que junta un push lleva la más alta.
+        assert!(Urgency::Low < Urgency::Normal && Urgency::Normal < Urgency::Urgent);
+        assert_eq!(Urgency::default(), Urgency::Normal);
+        assert_eq!(serde_json::to_value(Urgency::Urgent).unwrap(), "urgent");
+    }
+
+    /// `POST /api/v1/sessions/{id}/alert` lleva la urgencia, opcional; una que no es de la lista
+    /// es un 400 que dice cuáles valen (no el 422 del extractor).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_alert_route_takes_an_urgency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, addr, _) = memory_server(tmp.path()).await;
+        let id = st
+            .registry
+            .lock()
+            .await
+            .add(plain_session("api", tmp.path()))
+            .unwrap()
+            .id;
+        let path = format!("/api/v1/sessions/{id}/alert");
+        for bad in [json!("alta"), json!(3)] {
+            let (code, e) = memory_call(
+                addr,
+                "local",
+                "POST",
+                &path,
+                Some(json!({"text": "x", "urgency": bad})),
+            )
+            .await;
+            assert_eq!(code, 400, "{bad}: {e}");
+        }
+        let (_, e) = memory_call(
+            addr,
+            "local",
+            "POST",
+            &path,
+            Some(json!({"text": "x", "urgency": "alta"})),
+        )
+        .await;
+        assert_eq!(
+            e["error"],
+            "invalid urgency: «alta» (low, normal or urgent)"
+        );
+        for body in [
+            json!({"text": "una"}),
+            json!({"text": "dos", "urgency": null}),
+            json!({"text": "tres", "urgency": "low"}),
+            json!({"text": "cuatro", "urgency": "normal"}),
+            json!({"text": "cinco", "urgency": "urgent"}),
+        ] {
+            let (code, r) = memory_call(addr, "local", "POST", &path, Some(body.clone())).await;
+            assert_eq!(code, 200, "{body}: {r}");
+        }
+        let alerts = st.registry.lock().await.get(&id).unwrap().alerts.clone();
+        assert_eq!(alerts.len(), 5);
     }
 
     #[test]
