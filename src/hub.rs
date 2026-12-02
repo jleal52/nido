@@ -2660,6 +2660,28 @@ pub(crate) mod fake {
         Recorder { addr, got, tell }
     }
 
+    /// Abre un aviso cifrado con [`seal`] (lo que hace la app): el JSON, tal cual.
+    pub fn unseal(push_key_b64: &str, e: &str) -> String {
+        let key = B64.decode(push_key_b64).unwrap();
+        let raw = B64.decode(e).unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
+            .unwrap();
+        String::from_utf8(plain).unwrap()
+    }
+
+    /// Un hub de mentira (el que graba) que da por enviado cada aviso.
+    pub async fn pushing() -> Recorder {
+        recording(|v| {
+            let req = v.get("push")?["req"].clone();
+            Some(Reply::Send(
+                serde_json::json!({ "pushed": { "req": req, "ok": true } }),
+            ))
+        })
+        .await
+    }
+
     /// Un equipo de prueba para el lado del nido.
     pub struct Host {
         id: e2e::Identity,

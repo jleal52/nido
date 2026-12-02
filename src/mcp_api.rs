@@ -2603,9 +2603,9 @@ async fn tool_alert(st: &Arc<AppState>, caller: &Session, args: Value) -> Reply 
     let Some(text) = server::alert_text(&a.text) else {
         return Err(fail(StatusCode::BAD_REQUEST, "la alerta no tiene texto"));
     };
-    let _urgency = server::Urgency::of_json(a.urgency.as_ref())
+    let urgency = server::Urgency::of_json(a.urgency.as_ref())
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
-    st.session_alert(&caller.id, &text)
+    st.session_alert(&caller.id, &text, urgency)
         .await
         .map_err(Fail::from)?;
     Ok(json!({ "ok": true }))
