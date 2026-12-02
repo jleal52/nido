@@ -441,6 +441,17 @@ async fn mcp_api_end_to_end() {
     assert_eq!(alerts[0].text, "listo");
     let (code, _) = tool(addr, me, "alert", json!({"text": "   "})).await;
     assert_eq!(code, 400);
+    // Con su urgencia (opcional); una que no es de la lista, 400 con las que valen.
+    let (code, e) = tool(addr, me, "alert", json!({"text": "x", "urgency": "alta"})).await;
+    assert_eq!(code, 400, "{e}");
+    assert_eq!(
+        e["error"],
+        "invalid urgency: «alta» (low, normal or urgent)"
+    );
+    for u in ["low", "normal", "urgent"] {
+        let (code, r) = tool(addr, me, "alert", json!({"text": u, "urgency": u})).await;
+        assert_eq!(code, 200, "{u}: {r}");
+    }
 
     // El plan: lo pone y lo marca la sesión que llama; la lista de la API lleva su resumen y
     // `GET …/plan`, el plan entero.

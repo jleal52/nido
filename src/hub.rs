@@ -2563,6 +2563,11 @@ pub(crate) mod fake {
         /// Lo de dentro del siguiente texto del nido que sea `{kind: …}` (los demás se saltan).
         /// La firma (`pub`) es lo primero de cada conexión.
         pub async fn next(&mut self, kind: &str) -> serde_json::Value {
+            self.next_in(kind, Duration::from_secs(10)).await
+        }
+
+        /// Como [`Recorder::next`], esperando como mucho `limit`.
+        pub async fn next_in(&mut self, kind: &str, limit: Duration) -> serde_json::Value {
             let wait = async {
                 loop {
                     let mut v = self.got.recv().await.expect("el hub de mentira se cerró");
@@ -2571,7 +2576,7 @@ pub(crate) mod fake {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(10), wait)
+            tokio::time::timeout(limit, wait)
                 .await
                 .unwrap_or_else(|_| panic!("no llegó «{kind}»"))
         }
@@ -2658,6 +2663,28 @@ pub(crate) mod fake {
             }
         });
         Recorder { addr, got, tell }
+    }
+
+    /// Abre un aviso cifrado con [`seal`] (lo que hace la app): el JSON, tal cual.
+    pub fn unseal(push_key_b64: &str, e: &str) -> String {
+        let key = B64.decode(push_key_b64).unwrap();
+        let raw = B64.decode(e).unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
+            .unwrap();
+        String::from_utf8(plain).unwrap()
+    }
+
+    /// Un hub de mentira (el que graba) que da por enviado cada aviso.
+    pub async fn pushing() -> Recorder {
+        recording(|v| {
+            let req = v.get("push")?["req"].clone();
+            Some(Reply::Send(
+                serde_json::json!({ "pushed": { "req": req, "ok": true } }),
+            ))
+        })
+        .await
     }
 
     /// Un equipo de prueba para el lado del nido.

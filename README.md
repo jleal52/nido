@@ -162,7 +162,16 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   has a pending question or has subagents or commands running in the background, unless asked with
   `force`; a session can't stop itself.
 - `alert`: a notification to your phone (and a 🔔 in `nido ls` and in the apps), for when you
-  asked to be told about something.
+  asked to be told about something. It takes an optional `urgency`: `low` (something merely
+  informative: it arrives silently), `normal` (the default) or `urgent` (only for a serious incident
+  that needs you right away, or when you explicitly asked for an urgent alert; otherwise it stays
+  normal). An urgent alert goes out at once, outside the
+  limit of one notification every 30 seconds per session, with «⚠️» before its title; it rings
+  even when you have paused notifications in the app and can break through Do Not Disturb or Focus
+  if you allow it (on iOS it is *time-sensitive*; on Android it goes through the «Urgent»
+  channel). At most one urgent alert per minute and session: the rest go as normal ones. The
+  urgency travels inside the encrypted notification: the hub doesn't see it, and an older app
+  treats every alert as normal.
 - `secret`: asks you for a token or a password without it going through the conversation (see
   [Secrets, texts and files](#secrets-texts-and-files)).
 - `clipboard`: a text for you to copy (a box with a Copy button in the web and the app), and a

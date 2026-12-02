@@ -378,6 +378,46 @@ struct Alert {
     kind: AlertKind,
 }
 
+/// Cuánto urge una alerta (`alert`), de menos a más. Va dentro del aviso cifrado (`urgency`, sin
+/// el campo si es normal): la app calla las bajas siempre y deja sonar las urgentes aunque
+/// esté en pausa. Lo demás («Te necesita», «Terminó», los envíos, los secretos) es normal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    /// Algo que solo informa: llega en silencio.
+    Low,
+    #[default]
+    Normal,
+    /// Una incidencia grave o algo que el usuario pidió así: suena aunque la app esté en pausa.
+    Urgent,
+}
+
+impl Urgency {
+    /// La urgencia de su nombre (`low`, `normal`, `urgent`); sin ella, normal. Con otra cosa, el
+    /// error que se le da a quien la pidió.
+    pub(crate) fn parse(name: Option<&str>) -> Result<Urgency, String> {
+        match name {
+            None | Some("normal") => Ok(Urgency::Normal),
+            Some("low") => Ok(Urgency::Low),
+            Some("urgent") => Ok(Urgency::Urgent),
+            Some(other) => Err(format!(
+                "urgencia no válida: «{other}» (low, normal o urgent)"
+            )),
+        }
+    }
+
+    /// Como [`Urgency::parse`], de lo que llegó en el JSON de la petición (`null` o vacía: sin
+    /// ella). Se mira aquí y no al leer el JSON: así el error es un 400 que dice cuáles valen.
+    pub(crate) fn of_json(v: Option<&serde_json::Value>) -> Result<Urgency, String> {
+        match v {
+            None | Some(serde_json::Value::Null) => Urgency::parse(None),
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => Urgency::parse(None),
+            Some(serde_json::Value::String(s)) => Urgency::parse(Some(s)),
+            Some(other) => Urgency::parse(Some(&other.to_string())),
+        }
+    }
+}
+
 /// Antes de avisar se espera un poco: si en ese tiempo la ves (en la web, en la app) o sigue
 /// sola, no hace falta.
 const ALERT_DELAY: Duration = Duration::from_secs(6);
@@ -385,6 +425,8 @@ const ALERT_DELAY: Duration = Duration::from_secs(6);
 const FINISHED_DELAY: Duration = Duration::from_secs(20);
 /// Como mucho un push de alertas por sesión en este tiempo.
 const ALERT_EVERY: Duration = Duration::from_secs(30);
+/// Como mucho una alerta urgente por sesión en este tiempo (las de más van como normales).
+const URGENT_EVERY: Duration = Duration::from_secs(60);
 /// El texto de una alerta, como mucho (en caracteres).
 const ALERT_MAX_CHARS: usize = 500;
 
@@ -408,14 +450,18 @@ struct Held {
     kind: Option<NoteKind>,
     text: String,
     only_alerts: bool,
+    /// La más alta de las que se juntaron.
+    urgency: Urgency,
 }
 
 /// El freno de las notas que mandan las sesiones (alertas y envíos): cuándo salió el último push
-/// de cada sesión y las que se juntaron mientras tanto.
+/// de cada sesión y las que se juntaron mientras tanto. Las urgentes van aparte: cuándo salió
+/// la última de cada sesión.
 #[derive(Debug, Default)]
 struct AlertThrottle {
     last: std::collections::HashMap<String, std::time::Instant>,
     held: std::collections::HashMap<String, Held>,
+    urgent: std::collections::HashMap<String, std::time::Instant>,
 }
 
 impl AlertThrottle {
@@ -425,17 +471,40 @@ impl AlertThrottle {
         session: &str,
         kind: Option<NoteKind>,
         text: &str,
+        urgency: Urgency,
         now: std::time::Instant,
     ) -> Offer {
         // Antes de mirar el freno: si sale ya, se lleva también las que esperaban, y si no,
         // `pending` dice si es la primera (la que pone el reloj).
-        self.hold(session, kind, text);
+        self.hold(session, kind, text, urgency);
         if self.allow(session, now) {
             Offer::Now
         } else if self.pending(session) == 1 {
             Offer::Schedule(self.remaining(session, now))
         } else {
             Offer::Joined
+        }
+    }
+
+    /// Si una alerta urgente puede salir ahora, sin pasar por el freno (ni contar para él): como
+    /// mucho una por `URGENT_EVERY`. Si puede, cuenta desde ahora.
+    fn urgent(&mut self, session: &str, now: std::time::Instant) -> bool {
+        if self
+            .urgent
+            .get(session)
+            .is_some_and(|t| now.saturating_duration_since(*t) < URGENT_EVERY)
+        {
+            return false;
+        }
+        self.urgent.insert(session.to_owned(), now);
+        true
+    }
+
+    /// La urgente que contó en `at` no salió (sin teléfonos, ya leída, el hub no la dio por
+    /// enviada): su minuto no cuenta. Si entre tanto contó otra, se queda la de esa.
+    fn spare_urgent(&mut self, session: &str, at: std::time::Instant) {
+        if self.urgent.get(session) == Some(&at) {
+            self.urgent.remove(session);
         }
     }
 
@@ -460,14 +529,16 @@ impl AlertThrottle {
     }
 
     /// Apunta una para el siguiente push.
-    fn hold(&mut self, session: &str, kind: Option<NoteKind>, text: &str) {
+    fn hold(&mut self, session: &str, kind: Option<NoteKind>, text: &str, urgency: Urgency) {
         let h = self.held.entry(session.to_owned()).or_insert(Held {
             count: 0,
             kind: None,
             text: String::new(),
             only_alerts: true,
+            urgency,
         });
         h.count += 1;
+        h.urgency = h.urgency.max(urgency);
         h.only_alerts &= kind.is_none();
         h.kind = kind;
         h.text = text.to_owned();
@@ -514,6 +585,20 @@ fn push_text(name: &str, host: &str, h: &Held) -> (String, String) {
         n => format!("{n} envíos de {name}"),
     };
     (format!("{icon} {name} ({host})"), body)
+}
+
+/// La clave de colapso de un aviso: agrupa en la pantalla de bloqueo los de la misma sesión (el
+/// siguiente sustituye al anterior), sin decirle al hub cuál es. Una urgente lleva otra (el hash
+/// de `session!`): así el siguiente aviso de la sesión no la sustituye.
+fn collapse_key(session: &str, urgency: Urgency) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if urgency == Urgency::Urgent {
+        format!("{session}!").hash(&mut h);
+    } else {
+        session.hash(&mut h);
+    }
+    format!("{:x}", h.finish())
 }
 
 /// El texto de una alerta, sin caracteres de control (salvo saltos de línea y tabuladores: ni
@@ -1919,7 +2004,26 @@ fn attention(sessions: &[SessionView]) -> usize {
 impl AppState {
     /// Manda un aviso, cifrado para cada uno, a los teléfonos emparejados que pueden recibirlos
     /// (los que tienen handle en el hub). Olvida los que ya no existen. Devuelve los fallos.
-    async fn push_all(&self, title: &str, body: &str, session: &str, badge: usize) -> Vec<String> {
+    async fn push_all(
+        &self,
+        title: &str,
+        body: &str,
+        session: &str,
+        badge: usize,
+        urgency: Urgency,
+    ) -> Vec<String> {
+        self.push_sent(title, body, session, badge, urgency).await.1
+    }
+
+    /// Como [`AppState::push_all`], y además a cuántos teléfonos salió.
+    async fn push_sent(
+        &self,
+        title: &str,
+        body: &str,
+        session: &str,
+        badge: usize,
+        urgency: Urgency,
+    ) -> (usize, Vec<String>) {
         let phones: Vec<e2e::Phone> = self
             .phones
             .lock()
@@ -1929,15 +2033,14 @@ impl AppState {
             .filter(|p| p.handle.is_some())
             .cloned()
             .collect();
-        let content =
+        let mut content =
             serde_json::json!({ "title": title, "body": body, "session": session, "badge": badge });
-        // Agrupa en la pantalla de bloqueo los de la misma sesión, sin decirle al hub cuál es.
-        let collapse = format!("{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            session.hash(&mut h);
-            h.finish()
-        });
+        // Sin el campo si es normal: así lo entiende también una app de antes.
+        if urgency != Urgency::Normal {
+            content["urgency"] = serde_json::json!(urgency);
+        }
+        let collapse = collapse_key(session, urgency);
+        let mut sent = 0;
         let mut failed = Vec::new();
         for p in phones {
             let (Some(handle), Some(e)) = (p.handle.as_deref(), hub::seal(&p.push_key, &content))
@@ -1945,7 +2048,7 @@ impl AppState {
                 continue;
             };
             match self.hub.push(handle, e, &collapse).await {
-                Ok(()) => {}
+                Ok(()) => sent += 1,
                 Err(hub::PushError::Gone(r)) => {
                     eprintln!("nido: {} ya no recibe avisos ({r})", p.name);
                     let _ = self.phones.lock().expect("teléfonos").forget_handle(handle);
@@ -1957,7 +2060,7 @@ impl AppState {
                 }
             }
         }
-        failed
+        (sent, failed)
     }
 
     /// La vista de una sesión y el número del icono, según la última lista.
@@ -1978,7 +2081,8 @@ impl AppState {
         })
         .await;
         if let Some((title, body, badge)) = self.alert_push(&a).await {
-            self.push_all(&title, &body, &a.session, badge).await;
+            self.push_all(&title, &body, &a.session, badge, Urgency::Normal)
+                .await;
         }
     }
 
@@ -2076,7 +2180,7 @@ impl AppState {
         }
         let text = format!("Espera a que confíes en la carpeta {}", s.cwd.display());
         if let Some(text) = alert_text(&text) {
-            let _ = self.session_alert(id, &text).await;
+            let _ = self.session_alert(id, &text, Urgency::Normal).await;
         }
     }
 
@@ -2100,26 +2204,29 @@ impl AppState {
                 .any(|p| p.handle.is_some())
     }
 
-    /// Una sesión manda una alerta al usuario (`text` ya limpio, de `alert_text`); ver
-    /// [`AppState::session_note`].
+    /// Una sesión manda una alerta al usuario (`text` ya limpio, de `alert_text`) con su
+    /// urgencia; ver [`AppState::session_note`].
     pub async fn session_alert(
         self: &Arc<Self>,
         id: &str,
         text: &str,
+        urgency: Urgency,
     ) -> Result<(), RegistryError> {
-        self.session_note(id, None, text, None).await
+        self.session_note(id, None, text, None, urgency).await
     }
 
     /// Una nota de la sesión para el usuario (`text` ya limpio): se apunta, se redibuja la lista
     /// y sale un push a los teléfonos (como mucho uno cada 30 s por sesión; las demás se juntan
-    /// en el siguiente). «Sin contestar» (`NoteKind::Secret`) no lleva push: ya se avisó al
-    /// preguntar. No espera al push.
+    /// en el siguiente, con la urgencia más alta de las que junta). Una urgente sale aparte y al
+    /// momento, como mucho una por minuto (las de más, como normales). «Sin contestar»
+    /// (`NoteKind::Secret`) no lleva push: ya se avisó al preguntar. No espera al push.
     pub async fn session_note(
         self: &Arc<Self>,
         id: &str,
         kind: Option<NoteKind>,
         text: &str,
         item: Option<&str>,
+        urgency: Urgency,
     ) -> Result<(), RegistryError> {
         let id = {
             let mut reg = self.registry.lock().await;
@@ -2134,13 +2241,31 @@ impl AppState {
         if kind == Some(NoteKind::Secret) || !self.can_push() {
             return Ok(());
         }
-        let offer = self.alert_throttle.lock().expect("freno").offer(
-            &id,
-            kind,
-            text,
-            std::time::Instant::now(),
-        );
+        let now = std::time::Instant::now();
+        let offer = {
+            let mut throttle = self.alert_throttle.lock().expect("freno");
+            if urgency == Urgency::Urgent && throttle.urgent(&id, now) {
+                None
+            } else {
+                // La segunda urgente del minuto, como normal.
+                Some(throttle.offer(&id, kind, text, urgency.min(Urgency::Normal), now))
+            }
+        };
         let st = self.clone();
+        let Some(offer) = offer else {
+            let text = text.to_owned();
+            tokio::spawn(async move {
+                // El minuto ya contó (así otra que llegue entre tanto no sale también urgente);
+                // si no sale, se devuelve.
+                if !st.urgent_push(&id, kind, &text).await {
+                    st.alert_throttle
+                        .lock()
+                        .expect("freno")
+                        .spare_urgent(&id, now);
+                }
+            });
+            return Ok(());
+        };
         match offer {
             Offer::Now => {
                 tokio::spawn(async move { st.flush_alerts(&id).await });
@@ -2178,7 +2303,32 @@ impl AppState {
         };
         let host = <Self as e2e::Host>::host_name(self);
         let (title, body) = push_text(&v.name, &host, &held);
-        self.push_all(&title, &body, id, badge).await;
+        self.push_all(&title, &body, id, badge, held.urgency).await;
+    }
+
+    /// Una alerta urgente: sale sola y al momento (sin juntarse con las que esperan al freno),
+    /// con «⚠️ » delante del título, si aún no se ha leído. Dice si salió (a algún teléfono).
+    async fn urgent_push(&self, id: &str, kind: Option<NoteKind>, text: &str) -> bool {
+        if !self.can_push() {
+            return false;
+        }
+        let (view, badge) = self.view_and_badge(id);
+        let Some(v) = view.filter(|v| still_alerting(v, AlertKind::Requested)) else {
+            return false;
+        };
+        let host = <Self as e2e::Host>::host_name(self);
+        let held = Held {
+            count: 1,
+            kind,
+            text: text.to_owned(),
+            only_alerts: kind.is_none(),
+            urgency: Urgency::Urgent,
+        };
+        let (title, body) = push_text(&v.name, &host, &held);
+        let (sent, _) = self
+            .push_sent(&format!("⚠️ {title}"), &body, id, badge, Urgency::Urgent)
+            .await;
+        sent > 0
     }
 
     /// Una sesión pide un secreto nuevo: push al momento («🔑 sesión (equipo)» / «pide
@@ -2201,7 +2351,8 @@ impl AppState {
         let body = format!("pide «{secret}»");
         let (st, id) = (self.clone(), id.to_owned());
         tokio::spawn(async move {
-            st.push_all(&title, &body, &id, badge).await;
+            st.push_all(&title, &body, &id, badge, Urgency::Normal)
+                .await;
         });
     }
 
@@ -3013,7 +3164,7 @@ async fn api_set_hub(State(st): State<Arc<AppState>>, Json(req): Json<HubReq>) -
 async fn api_push_test(State(st): State<Arc<AppState>>) -> Response {
     let badge = attention(&st.views.borrow().sessions);
     let failed: Vec<String> = st
-        .push_all("nido", "Aviso de prueba", "", badge)
+        .push_all("nido", "Aviso de prueba", "", badge, Urgency::Normal)
         .await
         .iter()
         .map(|f| tr(f))
@@ -4226,6 +4377,9 @@ async fn api_seen(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Re
 #[derive(Deserialize)]
 struct AlertRequest {
     text: String,
+    /// `low`, `normal` (sin ella) o `urgent`: ver [`Urgency::of_json`].
+    #[serde(default)]
+    urgency: Option<serde_json::Value>,
 }
 
 /// La sesión avisa al usuario (la herramienta `alert` del MCP de nido).
@@ -4237,7 +4391,11 @@ async fn api_alert(
     let Some(text) = alert_text(&req.text) else {
         return error(StatusCode::BAD_REQUEST, "la alerta no tiene texto");
     };
-    match st.session_alert(&id, &text).await {
+    let urgency = match Urgency::of_json(req.urgency.as_ref()) {
+        Ok(u) => u,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match st.session_alert(&id, &text, urgency).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => registry_error(e),
     }
@@ -8445,6 +8603,420 @@ mod tests {
         assert!(registers_mcp(Some("/tmp/nido-a".into()), Some("1".into())));
     }
 
+    /// Una sesión de prueba (parada, sin Claude) en `cwd`.
+    fn plain_session(name: &str, cwd: &std::path::Path) -> Session {
+        Session {
+            id: new_id(),
+            name: name.into(),
+            cwd: cwd.to_owned(),
+            argv: vec!["true".into()],
+            env: vec![],
+            autostart: false,
+            created: 0,
+            claude: None,
+            folder: None,
+            finished: 0,
+            stopped: 0,
+            seen: 0,
+            opened_by: None,
+            alerts: vec![],
+        }
+    }
+
+    #[test]
+    fn urgency_from_its_name() {
+        assert_eq!(Urgency::parse(None), Ok(Urgency::Normal));
+        assert_eq!(Urgency::parse(Some("low")), Ok(Urgency::Low));
+        assert_eq!(Urgency::parse(Some("normal")), Ok(Urgency::Normal));
+        assert_eq!(Urgency::parse(Some("urgent")), Ok(Urgency::Urgent));
+        for bad in ["alta", "Urgent", "", " low"] {
+            assert_eq!(
+                Urgency::parse(Some(bad)),
+                Err(format!(
+                    "urgencia no válida: «{bad}» (low, normal o urgent)"
+                ))
+            );
+        }
+        // Del JSON: `null`, `""` o solo espacios, como si no viniera.
+        for none in [json!(null), json!(""), json!("  ")] {
+            assert_eq!(Urgency::of_json(Some(&none)), Ok(Urgency::Normal), "{none}");
+        }
+        assert_eq!(Urgency::of_json(None), Ok(Urgency::Normal));
+        assert_eq!(Urgency::of_json(Some(&json!("low"))), Ok(Urgency::Low));
+        assert!(Urgency::of_json(Some(&json!(3))).is_err());
+        // De menos a más: lo que junta un push lleva la más alta.
+        assert!(Urgency::Low < Urgency::Normal && Urgency::Normal < Urgency::Urgent);
+        assert_eq!(Urgency::default(), Urgency::Normal);
+        assert_eq!(serde_json::to_value(Urgency::Urgent).unwrap(), "urgent");
+    }
+
+    /// `POST /api/v1/sessions/{id}/alert` lleva la urgencia, opcional; una que no es de la lista
+    /// es un 400 que dice cuáles valen (no el 422 del extractor).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_alert_route_takes_an_urgency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, addr, _) = memory_server(tmp.path()).await;
+        let id = st
+            .registry
+            .lock()
+            .await
+            .add(plain_session("api", tmp.path()))
+            .unwrap()
+            .id;
+        let path = format!("/api/v1/sessions/{id}/alert");
+        for bad in [json!("alta"), json!(3)] {
+            let (code, e) = memory_call(
+                addr,
+                "local",
+                "POST",
+                &path,
+                Some(json!({"text": "x", "urgency": bad})),
+            )
+            .await;
+            assert_eq!(code, 400, "{bad}: {e}");
+        }
+        let (_, e) = memory_call(
+            addr,
+            "local",
+            "POST",
+            &path,
+            Some(json!({"text": "x", "urgency": "alta"})),
+        )
+        .await;
+        assert_eq!(
+            e["error"],
+            "invalid urgency: «alta» (low, normal or urgent)"
+        );
+        for body in [
+            json!({"text": "una"}),
+            json!({"text": "dos", "urgency": null}),
+            json!({"text": "vacía", "urgency": ""}),
+            json!({"text": "tres", "urgency": "low"}),
+            json!({"text": "cuatro", "urgency": "normal"}),
+            json!({"text": "cinco", "urgency": "urgent"}),
+        ] {
+            let (code, r) = memory_call(addr, "local", "POST", &path, Some(body.clone())).await;
+            assert_eq!(code, 200, "{body}: {r}");
+        }
+        let alerts = st.registry.lock().await.get(&id).unwrap().alerts.clone();
+        assert_eq!(alerts.len(), 6);
+    }
+
+    /// Lo que se junta para un push lleva la urgencia más alta de lo que junta; la primera, la
+    /// suya (una baja sola sale baja).
+    #[test]
+    fn held_notes_keep_the_highest_urgency() {
+        let mut t = AlertThrottle::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let urgency = |t: &mut AlertThrottle| t.take("s").map(|h| h.urgency);
+        assert_eq!(t.offer("s", None, "una", Urgency::Low, t0), Offer::Now);
+        assert_eq!(urgency(&mut t), Some(Urgency::Low));
+        t.offer("s", None, "dos", Urgency::Low, at(1));
+        t.offer("s", None, "tres", Urgency::Low, at(2));
+        assert_eq!(urgency(&mut t), Some(Urgency::Low));
+        t.offer("s", None, "cuatro", Urgency::Low, at(3));
+        t.offer("s", Some(NoteKind::File), "a.pdf", Urgency::Normal, at(4));
+        t.offer("s", None, "cinco", Urgency::Low, at(5));
+        assert_eq!(urgency(&mut t), Some(Urgency::Normal));
+        t.offer("s", None, "seis", Urgency::Normal, at(6));
+        assert_eq!(urgency(&mut t), Some(Urgency::Normal));
+    }
+
+    /// Una sesión de prueba con un teléfono que recibe avisos, conectada a un hub de mentira
+    /// que los da por enviados.
+    async fn pushing_state(
+        dir: &std::path::Path,
+    ) -> (Arc<AppState>, e2e::Phone, hub::fake::Recorder, String) {
+        pushing_state_with(dir, hub::fake::pushing().await).await
+    }
+
+    /// Como [`pushing_state`], con el hub de mentira `rec`.
+    async fn pushing_state_with(
+        dir: &std::path::Path,
+        rec: hub::fake::Recorder,
+    ) -> (Arc<AppState>, e2e::Phone, hub::fake::Recorder, String) {
+        let st = hub_state(dir);
+        let phone = st
+            .phones
+            .lock()
+            .unwrap()
+            .add(&[1u8; 32], "tel", Some("tel-en-el-hub".into()))
+            .unwrap();
+        hub::fake::connect(&st.hub, st.clone(), rec.addr).await;
+        let id = st
+            .registry
+            .lock()
+            .await
+            .add(plain_session("api", dir))
+            .unwrap()
+            .id;
+        (st, phone, rec, id)
+    }
+
+    /// El siguiente aviso que llega al hub, ya abierto con la clave del teléfono.
+    async fn next_push(rec: &mut hub::fake::Recorder, phone: &e2e::Phone) -> String {
+        let p = rec.next("push").await;
+        assert_eq!(p["device"], "tel-en-el-hub");
+        hub::fake::unseal(&phone.push_key, p["e"].as_str().unwrap())
+    }
+
+    /// El aviso cifrado lleva `urgency` si no es normal (el hub no lo ve: va dentro).
+    #[tokio::test]
+    async fn the_sealed_push_carries_its_urgency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, _) = pushing_state(tmp.path()).await;
+        for (urgency, want) in [
+            (
+                Urgency::Low,
+                r#"{"badge":2,"body":"listo","session":"s1","title":"🔔 api (mac)","urgency":"low"}"#,
+            ),
+            (
+                Urgency::Normal,
+                r#"{"badge":2,"body":"listo","session":"s1","title":"🔔 api (mac)"}"#,
+            ),
+            (
+                Urgency::Urgent,
+                r#"{"badge":2,"body":"listo","session":"s1","title":"🔔 api (mac)","urgency":"urgent"}"#,
+            ),
+        ] {
+            let failed = st.push_all("🔔 api (mac)", "listo", "s1", 2, urgency).await;
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(next_push(&mut rec, &phone).await, want, "{urgency:?}");
+        }
+    }
+
+    /// Una urgente lleva su propia clave de colapso: el siguiente aviso de la sesión no la
+    /// sustituye en el teléfono. Las demás, la de la sesión.
+    #[tokio::test]
+    async fn an_urgent_push_has_its_own_collapse_key() {
+        assert_eq!(
+            collapse_key("s1", Urgency::Low),
+            collapse_key("s1", Urgency::Normal)
+        );
+        assert_ne!(
+            collapse_key("s1", Urgency::Urgent),
+            collapse_key("s1", Urgency::Normal)
+        );
+        assert_ne!(
+            collapse_key("s1", Urgency::Normal),
+            collapse_key("s2", Urgency::Normal)
+        );
+        // La que llega al hub.
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _, mut rec, _) = pushing_state(tmp.path()).await;
+        let mut keys = Vec::new();
+        for urgency in [Urgency::Normal, Urgency::Urgent] {
+            st.push_all("t", "b", "s1", 0, urgency).await;
+            keys.push(rec.next("push").await["collapse"].clone());
+        }
+        assert_eq!(keys[0], json!(collapse_key("s1", Urgency::Normal)));
+        assert_eq!(keys[1], json!(collapse_key("s1", Urgency::Urgent)));
+    }
+
+    /// Una alerta baja sale baja; una normal, sin el campo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_low_alert_goes_out_low() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        st.session_alert(&id, "copia hecha", Urgency::Low)
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["body"], "copia hecha");
+        assert_eq!(v["session"], json!(id));
+        assert_eq!(v["urgency"], "low");
+    }
+
+    /// Una urgente sale sin pasar por el freno (ni cuenta para él ni se junta), como mucho una
+    /// por minuto y sesión.
+    #[test]
+    fn urgent_ones_skip_the_throttle_once_a_minute() {
+        let mut t = AlertThrottle::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(t.urgent("s", t0));
+        assert_eq!(t.pending("s"), 0);
+        // No cuenta para el freno: una normal justo después sale ya.
+        assert_eq!(
+            t.offer("s", None, "normal", Urgency::Normal, at(1)),
+            Offer::Now
+        );
+        t.take("s");
+        assert!(!t.urgent("s", at(30)));
+        assert!(!t.urgent("s", at(59)));
+        // Otra sesión, por su cuenta.
+        assert!(t.urgent("otra", at(30)));
+        assert!(t.urgent("s", at(60)));
+        assert!(!t.urgent("s", at(61)));
+        assert_eq!(t.pending("s"), 0);
+    }
+
+    /// Justo después del push 🔑 de un secreto (que cuenta para el freno), una urgente sale
+    /// igual, al momento.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_alert_right_after_a_secret_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        let host = <AppState as e2e::Host>::host_name(&st);
+        st.secret_push(&id, "token").await;
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["title"], format!("🔑 api ({host})"));
+        assert_eq!(v.get("urgency"), None);
+        st.session_alert(&id, "se cayó la base", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["title"], format!("⚠️ 🔔 api ({host})"));
+        assert_eq!(v["urgency"], "urgent");
+    }
+
+    /// Con una normal esperando al freno, una urgente sale al momento y la que esperaba sale
+    /// igual, a su hora (sola: la urgente no se juntó con ella).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_alert_leaves_the_waiting_ones_on_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        let host = <AppState as e2e::Host>::host_name(&st);
+        let t0 = Instant::now();
+        st.session_alert(&id, "una", Urgency::Normal).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["body"], "una");
+        // Esta espera al freno (30 s desde la de antes).
+        st.session_alert(&id, "dos", Urgency::Normal).await.unwrap();
+        assert_eq!(st.alert_throttle.lock().unwrap().pending(&id), 1);
+        st.session_alert(&id, "se cayó la base", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["body"], "se cayó la base");
+        assert_eq!(v["urgency"], "urgent");
+        assert!(t0.elapsed() < ALERT_EVERY);
+        assert_eq!(st.alert_throttle.lock().unwrap().pending(&id), 1);
+        // La que esperaba, a su hora, con lo suyo.
+        let p = rec
+            .next_in("push", ALERT_EVERY + Duration::from_secs(15))
+            .await;
+        assert!(
+            t0.elapsed() >= ALERT_EVERY - Duration::from_secs(1),
+            "{:?}",
+            t0.elapsed()
+        );
+        let v: serde_json::Value = serde_json::from_str(&hub::fake::unseal(
+            &phone.push_key,
+            p["e"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(v["title"], format!("🔔 api ({host})"));
+        assert_eq!(v["body"], "dos");
+        assert_eq!(v.get("urgency"), None);
+    }
+
+    /// El minuto de la urgente se devuelve si su push no sale; uno viejo no quita uno nuevo.
+    #[test]
+    fn an_urgent_that_did_not_go_out_does_not_spend_the_minute() {
+        let mut t = AlertThrottle::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(t.urgent("s", t0));
+        t.spare_urgent("s", t0);
+        assert!(t.urgent("s", at(1)));
+        // El de antes ya no es el suyo: no lo quita.
+        t.spare_urgent("s", t0);
+        assert!(!t.urgent("s", at(2)));
+    }
+
+    /// Si el hub no da por enviada una urgente, su minuto no cuenta: la siguiente sale urgente.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_push_that_fails_does_not_spend_the_minute() {
+        use hub::fake::Reply;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let rec = hub::fake::recording(move |v| {
+            let req = v.get("push")?["req"].clone();
+            let fail = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            Some(Reply::Send(if fail {
+                json!({ "pushed": { "req": req, "ok": false, "error": "no salió" } })
+            } else {
+                json!({ "pushed": { "req": req, "ok": true } })
+            }))
+        })
+        .await;
+        let (st, phone, mut rec, id) = pushing_state_with(tmp.path(), rec).await;
+        st.session_alert(&id, "uno", Urgency::Urgent).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(v["urgency"], "urgent");
+        // Hasta que se entera de que no salió.
+        let spared = async {
+            while st.alert_throttle.lock().unwrap().urgent.contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), spared)
+            .await
+            .expect("el minuto de la urgente que no salió sigue gastado");
+        st.session_alert(&id, "dos", Urgency::Urgent).await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap();
+        assert_eq!(
+            (&v["body"], &v["urgency"]),
+            (&json!("dos"), &json!("urgent"))
+        );
+    }
+
+    /// Una urgente sale al momento, con «⚠️ » delante del título, aunque acabe de salir otra
+    /// de la sesión; la segunda del minuto va como normal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_urgent_alert_rings_at_once_once_a_minute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, phone, mut rec, id) = pushing_state(tmp.path()).await;
+        let host = <AppState as e2e::Host>::host_name(&st);
+        let mut next = async || -> serde_json::Value {
+            serde_json::from_str(&next_push(&mut rec, &phone).await).unwrap()
+        };
+        st.session_alert(&id, "ya", Urgency::Normal).await.unwrap();
+        let v = next().await;
+        assert_eq!((&v["body"], v.get("urgency")), (&json!("ya"), None));
+        // Con el freno puesto por la de antes: la urgente sale igual, y sola.
+        st.session_alert(&id, "se cayó la base", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v = next().await;
+        assert_eq!(v["title"], format!("⚠️ 🔔 api ({host})"));
+        assert_eq!(v["body"], "se cayó la base");
+        assert_eq!(v["urgency"], "urgent");
+        assert_eq!(st.alert_throttle.lock().unwrap().pending(&id), 0);
+
+        // Otra sesión: dos urgentes seguidas. La segunda, como normal (y sale ya: la urgente
+        // no contó para el freno).
+        let otra = st
+            .registry
+            .lock()
+            .await
+            .add(plain_session("web", tmp.path()))
+            .unwrap()
+            .id;
+        st.session_alert(&otra, "uno", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v = next().await;
+        assert_eq!(v["title"], format!("⚠️ 🔔 web ({host})"));
+        assert_eq!(v["urgency"], "urgent");
+        st.session_alert(&otra, "dos", Urgency::Urgent)
+            .await
+            .unwrap();
+        let v = next().await;
+        assert_eq!(v["title"], format!("🔔 web ({host})"));
+        assert_eq!(v["body"], "dos");
+        assert_eq!(v.get("urgency"), None, "{v}");
+    }
+
     #[test]
     fn throttle_one_push_every_30_s() {
         let mut t = AlertThrottle::default();
@@ -8469,25 +9041,34 @@ mod tests {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let took = |t: &mut AlertThrottle| t.take("s").map(|h| (h.count, h.text));
-        assert_eq!(t.offer("s", None, "una", t0), Offer::Now);
+        assert_eq!(t.offer("s", None, "una", Urgency::Normal, t0), Offer::Now);
         assert_eq!(took(&mut t), Some((1, "una".to_owned())));
         assert_eq!(
-            t.offer("s", None, "dos", at(10)),
+            t.offer("s", None, "dos", Urgency::Normal, at(10)),
             Offer::Schedule(Duration::from_secs(20))
         );
-        assert_eq!(t.offer("s", None, "tres", at(12)), Offer::Joined);
+        assert_eq!(
+            t.offer("s", None, "tres", Urgency::Normal, at(12)),
+            Offer::Joined
+        );
         assert_eq!(t.pending("s"), 2);
         // Otra sesión, por su cuenta.
-        assert_eq!(t.offer("otra", None, "x", at(12)), Offer::Now);
+        assert_eq!(
+            t.offer("otra", None, "x", Urgency::Normal, at(12)),
+            Offer::Now
+        );
         assert_eq!(took(&mut t), Some((2, "tres".to_owned())));
         assert_eq!(t.pending("s"), 0);
         assert_eq!(took(&mut t), None);
         assert_eq!(
-            t.offer("s", None, "cuatro", at(20)),
+            t.offer("s", None, "cuatro", Urgency::Normal, at(20)),
             Offer::Schedule(Duration::from_secs(10))
         );
         // Si sale ya, se lleva también las que esperaban.
-        assert_eq!(t.offer("s", None, "cinco", at(30)), Offer::Now);
+        assert_eq!(
+            t.offer("s", None, "cinco", Urgency::Normal, at(30)),
+            Offer::Now
+        );
         assert_eq!(took(&mut t), Some((2, "cinco".to_owned())));
     }
 
@@ -8497,10 +9078,10 @@ mod tests {
         let t0 = Instant::now();
         t.stamp("s", t0);
         assert!(matches!(
-            t.offer("s", Some(NoteKind::Clipboard), "orden", t0),
+            t.offer("s", Some(NoteKind::Clipboard), "orden", Urgency::Normal, t0),
             Offer::Schedule(_)
         ));
-        t.offer("s", None, "listo", t0);
+        t.offer("s", None, "listo", Urgency::Normal, t0);
         let h = t.take("s").unwrap();
         assert_eq!((h.count, h.only_alerts, h.kind), (2, false, None));
     }
@@ -8510,10 +9091,10 @@ mod tests {
         let mut t = AlertThrottle::default();
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
-        assert_eq!(t.offer("s", None, "una", t0), Offer::Now);
+        assert_eq!(t.offer("s", None, "una", Urgency::Normal, t0), Offer::Now);
         t.take("s");
         assert_eq!(
-            t.offer("s", Some(NoteKind::File), "a.pdf", at(10)),
+            t.offer("s", Some(NoteKind::File), "a.pdf", Urgency::Normal, at(10)),
             Offer::Schedule(Duration::from_secs(20))
         );
         // Sale el push de un secreto antes de que le toque: espera otros 30 s, no se pierde.
@@ -8524,7 +9105,10 @@ mod tests {
         assert_eq!(t.take("s").map(|h| h.count), Some(1));
         // Sin ninguna esperando, nada (y no cuenta como push).
         assert_eq!(t.due("s", at(90)), None);
-        assert_eq!(t.offer("s", None, "otra", at(90)), Offer::Now);
+        assert_eq!(
+            t.offer("s", None, "otra", Urgency::Normal, at(90)),
+            Offer::Now
+        );
     }
 
     #[test]
@@ -8534,6 +9118,7 @@ mod tests {
             kind,
             text: text.into(),
             only_alerts,
+            urgency: Urgency::Normal,
         };
         let p = |h: Held| push_text("api", "mac", &h);
         assert_eq!(

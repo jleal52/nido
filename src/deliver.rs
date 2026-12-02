@@ -102,6 +102,7 @@ pub(crate) async fn tool_clipboard(st: &Arc<AppState>, caller: &Session, args: V
         Some(NoteKind::Clipboard),
         &item.title,
         Some(&item.id),
+        server::Urgency::Normal,
     )
     .await
     .map_err(Fail::from)?;
@@ -127,6 +128,7 @@ pub(crate) async fn tool_send_file(st: &Arc<AppState>, caller: &Session, args: V
         Some(NoteKind::File),
         &item.title,
         Some(&item.id),
+        server::Urgency::Normal,
     )
     .await
     .map_err(Fail::from)?;
@@ -390,7 +392,13 @@ pub(crate) async fn tool_secret(st: &Arc<AppState>, caller: &Session, args: Valu
     for id in &unanswered {
         let text = format!("{}: sin contestar", a.name);
         let _ = st
-            .session_note(id, Some(NoteKind::Secret), &text, None)
+            .session_note(
+                id,
+                Some(NoteKind::Secret),
+                &text,
+                None,
+                server::Urgency::Normal,
+            )
             .await;
     }
     let mut reply = outcome_reply(outcome, &caller.id, &a.name)?;
