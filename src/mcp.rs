@@ -856,6 +856,9 @@ fn check(tool: &Tool, args: Option<&Value>) -> Result<Value, String> {
             }
             None => problems.push(format!("unknown argument `{k}`")),
             Some(_) if v.is_null() => {}
+            // Uno de una lista, vacío: como no darlo (el modelo a veces manda "").
+            Some(a) if !a.choices.is_empty() && v.as_str().is_some_and(|s| s.trim().is_empty()) => {
+            }
             Some(a) => match bad_value(a, v) {
                 Some(p) => problems.push(p),
                 None => {
@@ -1474,6 +1477,11 @@ mod tests {
         assert_eq!(r["isError"], false, "{r}");
         let r = call(&mut st, "alert", json!({"text": "listo"}));
         assert_eq!(r["isError"], false, "{r}");
+        // Vacía, como si no viniera.
+        for empty in ["", "  "] {
+            let r = call(&mut st, "alert", json!({"text": "vacía", "urgency": empty}));
+            assert_eq!(r["isError"], false, "{r}");
+        }
         assert_eq!(
             *f.calls.lock().unwrap(),
             [
@@ -1482,6 +1490,8 @@ mod tests {
                     json!({"text": "se cayó la base", "urgency": "urgent"})
                 ),
                 ("alert".to_owned(), json!({"text": "listo"})),
+                ("alert".to_owned(), json!({"text": "vacía"})),
+                ("alert".to_owned(), json!({"text": "vacía"})),
             ]
         );
     }

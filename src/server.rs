@@ -406,11 +406,12 @@ impl Urgency {
         }
     }
 
-    /// Como [`Urgency::parse`], de lo que llegó en el JSON de la petición (`null`: sin ella).
-    /// Se mira aquí y no al leer el JSON: así el error es un 400 que dice cuáles valen.
+    /// Como [`Urgency::parse`], de lo que llegó en el JSON de la petición (`null` o vacía: sin
+    /// ella). Se mira aquí y no al leer el JSON: así el error es un 400 que dice cuáles valen.
     pub(crate) fn of_json(v: Option<&serde_json::Value>) -> Result<Urgency, String> {
         match v {
             None | Some(serde_json::Value::Null) => Urgency::parse(None),
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => Urgency::parse(None),
             Some(serde_json::Value::String(s)) => Urgency::parse(Some(s)),
             Some(other) => Urgency::parse(Some(&other.to_string())),
         }
@@ -8604,6 +8605,13 @@ mod tests {
                 ))
             );
         }
+        // Del JSON: `null`, `""` o solo espacios, como si no viniera.
+        for none in [json!(null), json!(""), json!("  ")] {
+            assert_eq!(Urgency::of_json(Some(&none)), Ok(Urgency::Normal), "{none}");
+        }
+        assert_eq!(Urgency::of_json(None), Ok(Urgency::Normal));
+        assert_eq!(Urgency::of_json(Some(&json!("low"))), Ok(Urgency::Low));
+        assert!(Urgency::of_json(Some(&json!(3))).is_err());
         // De menos a más: lo que junta un push lleva la más alta.
         assert!(Urgency::Low < Urgency::Normal && Urgency::Normal < Urgency::Urgent);
         assert_eq!(Urgency::default(), Urgency::Normal);
@@ -8650,6 +8658,7 @@ mod tests {
         for body in [
             json!({"text": "una"}),
             json!({"text": "dos", "urgency": null}),
+            json!({"text": "vacía", "urgency": ""}),
             json!({"text": "tres", "urgency": "low"}),
             json!({"text": "cuatro", "urgency": "normal"}),
             json!({"text": "cinco", "urgency": "urgent"}),
@@ -8658,7 +8667,7 @@ mod tests {
             assert_eq!(code, 200, "{body}: {r}");
         }
         let alerts = st.registry.lock().await.get(&id).unwrap().alerts.clone();
-        assert_eq!(alerts.len(), 5);
+        assert_eq!(alerts.len(), 6);
     }
 
     /// Lo que se junta para un push lleva la urgencia más alta de lo que junta; la primera, la
