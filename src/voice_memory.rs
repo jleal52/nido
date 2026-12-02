@@ -22,8 +22,9 @@
 //!   distintas) se cambian al leerlos por unos que salen de su texto y su hora.
 //! - **Las llamadas**, por id: el resumen gana a la bitácora; entre dos del mismo tipo, la más
 //!   nueva (y, a igual hora, el texto mayor, para que todos elijan la misma).
-//! - **Los límites** son los de siempre: de lo que queda, las [`MAX_NOTES`] notas y las
-//!   [`MAX_CALLS`] llamadas más nuevas.
+//! - **Los límites:** de lo que queda, las [`MAX_JOINED_NOTES`] notas (el doble de las que se
+//!   pueden apuntar en un equipo: dos llenos que se juntan no pierden ninguna) y las [`MAX_CALLS`]
+//!   llamadas más nuevas. Con más de [`MAX_NOTES`], aquí no se apunta otra hasta olvidar alguna.
 //!
 //! Va por el canal entre nidos (`e2e::MODE_PEER`, el método [`SYNC_METHOD`]): quien pide manda lo
 //! que tiene en resumen (ids y horas, [`Digest`]) y lo que el otro no tiene; el otro lo junta y
@@ -39,7 +40,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
+/// Las notas que se pueden apuntar aquí: con estas, `add_note` da `Full` (409).
 pub const MAX_NOTES: usize = 50;
+/// Las que puede haber como mucho tras juntar con otros equipos: dos llenos que se juntan no
+/// pierden ninguna. Si aun así sobran, se van las más viejas, y se apunta en el registro.
+pub const MAX_JOINED_NOTES: usize = 2 * MAX_NOTES;
 pub const MAX_NOTE: usize = 300;
 pub const MAX_CALLS: usize = 20;
 pub const MAX_CALL_TEXT: usize = 4000;
@@ -338,11 +343,16 @@ fn random_id() -> u64 {
 /// llega por la API: uno tocado a mano no saca por `get` textos largos, caracteres de control, ids
 /// de nota que la web no guarda exactos (ni el 0: van desde 1) ni ids repetidos (de una nota, la última; de una llamada,
 /// la que gana al juntar). Las lápidas viejas se van, y las notas con lápida también. De lo que
-/// sobre, se quedan las notas y las llamadas más nuevas. Todo en orden de hora (y de id): dos
+/// sobre, se quedan las [`MAX_JOINED_NOTES`] notas y las [`MAX_CALLS`] llamadas más nuevas. Todo en orden de hora (y de id): dos
 /// equipos con lo mismo lo tienen igual. Lo de más de [`FUTURE_MS`] por delante de `now` se va,
 /// como si llegara de otro equipo (`merge_items`): con el reloj vuelto atrás, una nota del futuro
 /// ganaría al juntar para siempre, y el otro equipo no la querría.
-fn tidy(mut data: Data, now: u64) -> Data {
+fn tidy(data: Data, now: u64) -> Data {
+    tidy_counting(data, now).0
+}
+
+/// Como [`tidy`], y cuántas notas se tiraron por pasar de [`MAX_JOINED_NOTES`].
+fn tidy_counting(mut data: Data, now: u64) -> (Data, usize) {
     let horizon = now.saturating_add(FUTURE_MS);
     data.notes.retain_mut(|n| {
         n.text = note_text(&n.text);
@@ -370,8 +380,8 @@ fn tidy(mut data: Data, now: u64) -> Data {
     data.notes
         .retain(|n| gone.get(&n.id).is_none_or(|&at| at < n.at));
     data.notes.sort_by_key(|n| (n.at, n.id));
-    let extra = data.notes.len().saturating_sub(MAX_NOTES);
-    data.notes.drain(..extra);
+    let dropped = data.notes.len().saturating_sub(MAX_JOINED_NOTES);
+    data.notes.drain(..dropped);
     data.forgotten = gone.into_iter().map(|(id, at)| Stamp { id, at }).collect();
     data.forgotten.sort_by_key(|f| (f.at, f.id));
     let extra = data.forgotten.len().saturating_sub(MAX_FORGOTTEN);
@@ -396,7 +406,7 @@ fn tidy(mut data: Data, now: u64) -> Data {
     data.calls.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
     let extra = data.calls.len().saturating_sub(MAX_CALLS);
     data.calls.drain(..extra);
-    data
+    (data, dropped)
 }
 
 /// Junta en `data` lo que llega de otro equipo. Pasa por las mismas limpiezas (`tidy`), y lo de
@@ -428,7 +438,14 @@ fn merge_items(data: &mut Data, items: Items, now: u64) -> bool {
             None => data.calls.push(c),
         }
     }
-    *data = tidy(std::mem::take(data), now);
+    let (tidied, dropped) = tidy_counting(std::mem::take(data), now);
+    *data = tidied;
+    if dropped > 0 {
+        eprintln!(
+            "nido: al juntar la memoria de la voz con otro equipo pasa de {MAX_JOINED_NOTES} \
+             notas: se olvidan las {dropped} más viejas"
+        );
+    }
     *data != before
 }
 
@@ -465,7 +482,7 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
         .iter()
         .map(|c| (c.id.as_str(), (c.kind == CallKind::Resumen, c.at)))
         .collect();
-    let oldest_note = (theirs.notes.len() >= MAX_NOTES)
+    let oldest_note = (theirs.notes.len() >= MAX_JOINED_NOTES)
         .then(|| theirs.notes.iter().map(|s| (s.at, s.id)).min())
         .flatten();
     let oldest_call = (theirs.calls.len() >= MAX_CALLS)
@@ -1491,11 +1508,11 @@ mod tests {
     fn what_is_read_is_cleaned_and_capped() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(FILE);
-        let mut notes: Vec<serde_json::Value> = (1..=60u64)
+        let mut notes: Vec<serde_json::Value> = (1..=110u64)
             .map(|i| serde_json::json!({"id": i, "text": format!("nota {i}"), "at": i}))
             .collect();
-        notes[59]["text"] = format!("a\u{1b}[2J\nb{}", "c".repeat(400)).into();
-        notes.push(serde_json::json!({"id": 61, "text": " \u{7} ", "at": 61}));
+        notes[109]["text"] = format!("a\u{1b}[2J\nb{}", "c".repeat(400)).into();
+        notes.push(serde_json::json!({"id": 111, "text": " \u{7} ", "at": 111}));
         let mut calls: Vec<serde_json::Value> = (1..=25u64)
             .map(|i| serde_json::json!({"id": format!("c{i}"), "at": i, "kind": "resumen", "text": "r"}))
             .collect();
@@ -1511,11 +1528,11 @@ mod tests {
         std::fs::write(&file, raw.to_string()).unwrap();
         let (m, _) = mem(dir.path());
         let s = m.get().unwrap();
-        // Las 50 últimas, limpias y recortadas.
-        assert_eq!(s.notes.len(), MAX_NOTES);
+        // Las 100 últimas, limpias y recortadas.
+        assert_eq!(s.notes.len(), MAX_JOINED_NOTES);
         assert_eq!(s.notes[0].id, 11);
-        let last = &s.notes[MAX_NOTES - 1];
-        assert_eq!(last.id, 60);
+        let last = &s.notes[MAX_JOINED_NOTES - 1];
+        assert_eq!(last.id, 110);
         assert_eq!(last.text, format!("a[2J b{}", "c".repeat(MAX_NOTE - 6)));
         // Las 20 más nuevas, con su texto recortado por el final.
         assert_eq!(s.calls.len(), MAX_CALLS);
@@ -1857,7 +1874,7 @@ mod tests {
         assert_eq!(a.get().unwrap(), b.get().unwrap());
     }
 
-    /// Juntas, los límites de siempre: las 50 notas y las 20 llamadas más nuevas.
+    /// Juntas, los límites: las 100 notas y las 20 llamadas más nuevas.
     #[tokio::test]
     async fn joined_memories_keep_the_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -1875,9 +1892,10 @@ mod tests {
         sync(&a, &b).await;
         let s = a.get().unwrap();
         assert_eq!(s, b.get().unwrap());
-        assert_eq!(s.notes.len(), MAX_NOTES);
-        assert_eq!(s.notes[0].text, "a10");
-        assert_eq!(s.notes[MAX_NOTES - 1].text, "b29");
+        // Las notas, todas (hasta 100).
+        assert_eq!(s.notes.len(), 60);
+        assert_eq!(s.notes[0].text, "a0");
+        assert_eq!(s.notes[59].text, "b29");
         assert_eq!(s.calls.len(), MAX_CALLS);
         assert!(s.calls.iter().all(|c| c.id.starts_with('b')));
         // Y no se queda reenviando lo que el otro tira.
@@ -2130,5 +2148,36 @@ mod tests {
         .unwrap();
         m.answer(req).unwrap();
         assert_eq!(texts(&m.get().unwrap()), vec!["cinco"]);
+    }
+
+    /// Al juntar no se pierden notas: hasta 100 (aunque aquí no se apunte una más pasadas las
+    /// 50). Si aun así sobran, se van las más viejas.
+    #[tokio::test]
+    async fn joining_keeps_up_to_100_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(a, ca), (b, cb)] = two(dir.path());
+        for i in 0..MAX_NOTES as u64 {
+            set(&ca, 1000 + i);
+            a.add_note(&format!("a{i}")).unwrap();
+            set(&cb, 2000 + i);
+            b.add_note(&format!("b{i}")).unwrap();
+        }
+        sync(&a, &b).await;
+        let s = a.get().unwrap();
+        assert_eq!(s, b.get().unwrap());
+        assert_eq!(s.notes.len(), 2 * MAX_NOTES);
+        assert_eq!(a.add_note("una más"), Err(MemoryError::Full));
+        let (c, cc) = mem_from(&dir.path().join("c"), 5001);
+        let c = Arc::new(c);
+        for i in 0..10u64 {
+            set(&cc, 3000 + i);
+            c.add_note(&format!("c{i}")).unwrap();
+        }
+        sync(&a, &c).await;
+        let s = a.get().unwrap();
+        assert_eq!(s, c.get().unwrap());
+        assert_eq!(s.notes.len(), MAX_JOINED_NOTES);
+        assert_eq!(s.notes[0].text, "a10");
+        assert_eq!(s.notes[MAX_JOINED_NOTES - 1].text, "c9");
     }
 }

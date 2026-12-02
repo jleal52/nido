@@ -458,8 +458,9 @@ nidos (por el hub, que no puede leerlo), y se vuelven a juntar al conectar, al e
 el grupo y cada 5 minutos. Así el agente de voz tiene la misma memoria hable con el equipo que
 hable, aunque alguno esté apagado. Las notas se juntan por id (borrar una deja una lápida de 30
 días, para que no vuelva de un equipo que aún no se había enterado), las llamadas por id (el
-resumen gana a la bitácora; si no, la más nueva), y lo junto tiene los mismos límites (las 50 notas
-y las 20 llamadas más nuevas). Los ids de las notas nuevas son al azar, de hasta nueve cifras, para
+resumen gana a la bitácora; si no, la más nueva), y de lo junto se quedan las 100 notas más
+nuevas (dos equipos llenos no pierden ninguna; con más de 50 no se apunta otra hasta olvidar
+alguna) y las 20 llamadas más nuevas. Los ids de las notas nuevas son al azar, de hasta nueve cifras, para
 que dos equipos no repitan uno; las de un nido anterior (contadas desde 1 en cada equipo) toman al
 leerlas ids de ese tipo. Un nido anterior en el grupo ni manda ni recibe la copia. Solo un teléfono
 o un navegador emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`).
