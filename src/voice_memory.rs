@@ -336,7 +336,7 @@ fn random_id() -> u64 {
 
 /// Lo que se lee del fichero (o queda tras juntar), con las mismas limpiezas y límites que lo que
 /// llega por la API: uno tocado a mano no saca por `get` textos largos, caracteres de control, ids
-/// de nota que la web no guarda exactos ni ids repetidos (de una nota, la última; de una llamada,
+/// de nota que la web no guarda exactos (ni el 0: van desde 1) ni ids repetidos (de una nota, la última; de una llamada,
 /// la que gana al juntar). Las lápidas viejas se van, y las notas con lápida también. De lo que
 /// sobre, se quedan las notas y las llamadas más nuevas. Todo en orden de hora (y de id): dos
 /// equipos con lo mismo lo tienen igual. Lo de más de [`FUTURE_MS`] por delante de `now` se va,
@@ -346,7 +346,7 @@ fn tidy(mut data: Data, now: u64) -> Data {
     let horizon = now.saturating_add(FUTURE_MS);
     data.notes.retain_mut(|n| {
         n.text = note_text(&n.text);
-        !n.text.is_empty() && n.id <= MAX_NOTE_ID && n.at <= horizon
+        !n.text.is_empty() && (1..=MAX_NOTE_ID).contains(&n.id) && n.at <= horizon
     });
     last_of_each(&mut data.notes);
     if data.version < VERSION {
@@ -408,7 +408,7 @@ fn merge_items(data: &mut Data, items: Items, now: u64) -> bool {
         .extend(items.forgotten.into_iter().filter(|f| f.at <= horizon));
     for mut n in items.notes {
         n.text = note_text(&n.text);
-        if n.at > horizon || n.text.is_empty() || n.id > MAX_NOTE_ID {
+        if n.at > horizon || n.text.is_empty() || !(1..=MAX_NOTE_ID).contains(&n.id) {
             continue;
         }
         match data.notes.iter_mut().find(|c| c.id == n.id) {
@@ -2110,5 +2110,25 @@ mod tests {
         set(&ca, 10 * DAY_MS);
         assert_eq!(texts(&a.get().unwrap()), vec!["de ahora"]);
         assert_eq!(a.get().unwrap().calls, vec![]);
+    }
+
+    /// Una nota con id 0 no vale (los ids van desde 1), ni en el fichero ni de otro equipo.
+    #[test]
+    fn note_id_zero_is_not_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(
+            &file,
+            r#"{"version": 2, "notes": [{"id": 0, "text": "cero", "at": 1}, {"id": 5, "text": "cinco", "at": 2}]}"#,
+        )
+        .unwrap();
+        let (m, _) = mem(dir.path());
+        assert_eq!(texts(&m.get().unwrap()), vec!["cinco"]);
+        let req: SyncRequest = serde_json::from_value(serde_json::json!({
+            "items": {"notes": [{"id": 0, "text": "otro cero", "at": 3}]},
+        }))
+        .unwrap();
+        m.answer(req).unwrap();
+        assert_eq!(texts(&m.get().unwrap()), vec!["cinco"]);
     }
 }
