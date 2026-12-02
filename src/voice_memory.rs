@@ -19,7 +19,10 @@
 //!   que gana a la nota; las lápidas duran [`FORGOTTEN_LIFE_MS`] y son [`MAX_FORGOTTEN`] como
 //!   mucho. Los ids de las nuevas son al azar (de hasta nueve cifras), así que dos equipos no los
 //!   repiten; los de un nido de antes (de contador: la nota 1 de un equipo y la de otro son
-//!   distintas) se cambian al leerlos por unos que salen de su texto y su hora.
+//!   distintas) se cambian al leerlos por unos que salen de su texto y su hora. Bajar a un nido
+//!   de antes y volver a subir puede repetir notas: el de antes escribe el fichero sin `version`,
+//!   y al volver se les cambia el id también a las nuevas (las de id al azar), que en los demás
+//!   equipos siguen con el suyo; quedan dos de cada una, que se olvidan como cualquier otra.
 //! - **Las llamadas**, por id: el resumen gana a la bitácora; entre dos del mismo tipo, la más
 //!   nueva (y, a igual hora, el texto mayor, para que todos elijan la misma).
 //! - **Los límites:** de lo que queda, las [`MAX_JOINED_NOTES`] notas (el doble de las que se
@@ -844,7 +847,12 @@ impl VoiceMemory {
     /// (y pasa a ser la más nueva: con una hora posterior a la suya, aunque el reloj haya ido
     /// hacia atrás, para que gane al juntar), salvo una bitácora sobre un resumen, que no se
     /// guarda (es la de cada 30 s, que llega tarde). Si pasan de [`MAX_CALLS`], se tira la más
-    /// vieja.
+    /// vieja por la hora, sin contar la que se acaba de guardar.
+    ///
+    /// Una llamada nueva lleva la hora del reloj: si fue hacia atrás, puede ser más vieja que las
+    /// que hay. Aquí se queda (no se tira la que se acaba de guardar), pero al juntar con otro
+    /// equipo, o al leer un fichero con más de [`MAX_CALLS`], cuenta su hora: es la primera que se
+    /// va. Y lo de más de un día por delante del reloj se va al leer (ver `tidy`).
     pub fn put_call(&self, id: &str, kind: CallKind, text: &str) -> Result<(), MemoryError> {
         check_call_id(id)?;
         let text = call_text(text);
@@ -868,7 +876,8 @@ impl VoiceMemory {
             });
             while data.calls.len() > MAX_CALLS {
                 // La más vieja por la hora, sin contar la que se acaba de guardar (por si el
-                // reloj fue hacia atrás); a igual hora, la primera.
+                // reloj fue hacia atrás: aquí se queda, pero al juntar cuenta su hora y será la
+                // primera en irse); a igual hora, la primera.
                 let rest = &data.calls[..data.calls.len() - 1];
                 let Some((oldest, _)) = rest.iter().enumerate().min_by_key(|(_, c)| c.at) else {
                     break;

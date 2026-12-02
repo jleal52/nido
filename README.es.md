@@ -462,7 +462,10 @@ resumen gana a la bitácora; si no, la más nueva), y de lo junto se quedan las 
 nuevas (dos equipos llenos no pierden ninguna; con más de 50 no se apunta otra hasta olvidar
 alguna) y las 20 llamadas más nuevas. Los ids de las notas nuevas son al azar, de hasta nueve cifras, para
 que dos equipos no repitan uno; las de un nido anterior (contadas desde 1 en cada equipo) toman al
-leerlas ids de ese tipo. Un nido anterior en el grupo ni manda ni recibe la copia. Solo un teléfono
+leerlas ids de ese tipo. Un nido anterior en el grupo ni manda ni recibe la copia. Volver a un nido
+anterior y luego subir otra vez puede repetir notas: el anterior guarda el fichero sin su versión,
+así que al volver las notas nuevas también cambian de id, y los demás equipos siguen con el de
+antes (las repetidas se olvidan como cualquier otra nota). Solo un teléfono
 o un navegador emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`).
 Para borrarla en todos los equipos del grupo, `DELETE /api/v1/voice/memory` (abajo) o, desde la
 consola, `nido voice forget-all`: se olvida aquí al momento y en los demás al juntar (en 5 minutos

@@ -481,7 +481,9 @@ and the result keeps the newest 100 notes (so two full computers lose none; with
 new note can be taken until some are forgotten) and the newest 20 calls. New note ids are random,
 up to nine digits, so two computers don't repeat one; the notes of an older nido (counted from 1 on
 each computer) get new ids of that kind when read. An older nido in the group neither sends nor
-receives the copy. Only a paired phone or browser can read or change it (`403` with the token in
+receives the copy. Going back to an older nido and then up again can duplicate notes: the older one
+saves the file without its version, so on the way back the newer notes get new ids too, while the
+other computers keep the old ones (forget the duplicates like any other note). Only a paired phone or browser can read or change it (`403` with the token in
 `~/.config/nido/token`). To wipe it on every computer of the group, use
 `DELETE /api/v1/voice/memory` (below) or, from the console, `nido voice forget-all`: it is forgotten
 here at once and on the others when they merge (within 5 minutes), including what a computer that
