@@ -113,11 +113,21 @@ impl Call {
     }
 }
 
-/// Un id con su hora: una lápida (`at`, cuándo se borró la nota) o, en un [`Digest`], una nota.
+/// Un id con su hora: una lápida (`at`, cuándo se borró la nota) o, en un [`Digest`], una nota
+/// (con `h`, el [`text_hash`] de su texto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub id: u64,
     pub at: u64,
+    /// El hash corto del texto (en una lápida, 0, y no va).
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub h: u32,
+}
+
+impl Stamp {
+    fn gone(id: u64, at: u64) -> Self {
+        Stamp { id, at, h: 0 }
+    }
 }
 
 /// Lo que se enseña de la memoria.
@@ -148,6 +158,9 @@ pub struct CallStamp {
     pub id: String,
     pub at: u64,
     pub kind: CallKind,
+    /// El [`text_hash`] de su texto.
+    #[serde(default)]
+    pub h: u32,
 }
 
 /// Lo que tiene una memoria, sin los textos: con él, el otro equipo sabe qué le falta.
@@ -185,6 +198,18 @@ impl Items {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn is_zero32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Un hash corto del texto, para el [`Digest`]: con la misma id y la misma hora, dos textos
+/// distintos (un fichero tocado a mano, o una colisión) se ven y se juntan como al juntar.
+fn text_hash(text: &str) -> u32 {
+    use sha2::Digest as _;
+    let d = sha2::Sha256::digest(text.as_bytes());
+    u32::from_be_bytes([d[0], d[1], d[2], d[3]])
 }
 
 /// Lo que pide un equipo (`params` de [`SYNC_METHOD`]): lo que tiene y lo que le da al otro.
@@ -405,7 +430,10 @@ fn tidy_counting(mut data: Data, now: u64) -> (Data, usize) {
     data.notes.sort_by_key(|n| (n.at, n.id));
     let dropped = data.notes.len().saturating_sub(MAX_JOINED_NOTES);
     data.notes.drain(..dropped);
-    data.forgotten = gone.into_iter().map(|(id, at)| Stamp { id, at }).collect();
+    data.forgotten = gone
+        .into_iter()
+        .map(|(id, at)| Stamp::gone(id, at))
+        .collect();
     data.forgotten.sort_by_key(|f| (f.at, f.id));
     let extra = data.forgotten.len().saturating_sub(MAX_FORGOTTEN);
     data.forgotten.drain(..extra);
@@ -480,7 +508,11 @@ fn digest(data: &Data) -> Digest {
         notes: data
             .notes
             .iter()
-            .map(|n| Stamp { id: n.id, at: n.at })
+            .map(|n| Stamp {
+                id: n.id,
+                at: n.at,
+                h: text_hash(&n.text),
+            })
             .collect(),
         forgotten: data.forgotten.clone(),
         calls: data
@@ -490,24 +522,27 @@ fn digest(data: &Data) -> Digest {
                 id: c.id.clone(),
                 at: c.at,
                 kind: c.kind,
+                h: text_hash(&c.text),
             })
             .collect(),
         cleared: data.cleared_at,
     }
 }
 
-/// Lo de `data` que gana a lo que tiene el otro (`theirs`): lo que le falta o tiene más viejo.
+/// Lo de `data` que gana a lo que tiene el otro (`theirs`): lo que le falta o tiene más viejo, o
+/// con la misma hora y otro texto (el que gane lo decide quien lo junta, como al juntar).
 /// Lo que él tiraría al juntar (una nota o una llamada más vieja que todas las suyas, si ya está
 /// lleno) no va, ni las lápidas a punto de caducar, ni lo de más de [`FUTURE_MS`] por delante de
 /// nuestro reloj: si no, se mandaría en cada vuelta.
 fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
     let horizon = now.saturating_add(FUTURE_MS);
-    let notes: HashMap<u64, u64> = theirs.notes.iter().map(|s| (s.id, s.at)).collect();
+    let notes: HashMap<u64, (u64, u32)> =
+        theirs.notes.iter().map(|s| (s.id, (s.at, s.h))).collect();
     let gone: HashMap<u64, u64> = theirs.forgotten.iter().map(|s| (s.id, s.at)).collect();
-    let calls: HashMap<&str, (bool, u64)> = theirs
+    let calls: HashMap<&str, ((bool, u64), u32)> = theirs
         .calls
         .iter()
-        .map(|c| (c.id.as_str(), (c.kind == CallKind::Resumen, c.at)))
+        .map(|c| (c.id.as_str(), ((c.kind == CallKind::Resumen, c.at), c.h)))
         .collect();
     let oldest_note = (theirs.notes.len() >= MAX_JOINED_NOTES)
         .then(|| theirs.notes.iter().map(|s| (s.at, s.id)).min())
@@ -529,7 +564,9 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
             .filter(|n| {
                 n.at <= horizon
                     && gone.get(&n.id).is_none_or(|&at| at < n.at)
-                    && notes.get(&n.id).is_none_or(|&at| at < n.at)
+                    && notes
+                        .get(&n.id)
+                        .is_none_or(|&(at, h)| at < n.at || (at == n.at && h != text_hash(&n.text)))
                     && (notes.contains_key(&n.id) || oldest_note.is_none_or(|o| (n.at, n.id) > o))
             })
             .cloned()
@@ -539,7 +576,10 @@ fn ahead(data: &Data, theirs: &Digest, now: u64) -> Items {
             .iter()
             .filter(|c| c.at <= horizon)
             .filter(|c| match calls.get(c.id.as_str()) {
-                Some(&theirs) => (c.kind == CallKind::Resumen, c.at) > theirs,
+                Some(&(rank, h)) => {
+                    let mine = (c.kind == CallKind::Resumen, c.at);
+                    mine > rank || (mine == rank && h != text_hash(&c.text))
+                }
                 None => oldest_call.is_none_or(|o| (c.at, c.id.as_str()) > o),
             })
             .cloned()
@@ -795,10 +835,7 @@ impl VoiceMemory {
                 return Ok((false, false));
             };
             let n = data.notes.remove(i);
-            data.forgotten.push(Stamp {
-                id,
-                at: now.max(n.at),
-            });
+            data.forgotten.push(Stamp::gone(id, now.max(n.at)));
             Ok((true, true))
         })
     }
@@ -2089,7 +2126,14 @@ mod tests {
         // La lápida vieja (más de 30 días) no entra; la del futuro, tampoco.
         assert!(reply.have.forgotten.is_empty(), "{:?}", reply.have);
         // Lo que contesta es lo que tiene ahora.
-        assert_eq!(reply.have.notes, vec![Stamp { id: 1, at: 5 }]);
+        assert_eq!(
+            reply.have.notes,
+            vec![Stamp {
+                id: 1,
+                at: 5,
+                h: text_hash("a b")
+            }]
+        );
         assert!(!reply.more);
         // Y, como quien pidió no tiene nada, se lo da.
         assert_eq!(
@@ -2280,5 +2324,27 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&c.path).unwrap()).unwrap();
         assert_eq!(raw["cleared_at"], 2000);
         assert_eq!(raw["forgotten"], serde_json::json!([]));
+    }
+
+    /// Dos equipos con la misma nota y la misma llamada (id y hora) pero distinto texto (un
+    /// fichero tocado a mano): el resumen lo ve y acaban igual, con el texto que gana al juntar.
+    #[tokio::test]
+    async fn the_digest_tells_texts_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(a, _), (b, _)] = two(dir.path());
+        for (m, t) in [(&a, "uno"), (&b, "dos")] {
+            let raw = serde_json::json!({
+                "version": VERSION,
+                "notes": [{"id": 7, "text": t, "at": 5}],
+                "calls": [{"id": "c1", "at": 5, "kind": "resumen", "text": t}],
+            });
+            std::fs::create_dir_all(m.path.parent().unwrap()).unwrap();
+            std::fs::write(&m.path, raw.to_string()).unwrap();
+        }
+        sync(&b, &a).await;
+        let s = a.get().unwrap();
+        assert_eq!(s, b.get().unwrap());
+        assert_eq!(texts(&s), vec!["uno"]);
+        assert_eq!(s.calls[0].text, "uno");
     }
 }
