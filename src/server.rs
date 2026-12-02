@@ -2729,9 +2729,25 @@ fn memory_sync_failed(m: &crate::group::Member, code: u16, e: &str) {
     }
 }
 
+/// Lo más que se espera, al azar, antes de juntar la memoria de la voz al conectar con el hub o
+/// al entrar o salir un equipo del grupo: todos los equipos se enteran a la vez (al volver el hub,
+/// o con el grupo nuevo) y, sin esperar, se juntarían todos con todos en el mismo momento.
+const MEMORY_SYNC_JITTER: Duration = Duration::from_secs(10);
+
+/// Una espera al azar entre 0 y [`MEMORY_SYNC_JITTER`] (sin azar, ninguna).
+fn memory_sync_jitter() -> Duration {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_err() {
+        return Duration::ZERO;
+    }
+    let ms = MEMORY_SYNC_JITTER.as_millis() as u64;
+    Duration::from_millis(u64::from_le_bytes(b) % (ms + 1))
+}
+
 /// La memoria de la voz, en todos los equipos del grupo: se junta con la de los demás con cada
-/// cambio de aquí (un momento después, por si vienen juntos), al conectar con el hub, cuando
-/// entra o sale un equipo del grupo y cada 5 min (por lo que se perdiera estando sin conexión).
+/// cambio de aquí (un momento después, por si vienen juntos), al conectar con el hub y cuando
+/// entra o sale un equipo del grupo (las dos, tras una espera al azar: ver
+/// [`MEMORY_SYNC_JITTER`]) y cada 5 min (por lo que se perdiera estando sin conexión).
 fn spawn_voice_memory(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
@@ -2743,6 +2759,7 @@ fn spawn_voice_memory(st: Arc<AppState>) {
             st.group.others().into_iter().map(|m| m.id).collect()
         };
         let mut members = ids(&st);
+        let mut connected = st.hub.status.borrow().connected;
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -2757,9 +2774,12 @@ fn spawn_voice_memory(st: Arc<AppState>) {
                     if r.is_err() {
                         return;
                     }
-                    if !status.borrow_and_update().connected {
+                    // Solo al conectar: el estado cambia también con la cuenta y otras cosas.
+                    let was = std::mem::replace(&mut connected, status.borrow_and_update().connected);
+                    if was || !connected {
                         continue;
                     }
+                    tokio::time::sleep(memory_sync_jitter()).await;
                 }
                 r = revision.changed() => {
                     if r.is_err() {
@@ -2771,6 +2791,7 @@ fn spawn_voice_memory(st: Arc<AppState>) {
                         continue;
                     }
                     members = now;
+                    tokio::time::sleep(memory_sync_jitter()).await;
                 }
             }
             if st.hub.status.borrow().connected && !st.group.others().is_empty() {
@@ -7331,6 +7352,16 @@ mod tests {
             "mac",
             t0 + Duration::from_secs(3601)
         ));
+    }
+
+    /// Lo que se espera antes de juntar la memoria al conectar o al cambiar el grupo: al azar,
+    /// de 0 a 10 s, para que los equipos no lo hagan todos a la vez.
+    #[test]
+    fn the_wait_before_joining_the_memory_is_random() {
+        let waits: std::collections::HashSet<Duration> =
+            (0..50).map(|_| memory_sync_jitter()).collect();
+        assert!(waits.iter().all(|w| *w <= MEMORY_SYNC_JITTER), "{waits:?}");
+        assert!(waits.len() > 1, "{waits:?}");
     }
 
     /// Un nido en `dir/name`, sin hub (a los demás equipos se llega con `set_peer_link`).
