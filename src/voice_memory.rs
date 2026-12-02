@@ -938,41 +938,54 @@ impl VoiceMemory {
     }
 }
 
+/// Cómo fue juntar con otro equipo ([`sync_with`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// Si se aprendió algo, aunque luego fallara una vuelta: hay que mandarlo a los demás.
+    pub learned: bool,
+    /// Lo que falló, si falló algo: el otro no contesta, no conoce la copia (un nido de antes) o
+    /// contesta algo que no se entiende. Lo que ya se juntó se queda; lo demás, en la siguiente.
+    pub error: Option<String>,
+}
+
 /// Junta la memoria con la de otro equipo: `exchange` le lleva la petición ([`SyncRequest`], los
 /// `params` de [`SYNC_METHOD`]) y trae lo que conteste ([`SyncReply`]). Va en vueltas hasta que
 /// ninguno de los dos tiene nada que darle al otro, o hasta que lo que se le da al otro no le
 /// cambia nada (no lo quiere: con los relojes desfasados, va más de un día por delante del suyo)
-/// y no tiene más que dar (como mucho [`MAX_ROUNDS`]: lo que quede, en la siguiente). Devuelve si se aprendió algo; si el otro no contesta, no conoce la copia (un
-/// nido de antes) o contesta algo que no se entiende, el error, y aquí no se toca nada más.
-pub async fn sync_with<F, Fut>(mem: &Arc<VoiceMemory>, mut exchange: F) -> Result<bool, String>
+/// y no tiene más que dar (como mucho [`MAX_ROUNDS`]: lo que quede, en la siguiente).
+pub async fn sync_with<F, Fut>(mem: &Arc<VoiceMemory>, mut exchange: F) -> SyncOutcome
 where
     F: FnMut(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
 {
-    let mut theirs: Option<Digest> = None;
-    let mut more = true;
     let mut learned = false;
-    for _ in 0..MAX_ROUNDS {
-        let t = theirs.clone();
-        let req = blocking(mem, move |m| m.offer(t.as_ref())).await?;
-        if theirs.is_some() && req.items.is_empty() && !more {
-            break;
+    let rounds = async {
+        let mut theirs: Option<Digest> = None;
+        let mut more = true;
+        for _ in 0..MAX_ROUNDS {
+            let t = theirs.clone();
+            let req = blocking(mem, move |m| m.offer(t.as_ref())).await?;
+            if theirs.is_some() && req.items.is_empty() && !more {
+                break;
+            }
+            let reply = exchange(serde_json::to_value(&req).map_err(|e| e.to_string())?).await?;
+            let reply: SyncReply = serde_json::from_value(reply)
+                .map_err(|e| format!("respuesta no válida del otro equipo: {e}"))?;
+            more = reply.more;
+            let items = reply.items;
+            if !items.is_empty() {
+                learned |= blocking(mem, move |m| m.take(items).map(|(_, c)| c)).await?;
+            }
+            let stuck = !more && theirs.as_ref() == Some(&reply.have);
+            theirs = Some(reply.have);
+            if stuck {
+                break;
+            }
         }
-        let reply = exchange(serde_json::to_value(&req).map_err(|e| e.to_string())?).await?;
-        let reply: SyncReply = serde_json::from_value(reply)
-            .map_err(|e| format!("respuesta no válida del otro equipo: {e}"))?;
-        more = reply.more;
-        let items = reply.items;
-        if !items.is_empty() {
-            learned |= blocking(mem, move |m| m.take(items).map(|(_, c)| c)).await?;
-        }
-        let stuck = !more && theirs.as_ref() == Some(&reply.have);
-        theirs = Some(reply.have);
-        if stuck {
-            break;
-        }
-    }
-    Ok(learned)
+        Ok::<(), String>(())
+    };
+    let error = rounds.await.err();
+    SyncOutcome { learned, error }
 }
 
 /// Una operación de la memoria fuera del runtime (lee y escribe el fichero).
@@ -1838,9 +1851,9 @@ mod tests {
 
     /// Junta `a` con `b` (pide `a`): si `a` se enteró de algo.
     async fn sync(a: &Arc<VoiceMemory>, b: &Arc<VoiceMemory>) -> bool {
-        sync_with(a, link(b.clone(), Arc::new(AtomicU64::new(0))))
-            .await
-            .unwrap()
+        let out = sync_with(a, link(b.clone(), Arc::new(AtomicU64::new(0)))).await;
+        assert_eq!(out.error, None);
+        out.learned
     }
 
     /// Dos equipos, cada uno con su memoria (y sus ids, que no se repiten) y su reloj.
@@ -1997,11 +2010,8 @@ mod tests {
         assert!(s.calls.iter().all(|c| c.id.starts_with('b')));
         // Y no se queda reenviando lo que el otro tira.
         let rounds = Arc::new(AtomicU64::new(0));
-        assert!(
-            !sync_with(&a, link(b.clone(), rounds.clone()))
-                .await
-                .unwrap()
-        );
+        let out = sync_with(&a, link(b.clone(), rounds.clone())).await;
+        assert_eq!(out, SyncOutcome::default());
         assert_eq!(rounds.load(Ordering::SeqCst), 1);
     }
 
@@ -2023,20 +2033,15 @@ mod tests {
                 .unwrap();
         }
         let rounds = Arc::new(AtomicU64::new(0));
-        assert!(
-            sync_with(&b, link(a.clone(), rounds.clone()))
-                .await
-                .unwrap()
-        );
+        let out = sync_with(&b, link(a.clone(), rounds.clone())).await;
+        assert_eq!((out.learned, out.error), (true, None));
         assert!(rounds.load(Ordering::SeqCst) > 2);
         assert_eq!(a.get().unwrap(), b.get().unwrap());
         // Y al revés: quien pide también manda en varias vueltas.
         let dir2 = tempfile::tempdir().unwrap();
         let (c, _) = mem_from(dir2.path(), 9001);
         let c = Arc::new(c);
-        sync_with(&a, link(c.clone(), Arc::new(AtomicU64::new(0))))
-            .await
-            .unwrap();
+        sync(&a, &c).await;
         assert_eq!(a.get().unwrap(), c.get().unwrap());
     }
 
@@ -2159,7 +2164,7 @@ mod tests {
                 "«voice_memory» no se puede pedir desde otro equipo".into(),
             )
         };
-        assert!(sync_with(&a, old).await.is_err());
+        assert!(sync_with(&a, old).await.error.is_some());
         for weird in [
             serde_json::json!("raro"),
             serde_json::json!({}),
@@ -2170,7 +2175,8 @@ mod tests {
                 let w = w.clone();
                 async move { Ok::<_, String>(w) }
             };
-            assert!(sync_with(&a, odd).await.is_err(), "{weird}");
+            let out = sync_with(&a, odd).await;
+            assert!(out.error.is_some() && !out.learned, "{weird}");
         }
         assert_eq!(std::fs::read(&a.path).unwrap(), before);
     }
@@ -2346,5 +2352,31 @@ mod tests {
         assert_eq!(s, b.get().unwrap());
         assert_eq!(texts(&s), vec!["uno"]);
         assert_eq!(s.calls[0].text, "uno");
+    }
+
+    /// Si falla una vuelta después de haber aprendido algo, lo aprendido cuenta (para mandarlo a
+    /// los demás), y se dice el error.
+    #[tokio::test]
+    async fn a_failed_round_keeps_what_was_learned() {
+        let dir = tempfile::tempdir().unwrap();
+        let [(a, _), (b, _)] = two(dir.path());
+        a.add_note("de a").unwrap();
+        b.add_note("de b").unwrap();
+        let rounds = AtomicU64::new(0);
+        let flaky = |params: serde_json::Value| {
+            let n = rounds.fetch_add(1, Ordering::SeqCst);
+            let b = b.clone();
+            async move {
+                if n > 0 {
+                    return Err("se cortó".to_owned());
+                }
+                let req: SyncRequest = serde_json::from_value(params).unwrap();
+                Ok(serde_json::to_value(b.answer(req).unwrap()).unwrap())
+            }
+        };
+        let out = sync_with(&a, flaky).await;
+        assert!(out.learned);
+        assert_eq!(out.error.as_deref(), Some("se cortó"));
+        assert_eq!(texts(&a.get().unwrap()), vec!["de a", "de b"]);
     }
 }

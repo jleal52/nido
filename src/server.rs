@@ -2548,9 +2548,9 @@ impl AppState {
                     }
                 })
                 .await;
-                match r {
-                    Ok(l) => learned |= l,
-                    Err(e) => memory_sync_failed(m, code.into_inner(), &e),
+                learned |= r.learned;
+                if let Some(e) = r.error {
+                    memory_sync_failed(m, code.into_inner(), &e);
                 }
             }
             if !learned || others.len() < 2 {
