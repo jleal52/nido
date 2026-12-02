@@ -452,15 +452,29 @@ más larga se corta), el resumen de cada una de las últimas 20 llamadas (o, si 
 una bitácora de lo que se dijo y se hizo, hasta 4000 caracteres; de un texto más largo se queda el
 final, desde el principio de una línea). No guarda el handle para retomar una conversación con el
 modelo de voz: eso es del hub. Se guarda en `<state>/voice-memory.json` (`<state>` como en
-«Secretos, textos y ficheros»: normalmente `~/.local/state/nido`), solo legible por tu usuario, en
-el equipo que recibe las peticiones (la web y la app usan el equipo con el que se emparejaron). Cada equipo del
-grupo tiene la suya y no se sincronizan; tampoco va al hub. Solo un teléfono o un navegador
-emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`). Para borrarla,
-borra ese fichero: nido lo lee en cada petición, así que vale al momento, también con nido en
-marcha.
+«Secretos, textos y ficheros»: normalmente `~/.local/state/nido`), solo legible por tu usuario.
+Cada equipo del grupo tiene una copia: cada cambio sale a los demás por el canal cifrado entre
+nidos (por el hub, que no puede leerlo), y se vuelven a juntar al conectar, al entrar un equipo en
+el grupo y cada 5 minutos. Así el agente de voz tiene la misma memoria hable con el equipo que
+hable, aunque alguno esté apagado. Las notas se juntan por id (borrar una deja una lápida de 30
+días, para que no vuelva de un equipo que aún no se había enterado), las llamadas por id (el
+resumen gana a la bitácora; si no, la más nueva), y de lo junto se quedan las 100 notas más
+nuevas (dos equipos llenos no pierden ninguna; con más de 50 no se apunta otra hasta olvidar
+alguna) y las 20 llamadas más nuevas. Los ids de las notas nuevas son al azar, de hasta nueve cifras, para
+que dos equipos no repitan uno; las de un nido anterior (contadas desde 1 en cada equipo) toman al
+leerlas ids de ese tipo. Un nido anterior en el grupo ni manda ni recibe la copia. Volver a un nido
+anterior y luego subir otra vez puede repetir notas: el anterior guarda el fichero sin su versión,
+así que al volver las notas nuevas también cambian de id, y los demás equipos siguen con el de
+antes (las repetidas se olvidan como cualquier otra nota). Solo un teléfono
+o un navegador emparejado puede leerla o cambiarla (`403` con el token de `~/.config/nido/token`).
+Para borrarla en todos los equipos del grupo, `DELETE /api/v1/voice/memory` (abajo) o, desde la
+consola, `nido voice forget-all`: se olvida aquí al momento y en los demás al juntar (en 5 minutos
+como mucho), también lo que traiga después un equipo que aún no se había enterado; lo que se
+apunte después se queda. Borrar el fichero ya no la borra: otro equipo que aún la tenga la devuelve.
 
 - `GET /api/v1/voice/memory` → `{"notes": [{"id", "text", "at"}], "calls": [{"id", "at",
   "kind": "resumen" | "bitácora", "text"}]}` (`at` en ms desde 1970).
+  `DELETE /api/v1/voice/memory` → `204`: la olvida entera, en todos los equipos del grupo.
 - `POST /api/v1/voice/memory/notes` `{"text"}` → `{"id"}`; `409` si ya hay 50 notas.
   `DELETE /api/v1/voice/memory/notes/{id}` → `204`, o `404` si no hay esa nota.
 - `POST /api/v1/voice/memory/calls` `{"id", "kind", "text"}` → `204`: guarda el resumen

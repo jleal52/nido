@@ -1242,6 +1242,10 @@ pub async fn peer_call(
     mut params: Value,
 ) -> e2e::PeerResult {
     let code = |f: Fail| (f.0.as_u16(), f.1);
+    // La memoria de la voz se copia entre los equipos: no es una herramienta ni de una sesión.
+    if method == crate::voice_memory::SYNC_METHOD {
+        return voice_memory_sync(st, params).await;
+    }
     if !PEER_TOOLS.contains(&method) {
         return Err(code(bad_request(format!(
             "«{method}» no se puede pedir desde otro equipo"
@@ -1258,6 +1262,19 @@ pub async fn peer_call(
     run_tool(st, &me, &caller, method, params)
         .await
         .map_err(code)
+}
+
+/// Otro equipo junta su memoria de la voz con la de aquí (`voice_memory::SYNC_METHOD`): lo que
+/// contesta es lo que tiene este y lo suyo que le falta a él (`VoiceMemory::answer`).
+async fn voice_memory_sync(st: &AppState, params: Value) -> e2e::PeerResult {
+    let req: crate::voice_memory::SyncRequest =
+        serde_json::from_value(params).map_err(|e| (400, format!("petición no válida: {e}")))?;
+    let memory = st.voice_memory.clone();
+    let reply = tokio::task::spawn_blocking(move || memory.answer(req))
+        .await
+        .map_err(|e| (500, e.to_string()))?
+        .map_err(|e| (500, e.to_string()))?;
+    serde_json::to_value(reply).map_err(|e| (500, e.to_string()))
 }
 
 /// Una alerta sin leer, para `nido alerts`.
