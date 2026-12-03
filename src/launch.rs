@@ -276,21 +276,53 @@ fn exit_note_path(paths: &Paths, id: &str) -> PathBuf {
     paths.session_state(id).join("holder.exit")
 }
 
+/// La marca de que el guardián ya arrancó la sesión (`HolderConfig::ready_file`).
+fn ready_path(paths: &Paths, id: &str) -> PathBuf {
+    paths.session_state(id).join("holder.ready")
+}
+
+/// Sin crear la carpeta: si ya no está (la sesión se borró), no se deja nada.
 pub fn write_exit_note(paths: &Paths, id: &str, why: &str) {
-    let path = exit_note_path(paths, id);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(exit_note_path(paths, id), why);
+}
+
+/// Cómo va un guardián que se acaba de lanzar (a partir de `since`, la hora de lanzarlo: lo de
+/// antes es de otro arranque, aunque no se pudiera borrar).
+pub enum Launched {
+    /// Arrancó la sesión.
+    Ready,
+    /// Terminó, y por qué.
+    Died(String),
+    /// Aún nada.
+    Pending,
+}
+
+pub fn launched(paths: &Paths, id: &str, since: std::time::SystemTime) -> Launched {
+    let fresh = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= since)
+    };
+    let note = exit_note_path(paths, id);
+    if fresh(&note) {
+        let why = std::fs::read_to_string(&note).unwrap_or_default();
+        let why = why.trim();
+        return Launched::Died(if why.is_empty() {
+            "el guardián terminó".to_owned()
+        } else {
+            why.to_owned()
+        });
     }
-    let _ = std::fs::write(path, why);
+    if fresh(&ready_path(paths, id)) && is_alive(paths, id) {
+        return Launched::Ready;
+    }
+    Launched::Pending
 }
 
-pub fn exit_note(paths: &Paths, id: &str) -> Option<String> {
-    let why = std::fs::read_to_string(exit_note_path(paths, id)).ok()?;
-    Some(why.trim().to_owned()).filter(|w| !w.is_empty())
-}
-
-pub fn clear_exit_note(paths: &Paths, id: &str) {
+/// Antes de lanzar el guardián: lo que quedara del arranque anterior.
+pub fn clear_launch_marks(paths: &Paths, id: &str) {
     let _ = std::fs::remove_file(exit_note_path(paths, id));
+    let _ = std::fs::remove_file(ready_path(paths, id));
 }
 
 /// Hay un guardián atendiendo en el socket de la sesión.
@@ -714,6 +746,7 @@ pub fn holder_config(paths: &Paths, session: &Session, cols: u16, rows: u16) -> 
         cols,
         rows,
         initial_input,
+        ready_file: Some(ready_path(paths, &session.id)),
     }
 }
 

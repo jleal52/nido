@@ -33,6 +33,10 @@ pub struct HolderConfig {
     /// Es un Claude lanzado con el channel de nido: `NIDO_CHANNEL=1`, y su `nido mcp` recoge la
     /// bandeja. Sin él, aunque el gestor lo tuviera, la sesión no lo hereda.
     pub channel: bool,
+    /// Se escribe cuando la sesión ya está arrancada (historial leído, terminal abierto y el
+    /// programa lanzado): lo espera el gestor para saber que arrancó (`launch::Ready`). El socket
+    /// solo no basta: escucha antes de leer el historial.
+    pub ready_file: Option<PathBuf>,
 }
 
 /// Lo que se difunde a los clientes conectados.
@@ -231,6 +235,9 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
 
     // Escribir, en otro hilo.
     let mut writer = pty_writer(&*master)?;
+    if let Some(ready) = &cfg.ready_file {
+        let _ = std::fs::write(ready, b"");
+    }
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(256);
     std::thread::spawn(move || {
         while let Some(data) = in_rx.blocking_recv() {

@@ -3989,10 +3989,6 @@ pub(crate) async fn wait_alive(st: &AppState, id: &str) -> bool {
         if launch::is_alive(&st.paths, id) {
             return true;
         }
-        // El guardián ya terminó (`launch_and_wait` borró su nota antes de lanzarlo).
-        if launch::exit_note(&st.paths, id).is_some() {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     launch::is_alive(&st.paths, id)
@@ -4591,20 +4587,38 @@ pub(crate) async fn remember_running(st: &AppState, id: &str, running: bool) {
     }
 }
 
-/// Lanza el guardián de la sesión y espera a que esté viva (`Ok(false)`: aún no, tras
-/// `ALIVE_WAIT`). Si el guardián se muere antes, el error dice por qué (su nota de salida): sin
-/// esto, una sesión que no arranca se quedaba parada sin decir nada.
-async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<bool> {
-    launch::clear_exit_note(&st.paths, id);
-    launch::start(&st.paths, st.launcher, id)?;
-    if wait_alive(st, id).await {
-        return Ok(true);
-    }
-    match launch::exit_note(&st.paths, id) {
-        Some(why) => Err(std::io::Error::other(format!(
-            "la sesión no arrancó: {why}"
-        ))),
-        None => Ok(false),
+/// Lo que pasó al lanzar el guardián de una sesión (`launch_and_wait`).
+pub(crate) enum Launch {
+    /// Arrancó.
+    Ready,
+    /// Sigue sin estar lista tras `ALIVE_WAIT` (`alive`: su socket ya contesta).
+    Slow { alive: bool },
+    /// Se murió al arrancar, y por qué: «la sesión no arrancó: …».
+    Died(String),
+}
+
+/// Lanza el guardián de la sesión y espera a que la arranque. Si se muere antes, se sabe por qué
+/// (su nota de salida): sin esto, una sesión que no arranca se quedaba parada sin decir nada.
+/// `Err`: no se pudo ni lanzar.
+async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
+    launch::clear_launch_marks(&st.paths, id);
+    let since = std::time::SystemTime::now();
+    launch::start(&st.paths, st.launcher, id)
+        .map_err(|e| std::io::Error::other(format!("no se pudo arrancar: {e}")))?;
+    let until = tokio::time::Instant::now() + ALIVE_WAIT;
+    loop {
+        match launch::launched(&st.paths, id, since) {
+            launch::Launched::Ready => return Ok(Launch::Ready),
+            launch::Launched::Died(why) => {
+                return Ok(Launch::Died(format!("la sesión no arrancó: {why}")));
+            }
+            launch::Launched::Pending if tokio::time::Instant::now() >= until => {
+                return Ok(Launch::Slow {
+                    alive: launch::is_alive(&st.paths, id),
+                });
+            }
+            launch::Launched::Pending => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
     }
 }
 
@@ -4615,15 +4629,17 @@ pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bo
     if !alive {
         stop_running_job(st, id).await?;
         let hold = st.launching(id);
-        let res = launch_and_wait(st, id).await;
+        // Si no se pudo ni lanzar, la retención se tira (y el autoarranque queda como estaba).
+        let res = launch_and_wait(st, id).await?;
         st.launched(id, hold);
         alive = match res {
-            Ok(alive) => alive,
-            Err(e) => {
+            Launch::Ready => true,
+            Launch::Slow { alive } => alive,
+            Launch::Died(why) => {
                 // No arrancó: que no lo intente otra vez sola al arrancar el equipo.
                 remember_running(st, id, false).await;
                 st.refresh.notify_one();
-                return Err(e);
+                return Err(std::io::Error::other(why));
             }
         };
     }
@@ -4674,12 +4690,15 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
     if let Err(e) = stop_running_job(&st, &s.id).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    let res = launch_and_wait(&st, &s.id).await;
+    let res = match launch_and_wait(&st, &s.id).await {
+        Ok(res) => res,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     st.launched(&s.id, hold);
-    if let Err(e) = res {
+    if let Launch::Died(why) = res {
         remember_running(&st, &s.id, false).await;
         st.refresh.notify_one();
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        return error(StatusCode::INTERNAL_SERVER_ERROR, why);
     }
     remember_running(&st, &s.id, true).await;
     st.refresh.notify_one();

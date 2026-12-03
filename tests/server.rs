@@ -273,22 +273,23 @@ async fn sessions_end_to_end() {
     assert!(history(addr, &id, true).await.contains("hola-42"));
 
     // Si el guardián se muere al arrancar, se dice por qué (antes: un «ok» y la sesión parada).
+    // Con un historial grande que falla al final (se lee entero y no se puede seguir escribiendo):
+    // mientras lo lee, el socket ya contesta, y no por eso está arrancada.
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
         let hist = paths.session_state(&id).join("history.ans");
-        let saved = hist.with_extension("bak");
-        std::fs::rename(&hist, &saved).unwrap();
-        std::fs::create_dir(&hist).unwrap();
+        let saved = std::fs::read(&hist).unwrap();
+        let line = format!("{}\n", "─".repeat(100));
+        std::fs::write(&hist, line.repeat(40_000)).unwrap();
+        std::fs::set_permissions(&hist, std::fs::Permissions::from_mode(0o444)).unwrap();
         let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
         assert_eq!(code, 500, "{body}");
         let err = body["error"].as_str().unwrap_or_default();
-        assert!(
-            err.starts_with("la sesión no arrancó: guardián de prueba: "),
-            "{err}"
-        );
+        assert!(err.starts_with("la sesión no arrancó: "), "{err}");
         assert_eq!(alive(addr, "prueba").await, Some(false));
-        std::fs::remove_dir(&hist).unwrap();
-        std::fs::rename(&saved, &hist).unwrap();
+        std::fs::set_permissions(&hist, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&hist, saved).unwrap();
     }
 
     // Arrancar otra vez y borrar: se para y desaparece, también su estado.

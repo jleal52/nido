@@ -221,6 +221,19 @@ const TABLE: &[(&str, &str)] = &[
     // server.rs
     ("no existe la carpeta {}", "folder {0} does not exist"),
     ("no se pudo arrancar: {}", "could not start: {0}"),
+    (
+        "la sesión no arrancó: el programa terminó con el código {}",
+        "the session did not start: the program exited with code {0}",
+    ),
+    (
+        "la sesión no arrancó: el programa terminó",
+        "the session did not start: the program exited",
+    ),
+    (
+        "la sesión no arrancó: el guardián terminó",
+        "the session did not start: the session holder exited",
+    ),
+    ("la sesión no arrancó: {}", "the session did not start: {0}"),
     ("no hay ninguna sesión {}", "there is no session {0}"),
     ("la sesión no está en marcha", "the session is not running"),
     ("la alerta no tiene texto", "the alert has no text"),

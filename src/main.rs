@@ -514,6 +514,14 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
         cfg.cwd.display()
     );
     let res = holder::run(cfg).await;
+    // La nota, antes de soltar el pidfile: quien espera a que este guardián acabe (al reiniciar)
+    // deja de esperar al no verlo, y la nota ya tiene que estar.
+    let why = match &res {
+        Ok(Some(code)) => format!("el programa terminó con el código {code}"),
+        Ok(None) => "el programa terminó".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    launch::write_exit_note(&paths, id, &why);
     // Solo si sigue siendo el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo.
     let mine = std::process::id().to_string();
     if std::fs::read_to_string(&pidfile).is_ok_and(|p| p.trim() == mine) {
@@ -521,14 +529,13 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     }
     match res {
         Ok(code) => {
-            launch::write_exit_note(&paths, id, &format!("el programa terminó con {code:?}"));
             eprintln!(
                 "nido holder {}: el proceso terminó con {code:?}",
                 session.name
             );
             ExitCode::SUCCESS
         }
-        Err(e) => quit(format!("guardián de {}: {e}", session.name)),
+        Err(e) => fail(format!("guardián de {}: {e}", session.name)),
     }
 }
 

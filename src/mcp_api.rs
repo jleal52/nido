@@ -2521,12 +2521,8 @@ async fn tool_start(st: &AppState, me: &Machine, caller: &Caller, args: Value) -
                     "arrancó pero no llegó a estar en marcha",
                 ));
             }
-            Err(e) => {
-                return Err(fail(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("no se pudo arrancar: {e}"),
-                ));
-            }
+            // Ya dice qué pasó: «no se pudo arrancar: …» o «la sesión no arrancó: …».
+            Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }
     }
     let state = match view(st, &s.id).await {
