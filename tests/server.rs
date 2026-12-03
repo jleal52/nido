@@ -331,6 +331,23 @@ async fn sessions_end_to_end() {
         std::fs::write(&hist, saved).unwrap();
     }
 
+    // Dos arranques a la vez (un doble clic, la web y la app): los dos bien, y la sesión en
+    // marcha y con autoarranque (antes, el segundo guardián perdía y lo quitaba).
+    {
+        let path = format!("/api/v1/sessions/{id}/start");
+        let ((c1, b1), (c2, b2)) = tokio::join!(
+            call(addr, "POST", &path, None),
+            call(addr, "POST", &path, None)
+        );
+        assert_eq!((c1, c2), (200, 200), "{b1} {b2}");
+        assert_eq!(alive(addr, "prueba").await, Some(true));
+        assert_eq!(autostart(addr, "prueba").await, Some(true));
+        // Y sigue así: nada que llegue tarde la da por muerta.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(alive(addr, "prueba").await, Some(true));
+        assert_eq!(autostart(addr, "prueba").await, Some(true));
+    }
+
     // Arrancar otra vez y borrar: se para y desaparece, también su estado.
     let (code, _) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
     assert_eq!(code, 200);

@@ -143,6 +143,9 @@ pub struct AppState {
     daemon_moves: Arc<std::sync::Mutex<launch::DaemonMoves>>,
     /// Una parada a la vez por sesión (ver `stop_and_wait`).
     stop_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Un arranque (o reinicio) a la vez por sesión (ver `launch_lock`). Si hacen falta los dos,
+    /// primero este y luego el de parar (`stop_locks`), siempre en ese orden.
+    launch_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// La conversación de una sesión, fijada en el registro mientras se para (ver `stop_and_wait`):
@@ -828,6 +831,7 @@ impl AppState {
             queues: Default::default(),
             stopping: Default::default(),
             stop_locks: Default::default(),
+            launch_locks: Default::default(),
             #[cfg(target_os = "linux")]
             daemon_moves: Default::default(),
         }))
@@ -1051,6 +1055,8 @@ impl AppState {
         }
         let sessions: Vec<Session> = self.registry.lock().await.sessions().to_vec();
         for s in sessions.iter().filter(|s| s.autostart) {
+            // Como al arrancarla a mano (`start_session`): no a la vez que otro arranque.
+            let _one = self.launch_lock(&s.id).await;
             if !launch::is_alive(&self.paths, &s.id) {
                 if let Err(e) = stop_running_job(self, &s.id).await {
                     eprintln!("nido: no se restaura {}: {e}", s.name);
@@ -1072,6 +1078,18 @@ impl AppState {
         let one = {
             let mut all = self.turns.lock().expect("turnos");
             // Los que no tiene nadie, fuera (si no, uno por cada sesión que haya existido).
+            all.retain(|_, m| Arc::strong_count(m) > 1);
+            all.entry(id.to_owned()).or_default().clone()
+        };
+        one.lock_owned().await
+    }
+
+    /// El candado para arrancar o reiniciar la sesión `id`: dos a la vez (un doble clic, la web y
+    /// la app) lanzarían dos guardianes, y el que pierde diría que no arrancó una sesión que sí
+    /// está en marcha. El segundo espera al primero y ya la encuentra viva.
+    pub(crate) async fn launch_lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let one = {
+            let mut all = self.launch_locks.lock().expect("arranques");
             all.retain(|_, m| Arc::strong_count(m) > 1);
             all.entry(id.to_owned()).or_default().clone()
         };
@@ -4595,11 +4613,14 @@ pub(crate) enum Launch {
     Slow { alive: bool },
     /// Se murió al arrancar, y por qué: «la sesión no arrancó: …».
     Died(String),
+    /// Se murió, pero hay otro guardián atendiendo la sesión (la lanzó otro a la vez): ya estaba
+    /// en marcha.
+    Running,
 }
 
 /// Lanza el guardián de la sesión y espera a que la arranque. Si se muere antes, se sabe por qué
 /// (su nota de salida): sin esto, una sesión que no arranca se quedaba parada sin decir nada.
-/// `Err`: no se pudo ni lanzar.
+/// `Err`: no se pudo ni lanzar. Quien llama tiene el candado de arrancarla (`launch_lock`).
 async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     let err = |e: std::io::Error| std::io::Error::other(format!("no se pudo arrancar: {e}"));
     let token = launch::new_launch_token().map_err(err)?;
@@ -4609,6 +4630,10 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     loop {
         match launch::launched(&st.paths, id, &token) {
             launch::Launched::Ready => return Ok(Launch::Ready),
+            // El nuestro perdió con otro guardián que sí la atiende («ya hay un guardián en …»).
+            launch::Launched::Died(_) if launch::is_alive(&st.paths, id) => {
+                return Ok(Launch::Running);
+            }
             launch::Launched::Died(why) => {
                 return Ok(Launch::Died(format!("la sesión no arrancó: {why}")));
             }
@@ -4625,16 +4650,25 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
 /// Arranca la sesión si no está viva (retoma su conversación) y espera a que la arranque su
 /// guardián (como mucho `ALIVE_WAIT`). `Ok(true)`: ya está en marcha.
 pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bool> {
+    let _one = st.launch_lock(id).await;
+    // Ya con el candado: si otro la estaba arrancando, ya está viva.
     let mut alive = launch::is_alive(&st.paths, id);
     if !alive {
         stop_running_job(st, id).await?;
         let hold = st.launching(id);
         // Si no se pudo ni lanzar, la retención se tira (y el autoarranque queda como estaba).
-        let res = launch_and_wait(st, id).await?;
-        st.launched(id, hold);
-        alive = match res {
-            Launch::Ready => true,
-            Launch::Slow { alive } => alive,
+        alive = match launch_and_wait(st, id).await? {
+            Launch::Ready => {
+                st.launched(id, hold);
+                true
+            }
+            Launch::Slow { alive } => {
+                st.launched(id, hold);
+                alive
+            }
+            // La lanzó otro: suyo es lo de su arranque (la retención se tira), y el autoarranque
+            // lo apuntó quien la arrancó.
+            Launch::Running => return Ok(true),
             Launch::Died(why) => {
                 // No arrancó: que no lo intente otra vez sola al arrancar el equipo.
                 remember_running(st, id, false).await;
@@ -4682,6 +4716,8 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
         Ok(s) => s,
         Err(r) => return r,
     };
+    // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
+    let _one = st.launch_lock(&s.id).await;
     // Antes de pararla, que el registro tenga la conversación actual para retomarla.
     st.scan().await;
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
@@ -4694,11 +4730,17 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
         Ok(res) => res,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    st.launched(&s.id, hold);
-    if let Launch::Died(why) = res {
-        remember_running(&st, &s.id, false).await;
-        st.refresh.notify_one();
-        return error(StatusCode::INTERNAL_SERVER_ERROR, why);
+    match res {
+        Launch::Ready | Launch::Slow { .. } => st.launched(&s.id, hold),
+        // La lanzó otro mientras tanto: ya está en marcha, y lo demás es cosa suya.
+        Launch::Running => {
+            return Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response();
+        }
+        Launch::Died(why) => {
+            remember_running(&st, &s.id, false).await;
+            st.refresh.notify_one();
+            return error(StatusCode::INTERNAL_SERVER_ERROR, why);
+        }
     }
     remember_running(&st, &s.id, true).await;
     st.refresh.notify_one();
