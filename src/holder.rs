@@ -33,6 +33,14 @@ pub struct HolderConfig {
     /// Es un Claude lanzado con el channel de nido: `NIDO_CHANNEL=1`, y su `nido mcp` recoge la
     /// bandeja. Sin él, aunque el gestor lo tuviera, la sesión no lo hereda.
     pub channel: bool,
+    /// Se escribe cuando la sesión ya está arrancada (historial leído, terminal abierto y el
+    /// programa lanzado), con lo segundo dentro (la contraseña del arranque, `launch::LAUNCH_ENV`):
+    /// lo espera el gestor para saber que arrancó (`launch::Launched::Ready`). El socket solo no
+    /// basta: escucha antes de leer el historial.
+    pub ready_file: Option<(PathBuf, String)>,
+    /// Dónde se apunta el pid del guardián: en cuanto se queda el socket, no antes. Uno que pierde
+    /// («ya hay un guardián en …») no pisa ni borra el del que la atiende.
+    pub pidfile: Option<PathBuf>,
 }
 
 /// Lo que se difunde a los clientes conectados.
@@ -172,8 +180,20 @@ fn pty_writer(master: &dyn MasterPty) -> io::Result<Box<dyn Write + Send>> {
 /// código de salida del proceso.
 pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     let mut listener = ipc::Listener::bind(&cfg.socket).await?;
+    if let Some(pidfile) = &cfg.pidfile {
+        if let Some(dir) = pidfile.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(pidfile, std::process::id().to_string());
+    }
     let history = match &cfg.history_file {
-        Some(path) => History::open(path, cfg.history_max)?,
+        // Con el fichero: «permiso denegado» solo no dice cuál.
+        Some(path) => History::open(path, cfg.history_max).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("no se pudo abrir el historial {}: {e}", path.display()),
+            )
+        })?,
         None => History::in_memory(cfg.history_max),
     };
 
@@ -187,7 +207,11 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(&cfg.cwd);
-    for var in ["TMUX", "TMUX_PANE"].iter().chain(CLAUDE_CODE_SESSION_VARS) {
+    // La contraseña del arranque es del guardián y del gestor, no del programa.
+    for var in ["TMUX", "TMUX_PANE", crate::launch::LAUNCH_ENV]
+        .iter()
+        .chain(CLAUDE_CODE_SESSION_VARS)
+    {
         cmd.env_remove(var);
     }
     cmd.env("TERM", "xterm-256color");
@@ -231,6 +255,9 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
 
     // Escribir, en otro hilo.
     let mut writer = pty_writer(&*master)?;
+    if let Some((ready, token)) = &cfg.ready_file {
+        let _ = std::fs::write(ready, token);
+    }
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(256);
     std::thread::spawn(move || {
         while let Some(data) = in_rx.blocking_recv() {

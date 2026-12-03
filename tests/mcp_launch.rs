@@ -314,7 +314,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("doble", &doble, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let (a, b) = tokio::join!(
         server::watch_startup(&state, &s.id, Duration::from_secs(4)),
         server::watch_startup(&state, &s.id, Duration::from_secs(4)),
@@ -333,7 +333,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("tarde", &tarde, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_millis(1500)).await;
     assert_eq!(end, Startup::Accept);
     assert_eq!(std::fs::read_to_string(tarde.join("picked")).unwrap(), "\r");
@@ -347,7 +347,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("otro", &otro, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(20)).await;
     assert_eq!(
         end,
@@ -373,7 +373,7 @@ async fn claude_launches_with_the_nido_channel() {
     state.inbox.set_poll_wait(Duration::from_millis(50));
     state.inbox.poll(&s.id).await;
     assert!(state.inbox.channel(&s.id));
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(20)).await;
     assert_eq!(end, Startup::NoServer);
     assert!(!state.inbox.channel(&s.id));
@@ -412,7 +412,7 @@ async fn claude_launches_with_the_nido_channel() {
             },
         )
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(20)).await;
     assert_eq!(end, Startup::Blocked);
     assert_eq!(
@@ -469,7 +469,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("bloqueado-largo", &largo, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(20)).await;
     assert_eq!(end, Startup::Blocked);
     assert_eq!(
@@ -564,7 +564,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("confianza", &trust, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let start = std::time::Instant::now();
     // Mientras se mira, la lista lo dice (`claude.trusting`), también pasado el plazo (sigue
     // mirando `keep_held`); al pararla, ya no.
@@ -685,7 +685,7 @@ async fn claude_launches_with_the_nido_channel() {
         .await
         .add(session("otra-pantalla", &otra, &["claude"]))
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(1)).await;
     assert_eq!(end, Startup::Nothing);
     assert!(state.inbox.held(&s.id), "soltada sin mirar");
@@ -777,7 +777,7 @@ async fn claude_launches_with_the_nido_channel() {
             },
         )
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(1)).await;
     assert_eq!(end, Startup::Nothing);
     assert!(state.inbox.held(&s.id), "soltada sin mirar");
@@ -860,7 +860,7 @@ async fn claude_launches_with_the_nido_channel() {
             ..session("reiniciada", &again, &["claude"])
         })
         .unwrap();
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     let end = server::watch_startup(&state, &s.id, Duration::from_secs(1)).await;
     assert_eq!(end, Startup::Nothing);
     // Que `keep_held` vea su Claude.
@@ -1168,7 +1168,7 @@ done
     assert!(!state.inbox.channel(&s.id));
     assert_eq!(state.inbox.pending(&s.id).len(), 1);
 
-    nido::launch::start(&paths, Launcher::Detached, &s.id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &s.id, None).unwrap();
     for f in ["claude.pid", "mine", "nested"] {
         assert!(wait_file(&dir.join(f), 100).await, "sin {f}");
     }

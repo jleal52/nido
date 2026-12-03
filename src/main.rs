@@ -488,19 +488,38 @@ async fn serve(
 #[tokio::main]
 async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     nido::sys::keep_stdio_to_self();
+    // La contraseña de este arranque (si el gestor espera a que arranque): va en la marca de
+    // arrancada y en la nota de salida, para que sepa que son de este guardián.
+    let token = std::env::var(launch::LAUNCH_ENV).unwrap_or_default();
+    // Lo que diga al salir queda para el gestor (`launch::launched`).
+    let quit = |why: String| {
+        launch::write_exit_note(&paths, id, &token, &why);
+        fail(why)
+    };
     let registry = match Registry::load(&paths.registry()) {
         Ok(r) => r,
-        Err(e) => return fail(format!("registro: {e}")),
+        Err(e) => {
+            // Sin registro no se sabe si la sesión existe; pero con contraseña, el gestor la tiene
+            // y está esperando esta nota ahora mismo (arrancar y borrar no van a la vez): que
+            // pueda escribirse aunque la sesión nunca haya arrancado.
+            if !token.is_empty() {
+                let _ = std::fs::create_dir_all(paths.session_state(id));
+            }
+            return quit(format!("registro: {e}"));
+        }
     };
     let Some(session) = registry.get(id).cloned() else {
-        return fail(format!("no hay ninguna sesión {id}"));
+        return quit(format!("no hay ninguna sesión {id}"));
     };
-    let cfg = launch::holder_config(&paths, &session, 120, 40);
+    // Su carpeta de estado, ya: si no arranca, que la nota se pueda escribir (con systemd nadie
+    // la ha creado en una sesión que nunca arrancó). La de una sesión que no está en el registro,
+    // no: borrada, no reaparece.
+    let _ = std::fs::create_dir_all(paths.session_state(id));
+    let mut cfg = launch::holder_config(&paths, &session, 120, 40);
+    cfg.ready_file = Some((launch::ready_path(&paths, id), token.clone()));
+    // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.
     let pidfile = paths.pidfile(id);
-    if let Some(dir) = pidfile.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&pidfile, std::process::id().to_string());
+    cfg.pidfile = Some(pidfile.clone());
     eprintln!(
         "nido holder {} ({}): {:?} en {}",
         session.name,
@@ -509,7 +528,19 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
         cfg.cwd.display()
     );
     let res = holder::run(cfg).await;
-    // Solo si sigue siendo el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo.
+    // La nota, antes de soltar el pidfile: quien espera a que este guardián acabe (al reiniciar)
+    // deja de esperar al no verlo, y la nota ya tiene que estar.
+    let why = match &res {
+        Ok(Some(code)) => format!(
+            "el programa terminó con el código {}",
+            exit_code_text(*code)
+        ),
+        Ok(None) => "el programa terminó".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    launch::write_exit_note(&paths, id, &token, &why);
+    // Solo si es el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo (y si
+    // este perdió con otro, nunca lo escribió).
     let mine = std::process::id().to_string();
     if std::fs::read_to_string(&pidfile).is_ok_and(|p| p.trim() == mine) {
         let _ = std::fs::remove_file(&pidfile);
@@ -523,6 +554,16 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(format!("guardián de {}: {e}", session.name)),
+    }
+}
+
+/// El código de salida del programa de una sesión, para decirlo. En Windows, uno negativo es un
+/// NTSTATUS (p. ej. 0xC0000005, acceso no válido), que se reconoce en hexadecimal.
+fn exit_code_text(code: i32) -> String {
+    if cfg!(windows) && code < 0 {
+        format!("0x{:08X}", code as u32)
+    } else {
+        code.to_string()
     }
 }
 

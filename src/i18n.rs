@@ -221,6 +221,43 @@ const TABLE: &[(&str, &str)] = &[
     // server.rs
     ("no existe la carpeta {}", "folder {0} does not exist"),
     ("no se pudo arrancar: {}", "could not start: {0}"),
+    (
+        "la sesión no arrancó: el programa terminó con el código {}",
+        "the session did not start: the program exited with code {0}",
+    ),
+    (
+        "la sesión no arrancó: el programa terminó",
+        "the session did not start: the program exited",
+    ),
+    (
+        "la sesión no arrancó: el guardián terminó",
+        "the session did not start: the session holder exited",
+    ),
+    (
+        "la sesión no arrancó: ya hay un guardián en {}",
+        "the session did not start: there is already a session holder at {0}",
+    ),
+    (
+        "la sesión no arrancó: registro: {}",
+        "the session did not start: registry: {0}",
+    ),
+    ("la sesión no arrancó: {}", "the session did not start: {0}"),
+    (
+        "no se pudo abrir el historial {}: {}",
+        "could not open the history {0}: {1}",
+    ),
+    (
+        "no se pudo parar: su guardián sigue en marcha",
+        "could not stop it: its session holder is still running",
+    ),
+    (
+        "la sesión no arrancó: el guardián terminó sin decir por qué",
+        "the session did not start: the session holder exited without saying why",
+    ),
+    (
+        "la sesión no llegó a arrancar",
+        "the session did not get to start",
+    ),
     ("no hay ninguna sesión {}", "there is no session {0}"),
     ("la sesión no está en marcha", "the session is not running"),
     ("la alerta no tiene texto", "the alert has no text"),
@@ -460,10 +497,6 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("ya estaba parada", "it was already stopped"),
     ("ya estaba en marcha", "it was already running"),
-    (
-        "arrancó pero no llegó a estar en marcha",
-        "it was started but did not come up",
-    ),
     // server.rs (canal «peer»)
     (
         "«{}» no es ningún equipo del grupo",
@@ -1741,6 +1774,51 @@ mod tests {
         assert_eq!(
             in_lang(Lang::Es, "el texto está vacío"),
             "el texto está vacío"
+        );
+    }
+
+    /// Lo que se dice cuando una sesión no arranca, entero (con lo de dentro también traducido).
+    #[test]
+    fn launch_failures() {
+        assert_eq!(
+            english("la sesión no arrancó: ya hay un guardián en /run/nido/ab12.sock"),
+            "the session did not start: there is already a session holder at /run/nido/ab12.sock"
+        );
+        assert_eq!(
+            english("la sesión no arrancó: registro: expected value at line 1 column 1"),
+            "the session did not start: registry: expected value at line 1 column 1"
+        );
+        assert_eq!(
+            english("la sesión no arrancó: el programa terminó con el código 0xC0000005"),
+            "the session did not start: the program exited with code 0xC0000005"
+        );
+        assert_eq!(
+            english("la sesión no arrancó: el programa terminó"),
+            "the session did not start: the program exited"
+        );
+        assert_eq!(
+            english(
+                "la sesión no arrancó: no se pudo abrir el historial /h/s/history.ans: \
+                 Permission denied (os error 13)"
+            ),
+            "the session did not start: could not open the history /h/s/history.ans: Permission \
+             denied (os error 13)"
+        );
+        assert_eq!(
+            english("la sesión no arrancó: no hay ninguna sesión ab12"),
+            "the session did not start: there is no session ab12"
+        );
+        assert_eq!(
+            english("no se pudo parar: su guardián sigue en marcha"),
+            "could not stop it: its session holder is still running"
+        );
+        assert_eq!(
+            english("la sesión no llegó a arrancar"),
+            "the session did not get to start"
+        );
+        assert_eq!(
+            english("no se pudo arrancar: systemd-run: Failed to start transient service"),
+            "could not start: systemd-run: Failed to start transient service"
         );
     }
 

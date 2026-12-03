@@ -114,6 +114,8 @@ fn config(dir: &Path) -> HolderConfig {
         rows: 24,
         initial_input: None,
         channel: false,
+        ready_file: None,
+        pidfile: None,
     }
 }
 

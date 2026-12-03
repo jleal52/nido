@@ -2334,7 +2334,7 @@ async fn tool_open(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
         reg.add(session).map_err(Fail::from)?
     };
     let hold = st.launching(&created.id);
-    if let Err(e) = launch::start(&st.paths, st.launcher, &created.id) {
+    if let Err(e) = launch::start(&st.paths, st.launcher, &created.id, None) {
         // Que no quede apuntada una sesión que no arrancó.
         let _ = st.registry.lock().await.remove(&created.id);
         return Err(fail(
@@ -2518,15 +2518,11 @@ async fn tool_start(st: &AppState, me: &Machine, caller: &Caller, args: Value) -
             Ok(false) => {
                 return Err(fail(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "arrancó pero no llegó a estar en marcha",
+                    "la sesión no llegó a arrancar",
                 ));
             }
-            Err(e) => {
-                return Err(fail(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("no se pudo arrancar: {e}"),
-                ));
-            }
+            // Ya dice qué pasó: «no se pudo arrancar: …» o «la sesión no arrancó: …».
+            Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }
     }
     let state = match view(st, &s.id).await {

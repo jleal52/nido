@@ -934,7 +934,7 @@ async fn a_child_does_not_alert_while_its_parent_lives() {
             "{by}"
         );
     }
-    nido::launch::start(&paths, Launcher::Detached, &madre).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &madre, None).unwrap();
     for _ in 0..100 {
         if nido::launch::is_alive(&paths, &madre) {
             break;
@@ -974,7 +974,7 @@ async fn a_child_does_not_alert_while_its_parent_lives() {
         let mut reg = st.registry.lock().await;
         reg.add(session("concha", &concha, None)).unwrap().id
     };
-    nido::launch::start(&paths, Launcher::Detached, &shell_id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &shell_id, None).unwrap();
     for _ in 0..100 {
         if nido::launch::is_alive(&paths, &shell_id) {
             break;

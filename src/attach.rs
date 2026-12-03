@@ -182,6 +182,8 @@ mod tests {
             rows: 24,
             initial_input: None,
             channel: false,
+            ready_file: None,
+            pidfile: None,
         };
         let holder = tokio::spawn(holder::run(cfg));
         for _ in 0..100 {
