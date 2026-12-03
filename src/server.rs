@@ -4792,6 +4792,9 @@ async fn api_start(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> R
 pub async fn stop_session(st: &AppState, id: &str) -> Vec<String> {
     // Después de un arranque en marcha, no a la vez: si no, el arranque la daría por arrancada.
     let _one = st.launch_lock(id).await;
+    // Un arranque lento que se vigila (`watch_slow_launch`) ya no es el último: que no vuelva a
+    // apuntar el autoarranque si acaba arrancando.
+    st.launch_tokens.lock().expect("arranques").remove(id);
     let warnings = stop_and_wait(st, id).await;
     remember_running(st, id, false).await;
     st.refresh.notify_one();
@@ -4817,6 +4820,13 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
     };
     // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
     let _one = st.launch_lock(&s.id).await;
+    // Ya con el candado: si otro la estaba borrando, ya no está.
+    if st.registry.lock().await.get(&s.id).is_none() {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no hay ninguna sesión {:?}", s.id),
+        );
+    }
     // Antes de pararla, que el registro tenga la conversación actual para retomarla.
     st.scan().await;
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
