@@ -79,6 +79,17 @@ async fn autostart(addr: SocketAddr, name: &str) -> Option<bool> {
         .map(|s| s["autostart"] == true)
 }
 
+async fn set_autostart(addr: SocketAddr, id: &str, on: bool) {
+    let (code, body) = call(
+        addr,
+        "PATCH",
+        &format!("/api/v1/sessions/{id}"),
+        Some(serde_json::json!({"autostart": on})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+}
+
 async fn history(addr: SocketAddr, id: &str, all: bool) -> String {
     let (code, body) = call(
         addr,
@@ -283,14 +294,7 @@ async fn sessions_end_to_end() {
     // Si el guardián se muere al arrancar, se dice por qué (antes: un «ok» y la sesión parada), y
     // no vuelve a intentarlo sola con el equipo. Un fallo rápido: el historial es una carpeta.
     {
-        let (code, _) = call(
-            addr,
-            "PATCH",
-            &format!("/api/v1/sessions/{id}"),
-            Some(serde_json::json!({"autostart": true})),
-        )
-        .await;
-        assert_eq!(code, 200);
+        set_autostart(addr, &id, true).await;
         assert_eq!(autostart(addr, "prueba").await, Some(true));
         let hist = paths.session_state(&id).join("history.ans");
         let saved = hist.with_extension("bak");
@@ -311,24 +315,61 @@ async fn sessions_end_to_end() {
     }
 
     // Con un historial grande que falla al final (se lee entero y no se puede seguir escribiendo):
-    // mientras lo lee, el socket ya contesta, y no por eso está arrancada. Como root se puede
-    // escribir igual: no falla.
+    // mientras lo lee, el socket ya contesta, y no por eso está arrancada. Lo normal es que falle
+    // antes de `ALIVE_WAIT` (500); en una máquina lenta puede contestar antes (200, o 504 sin
+    // socket) y lo ve luego la vigilancia en segundo plano: en todo caso acaba parada y sin
+    // autoarranque. Como root se puede escribir igual: no falla.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("como root, el historial de solo lectura no falla: se salta esa parte");
     } else {
         use std::os::unix::fs::PermissionsExt;
+        set_autostart(addr, &id, true).await;
         let hist = paths.session_state(&id).join("history.ans");
         let saved = std::fs::read(&hist).unwrap();
         let line = format!("{}\n", "─".repeat(100));
         std::fs::write(&hist, line.repeat(40_000)).unwrap();
         std::fs::set_permissions(&hist, std::fs::Permissions::from_mode(0o444)).unwrap();
         let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
-        assert_eq!(code, 500, "{body}");
-        let err = body["error"].as_str().unwrap_or_default();
-        assert!(err.starts_with("la sesión no arrancó: "), "{err}");
-        assert_eq!(alive(addr, "prueba").await, Some(false));
+        match code {
+            500 => {
+                let err = body["error"].as_str().unwrap_or_default();
+                assert!(err.starts_with("la sesión no arrancó: "), "{err}");
+            }
+            200 | 504 => eprintln!("el historial grande tardó: {code} {body}"),
+            _ => panic!("{code} {body}"),
+        }
+        let mut stopped = false;
+        for _ in 0..3 {
+            if wait_for(async || {
+                alive(addr, "prueba").await == Some(false)
+                    && autostart(addr, "prueba").await == Some(false)
+            })
+            .await
+            {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "sigue en marcha o con autoarranque");
         std::fs::set_permissions(&hist, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&hist, saved).unwrap();
+    }
+
+    // Un guardián que no llega a contestar a tiempo (aquí, ni es un guardián: duerme): 504, y el
+    // autoarranque como estaba (antes, «ok» y autoarranque).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        set_autostart(addr, &id, true).await;
+        let fake = tmp.path().join("dormilon.sh");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("NIDO_EXE", &fake) };
+        let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
+        unsafe { std::env::set_var("NIDO_EXE", env!("CARGO_BIN_EXE_nido")) };
+        assert_eq!(code, 504, "{body}");
+        assert_eq!(body["error"], "la sesión no llegó a arrancar");
+        assert_eq!(alive(addr, "prueba").await, Some(false));
+        assert_eq!(autostart(addr, "prueba").await, Some(true));
     }
 
     // Dos arranques a la vez (un doble clic, la web y la app): los dos bien, y la sesión en
@@ -376,6 +417,28 @@ async fn sessions_end_to_end() {
         );
         assert_eq!(alive(addr, "prueba").await, Some(true));
         assert_eq!(autostart(addr, "prueba").await, Some(true));
+    }
+
+    // El programa de la sesión no ve la contraseña del arranque (es del guardián y del gestor).
+    {
+        let out = tmp.path().join("launch.txt");
+        let script = format!("echo \"${{NIDO_LAUNCH-none}}\" > '{}'", out.display());
+        let body = serde_json::json!({
+            "name": "eco", "cwd": tmp.path(), "command": ["sh", "-c", script], "start": false,
+        });
+        let (code, created) = call(addr, "POST", "/api/v1/sessions", Some(body)).await;
+        assert_eq!(code, 201, "{created}");
+        let eco = created["id"].as_str().unwrap().to_owned();
+        let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{eco}/start"), None).await;
+        assert_eq!(code, 200, "{body}");
+        assert!(wait_for(async || out.exists()).await);
+        assert!(
+            wait_for(async || std::fs::read_to_string(&out).unwrap_or_default() == "none\n").await,
+            "{:?}",
+            std::fs::read_to_string(&out)
+        );
+        let (code, _) = call(addr, "DELETE", &format!("/api/v1/sessions/{eco}"), None).await;
+        assert_eq!(code, 200);
     }
 
     // Arrancar otra vez y borrar: se para y desaparece, también su estado.

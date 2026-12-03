@@ -498,7 +498,15 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     };
     let registry = match Registry::load(&paths.registry()) {
         Ok(r) => r,
-        Err(e) => return quit(format!("registro: {e}")),
+        Err(e) => {
+            // Sin registro no se sabe si la sesión existe; pero con contraseña, el gestor la tiene
+            // y está esperando esta nota ahora mismo (arrancar y borrar no van a la vez): que
+            // pueda escribirse aunque la sesión nunca haya arrancado.
+            if !token.is_empty() {
+                let _ = std::fs::create_dir_all(paths.session_state(id));
+            }
+            return quit(format!("registro: {e}"));
+        }
     };
     let Some(session) = registry.get(id).cloned() else {
         return quit(format!("no hay ninguna sesión {id}"));

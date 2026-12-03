@@ -251,6 +251,10 @@ const TABLE: &[(&str, &str)] = &[
         "could not stop it: its session holder is still running",
     ),
     (
+        "la sesión no arrancó: el guardián terminó sin decir por qué",
+        "the session did not start: the session holder exited without saying why",
+    ),
+    (
         "la sesión no llegó a arrancar",
         "the session did not get to start",
     ),

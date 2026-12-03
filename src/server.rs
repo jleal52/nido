@@ -147,6 +147,9 @@ pub struct AppState {
     /// falta varios: este, luego el de parar (`stop_locks`) y luego el registro, siempre en ese
     /// orden.
     launch_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// La contraseña del último arranque de cada sesión (`launch_and_wait`): lo que se mira en
+    /// segundo plano de uno anterior ya no cuenta (`watch_slow_launch`).
+    launch_tokens: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// El propio estado, para lo que sigue en segundo plano desde donde solo se tiene `&self`
     /// (ver `watch_slow_launch`).
     this: std::sync::Weak<AppState>,
@@ -837,6 +840,7 @@ impl AppState {
             stopping: Default::default(),
             stop_locks: Default::default(),
             launch_locks: Default::default(),
+            launch_tokens: Default::default(),
             #[cfg(target_os = "linux")]
             daemon_moves: Default::default(),
         }))
@@ -4614,8 +4618,8 @@ pub(crate) async fn remember_running(st: &AppState, id: &str, running: bool) {
 pub(crate) enum Launch {
     /// Arrancó.
     Ready,
-    /// Sigue sin estar lista tras `ALIVE_WAIT` (`alive`: su socket ya contesta). Con el socket,
-    /// se sigue mirando en segundo plano (`watch_slow_launch`).
+    /// Sigue sin estar lista tras `ALIVE_WAIT` (`alive`: su socket ya contesta). Se sigue mirando
+    /// en segundo plano (`watch_slow_launch`).
     Slow { alive: bool },
     /// Se murió al arrancar, y por qué: «la sesión no arrancó: …».
     Died(String),
@@ -4626,6 +4630,9 @@ pub(crate) enum Launch {
 
 /// Lo más que se sigue mirando, en segundo plano, un arranque que tarda (`watch_slow_launch`).
 const SLOW_LAUNCH_WAIT: Duration = Duration::from_secs(60);
+/// Desde que se lanza, lo que se espera antes de dar por muerto un guardián que no dejó nota ni
+/// está (ni socket ni proceso): hasta quedarse el socket no apunta su pid, y lanzarlo puede tardar.
+const SILENT_DEATH_GRACE: Duration = Duration::from_secs(10);
 
 /// Lanza el guardián de la sesión y espera a que la arranque. Si se muere antes, se sabe por qué
 /// (su nota de salida): sin esto, una sesión que no arranca se quedaba parada sin decir nada.
@@ -4635,8 +4642,13 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     let err = |e: std::io::Error| std::io::Error::other(format!("no se pudo arrancar: {e}"));
     let token = launch::new_launch_token().map_err(err)?;
     launch::clear_launch_marks(&st.paths, id);
+    st.launch_tokens
+        .lock()
+        .expect("arranques")
+        .insert(id.to_owned(), token.clone());
+    let started = tokio::time::Instant::now();
     launch::start(&st.paths, st.launcher, id, Some(&token)).map_err(err)?;
-    let until = tokio::time::Instant::now() + ALIVE_WAIT;
+    let until = started + ALIVE_WAIT;
     loop {
         match launch::launched(&st.paths, id, &token) {
             launch::Launched::Ready => return Ok(Launch::Ready),
@@ -4649,9 +4661,8 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
             }
             launch::Launched::Pending if tokio::time::Instant::now() >= until => {
                 let alive = launch::is_alive(&st.paths, id);
-                if alive {
-                    watch_slow_launch(st, id, token);
-                }
+                // Con el socket, quien llama apunta el autoarranque; sin él, no (aún).
+                watch_slow_launch(st, id, token, started, alive);
                 return Ok(Launch::Slow { alive });
             }
             launch::Launched::Pending => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -4659,32 +4670,68 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     }
 }
 
-/// Un arranque que se dio por bueno sin estar listo (`Launch::Slow` con el socket ya
-/// contestando: p. ej. leyendo un historial grande) se sigue mirando un rato. Si al final el
-/// guardián se muere sin arrancarla, que no vuelva a intentarlo sola con el equipo, y que se vea.
-fn watch_slow_launch(st: &AppState, id: &str, token: String) {
+/// Cómo va el guardián lanzado en `started` con la contraseña `token`: lo que diga
+/// `launch::launched` y, pasado `SILENT_DEATH_GRACE`, muerto si ya no está ni su socket ni su
+/// proceso aunque no dejara nota (lo mató el sistema, p. ej. por memoria).
+fn launch_fate(
+    st: &AppState,
+    id: &str,
+    token: &str,
+    started: tokio::time::Instant,
+) -> launch::Launched {
+    match launch::launched(&st.paths, id, token) {
+        launch::Launched::Pending
+            if started.elapsed() >= SILENT_DEATH_GRACE
+                && !launch::is_alive(&st.paths, id)
+                && !launch::holder_running(&st.paths, id) =>
+        {
+            launch::Launched::Died("el guardián terminó sin decir por qué".to_owned())
+        }
+        fate => fate,
+    }
+}
+
+/// Un arranque que no estaba listo a tiempo (`Launch::Slow`; p. ej. leyendo un historial grande)
+/// se sigue mirando un rato. Si al final el guardián se muere sin arrancarla, que no vuelva a
+/// intentarlo sola con el equipo, y que se vea. Si arranca y quien la lanzó no apuntó el
+/// autoarranque (`autostart_set`: contestó que no llegó a arrancar), se apunta entonces.
+fn watch_slow_launch(
+    st: &AppState,
+    id: &str,
+    token: String,
+    started: tokio::time::Instant,
+    autostart_set: bool,
+) {
     let Some(st) = st.this.upgrade() else {
         return;
     };
     let id = id.to_owned();
     tokio::spawn(async move {
-        let until = tokio::time::Instant::now() + SLOW_LAUNCH_WAIT;
-        while tokio::time::Instant::now() < until {
+        // Que siga siendo el último arranque de la sesión (no se borró ni se volvió a arrancar).
+        let current = || st.launch_tokens.lock().expect("arranques").get(&id) == Some(&token);
+        while started.elapsed() < SLOW_LAUNCH_WAIT && current() {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            match launch::launched(&st.paths, &id, &token) {
-                launch::Launched::Pending => continue,
-                launch::Launched::Ready => return,
-                launch::Launched::Died(_) => {}
+            if launch_fate(&st, &id, &token, started) == launch::Launched::Pending {
+                continue;
             }
-            // Con el candado: quien la lanzó ya apuntó el autoarranque, y si otro la ha vuelto a
-            // arrancar mientras, su arranque ya borró esta nota.
+            // Con el candado: quien la lanzó ya apuntó el autoarranque, y lo que haya pasado
+            // mientras (pararla, borrarla, otro arranque) ya pasó: se vuelve a mirar.
             let _one = st.launch_lock(&id).await;
-            if let launch::Launched::Died(why) = launch::launched(&st.paths, &id, &token)
-                && !launch::is_alive(&st.paths, &id)
-            {
-                eprintln!("nido: {id}: la sesión no arrancó: {why}");
-                remember_running(&st, &id, false).await;
-                st.refresh.notify_one();
+            if !current() {
+                return;
+            }
+            let alive = launch::is_alive(&st.paths, &id);
+            match launch_fate(&st, &id, &token, started) {
+                launch::Launched::Ready if alive && !autostart_set => {
+                    remember_running(&st, &id, true).await;
+                    st.refresh.notify_one();
+                }
+                launch::Launched::Died(why) if !alive => {
+                    eprintln!("nido: {id}: la sesión no arrancó: {why}");
+                    remember_running(&st, &id, false).await;
+                    st.refresh.notify_one();
+                }
+                _ => {}
             }
             return;
         }
@@ -4849,6 +4896,7 @@ pub(crate) async fn delete_session(st: &AppState, id: &str) -> Result<Vec<String
     }
     st.mcp_cursors.forget(id);
     st.inbox.forget(id);
+    st.launch_tokens.lock().expect("arranques").remove(id);
     st.asks.cancel_session(id);
     // Sus ficheros, sus secretos y sus envíos: se cerró. Borrar puede tardar: fuera del hilo.
     let (dir, secrets, outbox, plans) = (
