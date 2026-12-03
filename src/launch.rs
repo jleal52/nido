@@ -775,8 +775,9 @@ pub fn holder_config(paths: &Paths, session: &Session, cols: u16, rows: u16) -> 
         cols,
         rows,
         initial_input,
-        // La pone el guardián (`nido holder`), con la contraseña de su arranque.
+        // Las pone el guardián (`nido holder`): la marca, con la contraseña de su arranque.
         ready_file: None,
+        pidfile: None,
     }
 }
 

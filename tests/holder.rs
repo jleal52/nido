@@ -115,6 +115,7 @@ fn config(dir: &Path) -> HolderConfig {
         initial_input: None,
         channel: false,
         ready_file: None,
+        pidfile: None,
     }
 }
 

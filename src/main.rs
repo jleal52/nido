@@ -509,11 +509,9 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     let _ = std::fs::create_dir_all(paths.session_state(id));
     let mut cfg = launch::holder_config(&paths, &session, 120, 40);
     cfg.ready_file = Some((launch::ready_path(&paths, id), token.clone()));
+    // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.
     let pidfile = paths.pidfile(id);
-    if let Some(dir) = pidfile.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&pidfile, std::process::id().to_string());
+    cfg.pidfile = Some(pidfile.clone());
     eprintln!(
         "nido holder {} ({}): {:?} en {}",
         session.name,
@@ -533,7 +531,8 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
         Err(e) => e.to_string(),
     };
     launch::write_exit_note(&paths, id, &token, &why);
-    // Solo si sigue siendo el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo.
+    // Solo si es el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo (y si
+    // este perdió con otro, nunca lo escribió).
     let mine = std::process::id().to_string();
     if std::fs::read_to_string(&pidfile).is_ok_and(|p| p.trim() == mine) {
         let _ = std::fs::remove_file(&pidfile);

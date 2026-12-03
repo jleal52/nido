@@ -38,6 +38,9 @@ pub struct HolderConfig {
     /// lo espera el gestor para saber que arrancó (`launch::Launched::Ready`). El socket solo no
     /// basta: escucha antes de leer el historial.
     pub ready_file: Option<(PathBuf, String)>,
+    /// Dónde se apunta el pid del guardián: en cuanto se queda el socket, no antes. Uno que pierde
+    /// («ya hay un guardián en …») no pisa ni borra el del que la atiende.
+    pub pidfile: Option<PathBuf>,
 }
 
 /// Lo que se difunde a los clientes conectados.
@@ -177,6 +180,12 @@ fn pty_writer(master: &dyn MasterPty) -> io::Result<Box<dyn Write + Send>> {
 /// código de salida del proceso.
 pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     let mut listener = ipc::Listener::bind(&cfg.socket).await?;
+    if let Some(pidfile) = &cfg.pidfile {
+        if let Some(dir) = pidfile.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(pidfile, std::process::id().to_string());
+    }
     let history = match &cfg.history_file {
         // Con el fichero: «permiso denegado» solo no dice cuál.
         Some(path) => History::open(path, cfg.history_max).map_err(|e| {
