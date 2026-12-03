@@ -2518,7 +2518,7 @@ async fn tool_start(st: &AppState, me: &Machine, caller: &Caller, args: Value) -
             Ok(false) => {
                 return Err(fail(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "arrancó pero no llegó a estar en marcha",
+                    "la sesión no llegó a arrancar",
                 ));
             }
             // Ya dice qué pasó: «no se pudo arrancar: …» o «la sesión no arrancó: …».

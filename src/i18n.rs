@@ -246,6 +246,10 @@ const TABLE: &[(&str, &str)] = &[
         "no se pudo abrir el historial {}: {}",
         "could not open the history {0}: {1}",
     ),
+    (
+        "la sesión no llegó a arrancar",
+        "the session did not get to start",
+    ),
     ("no hay ninguna sesión {}", "there is no session {0}"),
     ("la sesión no está en marcha", "the session is not running"),
     ("la alerta no tiene texto", "the alert has no text"),
@@ -485,10 +489,6 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("ya estaba parada", "it was already stopped"),
     ("ya estaba en marcha", "it was already running"),
-    (
-        "arrancó pero no llegó a estar en marcha",
-        "it was started but did not come up",
-    ),
     // server.rs (canal «peer»)
     (
         "«{}» no es ningún equipo del grupo",
@@ -1799,6 +1799,10 @@ mod tests {
         assert_eq!(
             english("la sesión no arrancó: no hay ninguna sesión ab12"),
             "the session did not start: there is no session ab12"
+        );
+        assert_eq!(
+            english("la sesión no llegó a arrancar"),
+            "the session did not get to start"
         );
         assert_eq!(
             english("no se pudo arrancar: systemd-run: Failed to start transient service"),

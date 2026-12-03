@@ -146,6 +146,9 @@ pub struct AppState {
     /// Un arranque (o reinicio) a la vez por sesión (ver `launch_lock`). Si hacen falta los dos,
     /// primero este y luego el de parar (`stop_locks`), siempre en ese orden.
     launch_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// El propio estado, para lo que sigue en segundo plano desde donde solo se tiene `&self`
+    /// (ver `watch_slow_launch`).
+    this: std::sync::Weak<AppState>,
 }
 
 /// La conversación de una sesión, fijada en el registro mientras se para (ver `stop_and_wait`):
@@ -777,7 +780,8 @@ impl AppState {
         let plans = Arc::new(crate::plan::Plans::new(paths.state.clone()));
         let voice_memory = Arc::new(crate::voice_memory::VoiceMemory::new(paths.state.clone()));
         let models = load_models(&paths.state.join("models.json"));
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             paths,
             launcher,
             registry: Mutex::new(registry),
@@ -4609,7 +4613,8 @@ pub(crate) async fn remember_running(st: &AppState, id: &str, running: bool) {
 pub(crate) enum Launch {
     /// Arrancó.
     Ready,
-    /// Sigue sin estar lista tras `ALIVE_WAIT` (`alive`: su socket ya contesta).
+    /// Sigue sin estar lista tras `ALIVE_WAIT` (`alive`: su socket ya contesta). Con el socket,
+    /// se sigue mirando en segundo plano (`watch_slow_launch`).
     Slow { alive: bool },
     /// Se murió al arrancar, y por qué: «la sesión no arrancó: …».
     Died(String),
@@ -4618,9 +4623,13 @@ pub(crate) enum Launch {
     Running,
 }
 
+/// Lo más que se sigue mirando, en segundo plano, un arranque que tarda (`watch_slow_launch`).
+const SLOW_LAUNCH_WAIT: Duration = Duration::from_secs(60);
+
 /// Lanza el guardián de la sesión y espera a que la arranque. Si se muere antes, se sabe por qué
 /// (su nota de salida): sin esto, una sesión que no arranca se quedaba parada sin decir nada.
-/// `Err`: no se pudo ni lanzar. Quien llama tiene el candado de arrancarla (`launch_lock`).
+/// `Err`: no se pudo ni lanzar. Quien llama tiene el candado de arrancarla (`launch_lock`)
+/// hasta haber apuntado el autoarranque.
 async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     let err = |e: std::io::Error| std::io::Error::other(format!("no se pudo arrancar: {e}"));
     let token = launch::new_launch_token().map_err(err)?;
@@ -4638,33 +4647,65 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
                 return Ok(Launch::Died(format!("la sesión no arrancó: {why}")));
             }
             launch::Launched::Pending if tokio::time::Instant::now() >= until => {
-                return Ok(Launch::Slow {
-                    alive: launch::is_alive(&st.paths, id),
-                });
+                let alive = launch::is_alive(&st.paths, id);
+                if alive {
+                    watch_slow_launch(st, id, token);
+                }
+                return Ok(Launch::Slow { alive });
             }
             launch::Launched::Pending => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
 }
 
+/// Un arranque que se dio por bueno sin estar listo (`Launch::Slow` con el socket ya
+/// contestando: p. ej. leyendo un historial grande) se sigue mirando un rato. Si al final el
+/// guardián se muere sin arrancarla, que no vuelva a intentarlo sola con el equipo, y que se vea.
+fn watch_slow_launch(st: &AppState, id: &str, token: String) {
+    let Some(st) = st.this.upgrade() else {
+        return;
+    };
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let until = tokio::time::Instant::now() + SLOW_LAUNCH_WAIT;
+        while tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match launch::launched(&st.paths, &id, &token) {
+                launch::Launched::Pending => continue,
+                launch::Launched::Ready => return,
+                launch::Launched::Died(_) => {}
+            }
+            // Con el candado: quien la lanzó ya apuntó el autoarranque, y si otro la ha vuelto a
+            // arrancar mientras, su arranque ya borró esta nota.
+            let _one = st.launch_lock(&id).await;
+            if let launch::Launched::Died(why) = launch::launched(&st.paths, &id, &token)
+                && !launch::is_alive(&st.paths, &id)
+            {
+                eprintln!("nido: {id}: la sesión no arrancó: {why}");
+                remember_running(&st, &id, false).await;
+                st.refresh.notify_one();
+            }
+            return;
+        }
+    });
+}
+
 /// Arranca la sesión si no está viva (retoma su conversación) y espera a que la arranque su
-/// guardián (como mucho `ALIVE_WAIT`). `Ok(true)`: ya está en marcha.
+/// guardián (como mucho `ALIVE_WAIT`). `Ok(true)`: en marcha, o al menos su guardián contesta;
+/// `Ok(false)`: no llegó a arrancar en ese tiempo (y el autoarranque queda como estaba).
 pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bool> {
     let _one = st.launch_lock(id).await;
     // Ya con el candado: si otro la estaba arrancando, ya está viva.
-    let mut alive = launch::is_alive(&st.paths, id);
-    if !alive {
+    if !launch::is_alive(&st.paths, id) {
         stop_running_job(st, id).await?;
         let hold = st.launching(id);
         // Si no se pudo ni lanzar, la retención se tira (y el autoarranque queda como estaba).
-        alive = match launch_and_wait(st, id).await? {
-            Launch::Ready => {
+        match launch_and_wait(st, id).await? {
+            Launch::Ready | Launch::Slow { alive: true } => st.launched(id, hold),
+            Launch::Slow { alive: false } => {
+                // Puede que aún arranque: lo suyo, como si sí.
                 st.launched(id, hold);
-                true
-            }
-            Launch::Slow { alive } => {
-                st.launched(id, hold);
-                alive
+                return Ok(false);
             }
             // La lanzó otro: suyo es lo de su arranque (la retención se tira), y el autoarranque
             // lo apuntó quien la arrancó.
@@ -4675,11 +4716,11 @@ pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bo
                 st.refresh.notify_one();
                 return Err(std::io::Error::other(why));
             }
-        };
+        }
     }
     remember_running(st, id, true).await;
     st.refresh.notify_one();
-    Ok(alive)
+    Ok(true)
 }
 
 async fn api_start(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -4687,10 +4728,11 @@ async fn api_start(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> R
         Ok(s) => s,
         Err(r) => return r,
     };
-    if let Err(e) = start_session(&st, &s.id).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    match start_session(&st, &s.id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => error(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar"),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
-    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 /// Para la sesión y apunta que se queda parada (no vuelve a arrancar con el equipo).
@@ -4731,7 +4773,11 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     match res {
-        Launch::Ready | Launch::Slow { .. } => st.launched(&s.id, hold),
+        Launch::Ready | Launch::Slow { alive: true } => st.launched(&s.id, hold),
+        Launch::Slow { alive: false } => {
+            st.launched(&s.id, hold);
+            return error(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
+        }
         // La lanzó otro mientras tanto: ya está en marcha, y lo demás es cosa suya.
         Launch::Running => {
             return Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response();
