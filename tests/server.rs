@@ -71,6 +71,14 @@ async fn alive(addr: SocketAddr, name: &str) -> Option<bool> {
         .map(|s| s["alive"] == true)
 }
 
+async fn autostart(addr: SocketAddr, name: &str) -> Option<bool> {
+    let (_, list) = call(addr, "GET", "/api/v1/sessions", None).await;
+    list.as_array()?
+        .iter()
+        .find(|s| s["name"] == name)
+        .map(|s| s["autostart"] == true)
+}
+
 async fn history(addr: SocketAddr, id: &str, all: bool) -> String {
     let (code, body) = call(
         addr,
@@ -272,11 +280,42 @@ async fn sessions_end_to_end() {
     assert!(wait_for(async || alive(addr, "prueba").await == Some(false)).await);
     assert!(history(addr, &id, true).await.contains("hola-42"));
 
-    // Si el guardián se muere al arrancar, se dice por qué (antes: un «ok» y la sesión parada).
-    // Con un historial grande que falla al final (se lee entero y no se puede seguir escribiendo):
-    // mientras lo lee, el socket ya contesta, y no por eso está arrancada.
-    #[cfg(unix)]
+    // Si el guardián se muere al arrancar, se dice por qué (antes: un «ok» y la sesión parada), y
+    // no vuelve a intentarlo sola con el equipo. Un fallo rápido: el historial es una carpeta.
     {
+        let (code, _) = call(
+            addr,
+            "PATCH",
+            &format!("/api/v1/sessions/{id}"),
+            Some(serde_json::json!({"autostart": true})),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(autostart(addr, "prueba").await, Some(true));
+        let hist = paths.session_state(&id).join("history.ans");
+        let saved = hist.with_extension("bak");
+        std::fs::rename(&hist, &saved).unwrap();
+        std::fs::create_dir(&hist).unwrap();
+        let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
+        assert_eq!(code, 500, "{body}");
+        let err = body["error"].as_str().unwrap_or_default();
+        let want = format!(
+            "la sesión no arrancó: no se pudo abrir el historial {}: ",
+            hist.display()
+        );
+        assert!(err.starts_with(&want), "{err}");
+        assert_eq!(alive(addr, "prueba").await, Some(false));
+        assert_eq!(autostart(addr, "prueba").await, Some(false));
+        std::fs::remove_dir(&hist).unwrap();
+        std::fs::rename(&saved, &hist).unwrap();
+    }
+
+    // Con un historial grande que falla al final (se lee entero y no se puede seguir escribiendo):
+    // mientras lo lee, el socket ya contesta, y no por eso está arrancada. Como root se puede
+    // escribir igual: no falla.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("como root, el historial de solo lectura no falla: se salta esa parte");
+    } else {
         use std::os::unix::fs::PermissionsExt;
         let hist = paths.session_state(&id).join("history.ans");
         let saved = std::fs::read(&hist).unwrap();

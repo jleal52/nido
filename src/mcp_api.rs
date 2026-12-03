@@ -2334,7 +2334,7 @@ async fn tool_open(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
         reg.add(session).map_err(Fail::from)?
     };
     let hold = st.launching(&created.id);
-    if let Err(e) = launch::start(&st.paths, st.launcher, &created.id) {
+    if let Err(e) = launch::start(&st.paths, st.launcher, &created.id, None) {
         // Que no quede apuntada una sesión que no arrancó.
         let _ = st.registry.lock().await.remove(&created.id);
         return Err(fail(

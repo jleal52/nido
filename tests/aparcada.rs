@@ -268,7 +268,7 @@ async fn a_session_parked_in_the_background() {
             .ok()
             .and_then(|p| p.trim().parse::<u32>().ok())
     };
-    nido::launch::start(&paths, Launcher::Detached, &id).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &id, None).unwrap();
     assert!(wait_for(|| viewer_pid().is_some()).await, "no arrancó");
     let viewer = viewer_pid().unwrap();
     viewer_file(&config, viewer, false);

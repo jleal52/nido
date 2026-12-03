@@ -1057,7 +1057,7 @@ impl AppState {
                     continue;
                 }
                 let hold = self.launching(&s.id);
-                match launch::start(&self.paths, self.launcher, &s.id) {
+                match launch::start(&self.paths, self.launcher, &s.id, None) {
                     Ok(()) => self.launched(&s.id, hold),
                     Err(e) => eprintln!("nido: no se pudo restaurar {}: {e}", s.name),
                 }
@@ -3970,7 +3970,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
     };
     if req.start {
         let hold = st.launching(&created.id);
-        if let Err(e) = launch::start(&st.paths, st.launcher, &created.id) {
+        if let Err(e) = launch::start(&st.paths, st.launcher, &created.id, None) {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("no se pudo arrancar: {e}"),
@@ -4601,13 +4601,13 @@ pub(crate) enum Launch {
 /// (su nota de salida): sin esto, una sesión que no arranca se quedaba parada sin decir nada.
 /// `Err`: no se pudo ni lanzar.
 async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
+    let err = |e: std::io::Error| std::io::Error::other(format!("no se pudo arrancar: {e}"));
+    let token = launch::new_launch_token().map_err(err)?;
     launch::clear_launch_marks(&st.paths, id);
-    let since = std::time::SystemTime::now();
-    launch::start(&st.paths, st.launcher, id)
-        .map_err(|e| std::io::Error::other(format!("no se pudo arrancar: {e}")))?;
+    launch::start(&st.paths, st.launcher, id, Some(&token)).map_err(err)?;
     let until = tokio::time::Instant::now() + ALIVE_WAIT;
     loop {
-        match launch::launched(&st.paths, id, since) {
+        match launch::launched(&st.paths, id, &token) {
             launch::Launched::Ready => return Ok(Launch::Ready),
             launch::Launched::Died(why) => {
                 return Ok(Launch::Died(format!("la sesión no arrancó: {why}")));
@@ -4622,8 +4622,8 @@ async fn launch_and_wait(st: &AppState, id: &str) -> std::io::Result<Launch> {
     }
 }
 
-/// Arranca la sesión si no está viva (retoma su conversación) y espera a que lo esté (como
-/// mucho lo de `wait_alive`). `Ok(true)`: ya está en marcha.
+/// Arranca la sesión si no está viva (retoma su conversación) y espera a que la arranque su
+/// guardián (como mucho `ALIVE_WAIT`). `Ok(true)`: ya está en marcha.
 pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bool> {
     let mut alive = launch::is_alive(&st.paths, id);
     if !alive {

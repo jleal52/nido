@@ -229,7 +229,7 @@ async fn secrets_clipboard_and_files_end_to_end() {
         s.argv = vec![];
         state.registry.lock().await.add(s).unwrap().id
     };
-    nido::launch::start(&paths, Launcher::Detached, &caller).unwrap();
+    nido::launch::start(&paths, Launcher::Detached, &caller, None).unwrap();
     let mut alive = false;
     for _ in 0..100 {
         if nido::launch::is_alive(&paths, &caller) {

@@ -149,7 +149,7 @@ async fn start_and_stop_end_to_end() {
         }
     };
     for id in [&me_id, &other] {
-        nido::launch::start(&paths, Launcher::Detached, id).unwrap();
+        nido::launch::start(&paths, Launcher::Detached, id, None).unwrap();
         assert!(alive_soon(id.clone()).await);
     }
     let me = Some(me_id.as_str());

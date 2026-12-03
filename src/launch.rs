@@ -190,7 +190,22 @@ pub fn nido_exe() -> io::Result<PathBuf> {
     }
 }
 
-pub fn start(paths: &Paths, launcher: Launcher, id: &str) -> io::Result<()> {
+/// La contraseña de un arranque, que el gestor le da al guardián por el entorno: la marca de
+/// arrancada y la nota de salida la llevan, y así se sabe que son de este arranque y no de otro
+/// (uno de antes o uno a la vez). Ni la hora vale para eso: el reloj del sistema de ficheros va
+/// a saltos de milisegundos (o de segundos) y una marca recién escrita puede parecer de antes.
+pub const LAUNCH_ENV: &str = "NIDO_LAUNCH";
+
+/// Una contraseña de arranque nueva (`LAUNCH_ENV`): 16 bytes al azar, en hexadecimal.
+pub fn new_launch_token() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(io::Error::other)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Lanza el guardián de la sesión. `token`: la contraseña de este arranque (`LAUNCH_ENV`), si
+/// alguien va a esperar a que arranque (`launched`).
+pub fn start(paths: &Paths, launcher: Launcher, id: &str, token: Option<&str>) -> io::Result<()> {
     let exe = nido_exe()?;
     match launcher {
         Launcher::Systemd => {
@@ -206,6 +221,9 @@ pub fn start(paths: &Paths, launcher: Launcher, id: &str) -> io::Result<()> {
             }
             if let Some(a) = paths.server {
                 cmd.arg(format!("--setenv=NIDO_SERVER={a}"));
+            }
+            if let Some(t) = token {
+                cmd.arg(format!("--setenv={LAUNCH_ENV}={t}"));
             }
             let out = cmd.arg(&exe).args(["holder", id]).output()?;
             if !out.status.success() {
@@ -228,6 +246,11 @@ pub fn start(paths: &Paths, launcher: Launcher, id: &str) -> io::Result<()> {
             if let Some(a) = paths.server {
                 cmd.env("NIDO_SERVER", a.to_string());
             }
+            // Hereda el entorno del gestor: sin contraseña, ninguna (ni una que tuviera él).
+            match token {
+                Some(t) => cmd.env(LAUNCH_ENV, t),
+                None => cmd.env_remove(LAUNCH_ENV),
+            };
             let mut child = spawn_detached(&mut cmd)?;
             // Recogerlo al terminar para no dejar un zombi mientras viva el gestor.
             std::thread::spawn(move || {
@@ -276,36 +299,44 @@ fn exit_note_path(paths: &Paths, id: &str) -> PathBuf {
     paths.session_state(id).join("holder.exit")
 }
 
-/// La marca de que el guardián ya arrancó la sesión (`HolderConfig::ready_file`).
-fn ready_path(paths: &Paths, id: &str) -> PathBuf {
+/// La marca de que el guardián ya arrancó la sesión (`HolderConfig::ready_file`), con la
+/// contraseña de su arranque dentro.
+pub fn ready_path(paths: &Paths, id: &str) -> PathBuf {
     paths.session_state(id).join("holder.ready")
 }
 
-/// Sin crear la carpeta: si ya no está (la sesión se borró), no se deja nada.
-pub fn write_exit_note(paths: &Paths, id: &str, why: &str) {
-    let _ = std::fs::write(exit_note_path(paths, id), why);
+/// La nota de salida: la contraseña del arranque (vacía si no la hay), un salto de línea y el
+/// motivo. Sin crear la carpeta: si ya no está (la sesión se borró), no se deja nada.
+pub fn write_exit_note(paths: &Paths, id: &str, token: &str, why: &str) {
+    let _ = std::fs::write(exit_note_path(paths, id), format!("{token}\n{why}"));
 }
 
-/// Cómo va un guardián que se acaba de lanzar (a partir de `since`, la hora de lanzarlo: lo de
-/// antes es de otro arranque, aunque no se pudiera borrar).
+/// Cómo va el guardián que se lanzó con la contraseña `token` (lo de otro arranque no cuenta,
+/// aunque no se pudiera borrar o lo escriba otro guardián a la vez).
+#[derive(Debug, PartialEq)]
 pub enum Launched {
-    /// Arrancó la sesión.
+    /// Arrancó la sesión (aunque luego haya terminado: un programa que acaba enseguida también
+    /// arrancó bien).
     Ready,
-    /// Terminó, y por qué.
+    /// Terminó sin llegar a arrancarla, y por qué.
     Died(String),
     /// Aún nada.
     Pending,
 }
 
-pub fn launched(paths: &Paths, id: &str, since: std::time::SystemTime) -> Launched {
-    let fresh = |p: &Path| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= since)
-    };
-    let note = exit_note_path(paths, id);
-    if fresh(&note) {
-        let why = std::fs::read_to_string(&note).unwrap_or_default();
+pub fn launched(paths: &Paths, id: &str, token: &str) -> Launched {
+    // Sin contraseña no se puede saber de quién es nada.
+    if token.is_empty() {
+        return Launched::Pending;
+    }
+    let ready = std::fs::read_to_string(ready_path(paths, id)).unwrap_or_default();
+    if ready.trim() == token {
+        return Launched::Ready;
+    }
+    let note = std::fs::read_to_string(exit_note_path(paths, id)).unwrap_or_default();
+    if let Some((t, why)) = note.split_once('\n')
+        && t.trim() == token
+    {
         let why = why.trim();
         return Launched::Died(if why.is_empty() {
             "el guardián terminó".to_owned()
@@ -313,13 +344,11 @@ pub fn launched(paths: &Paths, id: &str, since: std::time::SystemTime) -> Launch
             why.to_owned()
         });
     }
-    if fresh(&ready_path(paths, id)) && is_alive(paths, id) {
-        return Launched::Ready;
-    }
     Launched::Pending
 }
 
-/// Antes de lanzar el guardián: lo que quedara del arranque anterior.
+/// Antes de lanzar el guardián: lo que quedara del arranque anterior (no hace falta para
+/// `launched`, que mira la contraseña, pero así no se queda por ahí).
 pub fn clear_launch_marks(paths: &Paths, id: &str) {
     let _ = std::fs::remove_file(exit_note_path(paths, id));
     let _ = std::fs::remove_file(ready_path(paths, id));
@@ -746,7 +775,8 @@ pub fn holder_config(paths: &Paths, session: &Session, cols: u16, rows: u16) -> 
         cols,
         rows,
         initial_input,
-        ready_file: Some(ready_path(paths, &session.id)),
+        // La pone el guardián (`nido holder`), con la contraseña de su arranque.
+        ready_file: None,
     }
 }
 
@@ -1344,5 +1374,48 @@ mod tests {
             rules.join(" ")
         );
         assert_eq!(String::from_utf8(cfg.initial_input.unwrap()).unwrap(), line);
+    }
+
+    /// Solo cuenta lo de este arranque (su contraseña), sea cual sea la hora de los ficheros.
+    #[test]
+    fn launched_goes_by_the_launch_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let id = "s1";
+        // La nota no crea la carpeta (una sesión borrada no reaparece): la crea el guardián.
+        std::fs::create_dir_all(p.session_state(id)).unwrap();
+        let (mine, other) = ("a".repeat(32), "b".repeat(32));
+        assert_eq!(launched(&p, id, &mine), Launched::Pending);
+
+        // Lo de otro arranque (uno de antes, o uno a la vez que perdió) no cuenta.
+        write_exit_note(&p, id, &other, "ya hay un guardián en /x");
+        assert_eq!(launched(&p, id, &mine), Launched::Pending);
+        std::fs::write(ready_path(&p, id), &other).unwrap();
+        assert_eq!(launched(&p, id, &mine), Launched::Pending);
+        // Ni una nota sin contraseña, ni pedir sin ella.
+        write_exit_note(&p, id, "", "registro: roto");
+        assert_eq!(launched(&p, id, &mine), Launched::Pending);
+        assert_eq!(launched(&p, id, ""), Launched::Pending);
+
+        // La suya, sí.
+        write_exit_note(&p, id, &mine, "el programa terminó con el código 1\n");
+        assert_eq!(
+            launched(&p, id, &mine),
+            Launched::Died("el programa terminó con el código 1".into())
+        );
+        write_exit_note(&p, id, &mine, "");
+        assert_eq!(
+            launched(&p, id, &mine),
+            Launched::Died("el guardián terminó".into())
+        );
+
+        // Arrancada gana a la nota: el programa terminó enseguida, pero arrancó.
+        std::fs::write(ready_path(&p, id), &mine).unwrap();
+        assert_eq!(launched(&p, id, &mine), Launched::Ready);
+
+        clear_launch_marks(&p, id);
+        assert_eq!(launched(&p, id, &mine), Launched::Pending);
+        assert_eq!(new_launch_token().unwrap().len(), 32);
+        assert_ne!(new_launch_token().unwrap(), new_launch_token().unwrap());
     }
 }
