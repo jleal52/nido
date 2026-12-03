@@ -247,6 +247,10 @@ const TABLE: &[(&str, &str)] = &[
         "could not open the history {0}: {1}",
     ),
     (
+        "no se pudo parar: su guardián sigue en marcha",
+        "could not stop it: its session holder is still running",
+    ),
+    (
         "la sesión no llegó a arrancar",
         "the session did not get to start",
     ),
@@ -1799,6 +1803,10 @@ mod tests {
         assert_eq!(
             english("la sesión no arrancó: no hay ninguna sesión ab12"),
             "the session did not start: there is no session ab12"
+        );
+        assert_eq!(
+            english("no se pudo parar: su guardián sigue en marcha"),
+            "could not stop it: its session holder is still running"
         );
         assert_eq!(
             english("la sesión no llegó a arrancar"),

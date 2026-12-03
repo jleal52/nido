@@ -143,8 +143,9 @@ pub struct AppState {
     daemon_moves: Arc<std::sync::Mutex<launch::DaemonMoves>>,
     /// Una parada a la vez por sesión (ver `stop_and_wait`).
     stop_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Un arranque (o reinicio) a la vez por sesión (ver `launch_lock`). Si hacen falta los dos,
-    /// primero este y luego el de parar (`stop_locks`), siempre en ese orden.
+    /// Un arranque, reinicio, parada o borrado a la vez por sesión (ver `launch_lock`). Si hacen
+    /// falta varios: este, luego el de parar (`stop_locks`) y luego el registro, siempre en ese
+    /// orden.
     launch_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// El propio estado, para lo que sigue en segundo plano desde donde solo se tiene `&self`
     /// (ver `watch_slow_launch`).
@@ -4695,7 +4696,11 @@ fn watch_slow_launch(st: &AppState, id: &str, token: String) {
 /// `Ok(false)`: no llegó a arrancar en ese tiempo (y el autoarranque queda como estaba).
 pub(crate) async fn start_session(st: &AppState, id: &str) -> std::io::Result<bool> {
     let _one = st.launch_lock(id).await;
-    // Ya con el candado: si otro la estaba arrancando, ya está viva.
+    // Ya con el candado: si otro la estaba borrando, ya no está; si la estaba arrancando, ya está
+    // viva.
+    if st.registry.lock().await.get(id).is_none() {
+        return Err(std::io::Error::other(format!("no hay ninguna sesión {id}")));
+    }
     if !launch::is_alive(&st.paths, id) {
         stop_running_job(st, id).await?;
         let hold = st.launching(id);
@@ -4738,6 +4743,8 @@ async fn api_start(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> R
 /// Para la sesión y apunta que se queda parada (no vuelve a arrancar con el equipo).
 /// Con los avisos de `stop_and_wait`.
 pub async fn stop_session(st: &AppState, id: &str) -> Vec<String> {
+    // Después de un arranque en marcha, no a la vez: si no, el arranque la daría por arrancada.
+    let _one = st.launch_lock(id).await;
     let warnings = stop_and_wait(st, id).await;
     remember_running(st, id, false).await;
     st.refresh.notify_one();
@@ -4753,6 +4760,9 @@ async fn api_stop(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Re
     Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response()
 }
 
+/// Al reiniciar, el guardián de antes no se fue.
+const HOLDER_STILL_RUNNING: &str = "no se pudo parar: su guardián sigue en marcha";
+
 async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let s = match find_session(&st, &id).await {
         Ok(s) => s,
@@ -4765,6 +4775,12 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
     let hold = st.launching(&s.id);
     let warnings = stop_and_wait(&st, &s.id).await;
+    // Su guardián no se fue (pasado `HOLDER_STOP_WAIT`): sigue en marcha, y lanzar otro solo
+    // acabaría en «ya hay un guardián». Que se diga, y que su bandeja siga como estaba.
+    if launch::is_alive(&st.paths, &s.id) {
+        st.inbox.not_stopped(&s.id);
+        return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
+    }
     if let Err(e) = stop_running_job(&st, &s.id).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -4778,9 +4794,11 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
             st.launched(&s.id, hold);
             return error(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
         }
-        // La lanzó otro mientras tanto: ya está en marcha, y lo demás es cosa suya.
+        // Con el candado cogido, otro guardián solo puede ser el de antes, que no se fue: no se
+        // reinició.
         Launch::Running => {
-            return Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response();
+            st.inbox.not_stopped(&s.id);
+            return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
         }
         Launch::Died(why) => {
             remember_running(&st, &s.id, false).await;
@@ -4807,6 +4825,8 @@ async fn api_delete(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> 
 /// La para, la quita del registro y borra su estado (historial, registro del guardián).
 /// Con los avisos de `stop_and_wait`.
 pub(crate) async fn delete_session(st: &AppState, id: &str) -> Result<Vec<String>, RegistryError> {
+    // Como al pararla: no a la vez que un arranque (que la volvería a lanzar ya borrada).
+    let _one = st.launch_lock(id).await;
     let warnings = stop_and_wait(st, id).await;
     // El último resumen de su plan, para sus enlaces del tablero, que se cierran (parada, ya no
     // cambia). Puede leer del disco: fuera del hilo.

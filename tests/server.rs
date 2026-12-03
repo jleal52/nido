@@ -348,6 +348,36 @@ async fn sessions_end_to_end() {
         assert_eq!(autostart(addr, "prueba").await, Some(true));
     }
 
+    // Reiniciar cuando el guardián de antes no se va (aquí, porque su pidfile dice otro
+    // proceso y no se le manda nada): error, sin lanzar otro, y la sesión sigue como estaba.
+    {
+        let pidfile = paths.pidfile(&id);
+        let real = std::fs::read_to_string(&pidfile).unwrap();
+        // Uno nuestro, que `KillHolders` puede matar sin daño si la prueba falla.
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(&pidfile, other.id().to_string()).unwrap();
+        let (code, body) = call(
+            addr,
+            "POST",
+            &format!("/api/v1/sessions/{id}/restart"),
+            None,
+        )
+        .await;
+        std::fs::write(&pidfile, &real).unwrap();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(code, 500, "{body}");
+        assert_eq!(
+            body["error"],
+            "no se pudo parar: su guardián sigue en marcha"
+        );
+        assert_eq!(alive(addr, "prueba").await, Some(true));
+        assert_eq!(autostart(addr, "prueba").await, Some(true));
+    }
+
     // Arrancar otra vez y borrar: se para y desaparece, también su estado.
     let (code, _) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
     assert_eq!(code, 200);

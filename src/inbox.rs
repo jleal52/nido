@@ -737,6 +737,15 @@ impl Inbox {
         self.arrived.send_replace(());
     }
 
+    /// Al final no se paró (su guardián sigue en marcha): se le vuelve a dar lo suyo. Solo quita
+    /// la marca de `stopped`; lo demás de su channel sigue como estaba (no es otro arranque).
+    pub fn not_stopped(&self, id: &str) {
+        if let Some(c) = self.channels.lock().expect("channels").get_mut(id) {
+            c.stopped = false;
+        }
+        self.arrived.send_replace(());
+    }
+
     /// Su Claude pasó (`true`) su conversación a un trabajo en segundo plano de Claude Code, o
     /// ya no (`false`). Mientras, su `nido mcp` (el del Claude de la sesión, que solo enseña el
     /// trabajo) no recoge nada: el trabajo no lo vería. Lo que haya se queda en la cola hasta que
@@ -1340,6 +1349,26 @@ mod tests {
         inbox.relaunched("s");
         // Lo metido al arranque de antes sin verse en su transcripción, otra vez al nuevo.
         assert_eq!(ids(&inbox.poll("s").await), ["m1", "m2", "m3"]);
+    }
+
+    /// Una parada que no llegó a hacerse (su guardián sigue): vuelve a recibir, sin más.
+    #[tokio::test]
+    async fn a_stop_that_did_not_happen_gives_the_messages_back() {
+        let _limit = crate::watchdog::limit(std::time::Duration::from_secs(60));
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        inbox.set_poll_wait(Duration::from_millis(300));
+        inbox.push("s", msg("m1", "uno")).unwrap();
+        inbox.refuse("s", Refusal::Blocked);
+        inbox.stopped("s");
+        assert!(inbox.poll("s").await.is_empty());
+        inbox.not_stopped("s");
+        // El rechazo sigue: no es otro arranque.
+        assert_eq!(inbox.refusal("s"), Some(Refusal::Blocked));
+        inbox.relaunched("s");
+        inbox.stopped("s");
+        inbox.not_stopped("s");
+        assert_eq!(ids(&inbox.poll("s").await), ["m1"]);
     }
 
     #[tokio::test]
