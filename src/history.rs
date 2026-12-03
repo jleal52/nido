@@ -53,7 +53,7 @@ impl History {
             std::fs::create_dir_all(dir)?;
         }
         if let Ok(f) = File::open(path) {
-            for line in BufReader::new(f).lines() {
+            for line in lines_lossy(f) {
                 h.push_mem(line?);
             }
         }
@@ -62,8 +62,13 @@ impl History {
         opts.create(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let file = opts.open(path)?;
-        let len = file.metadata()?.len();
+        let mut file = opts.open(path)?;
+        let mut len = file.metadata()?.len();
+        // Una parada brusca puede dejar la última línea a medias: lo que venga, en una nueva.
+        if len > 0 && !ends_with_newline(path)? {
+            file.write_all(b"\n")?;
+            len += 1;
+        }
         h.file = Some((path.to_owned(), BufWriter::new(file), len));
         h.compact_file()?;
         if had_content {
@@ -75,7 +80,7 @@ impl History {
     /// Solo leer (la sesión está parada): sin marca de rearranque ni fichero abierto.
     pub fn open_read_only(path: &Path) -> io::Result<Self> {
         let mut h = Self::in_memory(8 * 1024 * 1024);
-        for line in BufReader::new(File::open(path)?).lines() {
+        for line in lines_lossy(File::open(path)?) {
             h.push_mem(line?);
         }
         Ok(h)
@@ -205,6 +210,29 @@ impl Drop for History {
     }
 }
 
+/// Las líneas del fichero sin exigir UTF-8: una parada brusca del equipo puede cortarlo a mitad
+/// de un carácter, y eso no debe impedir que la sesión arranque. Lo inválido sale como «�».
+fn lines_lossy(f: File) -> impl Iterator<Item = io::Result<String>> {
+    BufReader::new(f).split(b'\n').map(|line| {
+        let mut line = line?;
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Ok(match String::from_utf8(line) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        })
+    })
+}
+
+fn ends_with_newline(path: &Path) -> io::Result<bool> {
+    let mut f = File::open(path)?;
+    f.seek(io::SeekFrom::End(-1))?;
+    let mut b = [0u8; 1];
+    io::Read::read_exact(&mut f, &mut b)?;
+    Ok(b[0] == b'\n')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +285,35 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn survives_a_file_cut_mid_character() {
+        // Lo que dejó una parada brusca del equipo: el fichero cortado a mitad de un «─» (3 bytes).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.ans");
+        let mut bytes = "entera\n──\n".as_bytes().to_vec();
+        bytes.extend_from_slice(&"─".as_bytes()[..2]);
+        std::fs::write(&path, &bytes).unwrap();
+        let ro = History::open_read_only(&path).unwrap();
+        assert!(
+            ro.text(true).starts_with("entera\n──\n"),
+            "{:?}",
+            ro.text(true)
+        );
+        let mut h = History::open(&path, 1 << 20).unwrap();
+        h.push_line("despues".into());
+        let all = h.text(true);
+        assert!(all.starts_with("entera\n──\n"), "{all:?}");
+        assert!(all.ends_with("\ndespues\n"), "{all:?}");
+        drop(h);
+        // Y lo que queda en disco se vuelve a leer.
+        assert!(
+            History::open(&path, 1 << 20)
+                .unwrap()
+                .text(true)
+                .contains("despues")
+        );
     }
 
     #[test]
