@@ -488,12 +488,17 @@ async fn serve(
 #[tokio::main]
 async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     nido::sys::keep_stdio_to_self();
+    // Lo que diga al salir queda para el gestor (`launch::exit_note`).
+    let quit = |why: String| {
+        launch::write_exit_note(&paths, id, &why);
+        fail(why)
+    };
     let registry = match Registry::load(&paths.registry()) {
         Ok(r) => r,
-        Err(e) => return fail(format!("registro: {e}")),
+        Err(e) => return quit(format!("registro: {e}")),
     };
     let Some(session) = registry.get(id).cloned() else {
-        return fail(format!("no hay ninguna sesión {id}"));
+        return quit(format!("no hay ninguna sesión {id}"));
     };
     let cfg = launch::holder_config(&paths, &session, 120, 40);
     let pidfile = paths.pidfile(id);
@@ -516,13 +521,14 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     }
     match res {
         Ok(code) => {
+            launch::write_exit_note(&paths, id, &format!("el programa terminó con {code:?}"));
             eprintln!(
                 "nido holder {}: el proceso terminó con {code:?}",
                 session.name
             );
             ExitCode::SUCCESS
         }
-        Err(e) => fail(format!("guardián de {}: {e}", session.name)),
+        Err(e) => quit(format!("guardián de {}: {e}", session.name)),
     }
 }
 

@@ -272,6 +272,25 @@ async fn sessions_end_to_end() {
     assert!(wait_for(async || alive(addr, "prueba").await == Some(false)).await);
     assert!(history(addr, &id, true).await.contains("hola-42"));
 
+    // Si el guardián se muere al arrancar, se dice por qué (antes: un «ok» y la sesión parada).
+    #[cfg(unix)]
+    {
+        let hist = paths.session_state(&id).join("history.ans");
+        let saved = hist.with_extension("bak");
+        std::fs::rename(&hist, &saved).unwrap();
+        std::fs::create_dir(&hist).unwrap();
+        let (code, body) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
+        assert_eq!(code, 500, "{body}");
+        let err = body["error"].as_str().unwrap_or_default();
+        assert!(
+            err.starts_with("la sesión no arrancó: guardián de prueba: "),
+            "{err}"
+        );
+        assert_eq!(alive(addr, "prueba").await, Some(false));
+        std::fs::remove_dir(&hist).unwrap();
+        std::fs::rename(&saved, &hist).unwrap();
+    }
+
     // Arrancar otra vez y borrar: se para y desaparece, también su estado.
     let (code, _) = call(addr, "POST", &format!("/api/v1/sessions/{id}/start"), None).await;
     assert_eq!(code, 200);

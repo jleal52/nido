@@ -270,6 +270,29 @@ fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
     }
 }
 
+/// Por qué terminó el último guardián de la sesión: lo escribe al salir (`write_exit_note`) y el
+/// gestor lo lee si la sesión se muere al arrancarla, para decirlo en vez de quedarse callado.
+fn exit_note_path(paths: &Paths, id: &str) -> PathBuf {
+    paths.session_state(id).join("holder.exit")
+}
+
+pub fn write_exit_note(paths: &Paths, id: &str, why: &str) {
+    let path = exit_note_path(paths, id);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, why);
+}
+
+pub fn exit_note(paths: &Paths, id: &str) -> Option<String> {
+    let why = std::fs::read_to_string(exit_note_path(paths, id)).ok()?;
+    Some(why.trim().to_owned()).filter(|w| !w.is_empty())
+}
+
+pub fn clear_exit_note(paths: &Paths, id: &str) {
+    let _ = std::fs::remove_file(exit_note_path(paths, id));
+}
+
 /// Hay un guardián atendiendo en el socket de la sesión.
 pub fn is_alive(paths: &Paths, id: &str) -> bool {
     crate::ipc::probe(&paths.socket(id))
