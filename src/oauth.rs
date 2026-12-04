@@ -396,12 +396,52 @@ pub enum PrimeError {
     Other(String),
 }
 
+/// Lo que dice la respuesta a un arranque de la ventana de 5 h.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Primed {
+    /// El modelo que ha respondido.
+    pub model: &'static str,
+    /// Sus cabeceras de límite (las de [`LIMIT_HEADERS`], nada más), por orden de nombre.
+    pub limits: Vec<(String, String)>,
+    /// Cuándo se reinicia la ventana de 5 h según esas cabeceras (segundos desde 1970).
+    pub five_hour_reset: Option<f64>,
+}
+
+/// El prefijo de las cabeceras de límite de uso de la API (las que lee Claude Code). No llevan
+/// secretos; las demás no se miran.
+pub const LIMIT_HEADERS: &str = "anthropic-ratelimit-";
+
 /// Arranca la ventana de 5 h de una cuenta: la ventana empieza con el primer uso tras
 /// reiniciarse, y este es el más pequeño (un mensaje de una palabra a Haiku, con un token de
 /// respuesta). Prueba los modelos de [`PRIME_MODELS`] en orden: si uno no existe, el siguiente.
-/// Devuelve el que ha respondido.
-pub async fn prime(http: &reqwest::Client, access_token: &str) -> Result<&'static str, PrimeError> {
+/// Devuelve el que ha respondido y lo que dicen sus cabeceras de límite.
+pub async fn prime(http: &reqwest::Client, access_token: &str) -> Result<Primed, PrimeError> {
     prime_at(http, MESSAGES_URL, access_token, PRIME_MODELS).await
+}
+
+/// Las cabeceras de límite de una respuesta ([`LIMIT_HEADERS`]) y el reinicio de la ventana
+/// de 5 h que dicen (`anthropic-ratelimit-unified-5h-reset`: segundos desde 1970 o RFC 3339).
+fn limit_headers(headers: &reqwest::header::HeaderMap) -> (Vec<(String, String)>, Option<f64>) {
+    let mut limits: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with(LIMIT_HEADERS))
+        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.trim().to_owned())))
+        .collect();
+    limits.sort();
+    let reset = limits
+        .iter()
+        .find(|(k, _)| k == "anthropic-ratelimit-unified-5h-reset")
+        .and_then(|(_, v)| reset_time(v));
+    (limits, reset)
+}
+
+/// Una hora de reinicio: segundos desde 1970 (o milisegundos, si es tan grande), o RFC 3339.
+fn reset_time(v: &str) -> Option<f64> {
+    match v.parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => Some(if n > 1e11 { n / 1000.0 } else { n }),
+        Ok(_) => None,
+        Err(_) => ts(v),
+    }
 }
 
 pub(crate) async fn prime_at(
@@ -409,7 +449,7 @@ pub(crate) async fn prime_at(
     url: &str,
     access_token: &str,
     models: &[&'static str],
-) -> Result<&'static str, PrimeError> {
+) -> Result<Primed, PrimeError> {
     for model in models {
         let body = serde_json::json!({
             "model": model,
@@ -428,7 +468,14 @@ pub(crate) async fn prime_at(
             .map_err(|e| PrimeError::Other(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
         match status {
-            200..=299 => return Ok(model),
+            200..=299 => {
+                let (limits, five_hour_reset) = limit_headers(resp.headers());
+                return Ok(Primed {
+                    model,
+                    limits,
+                    five_hour_reset,
+                });
+            }
             401 => return Err(PrimeError::Unauthorized),
             429 => return Err(PrimeError::RateLimited(retry_after(&resp))),
             400 | 404 => {
@@ -630,6 +677,24 @@ pub(crate) mod tests {
         String,
         std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
     ) {
+        fake_messages_with(move |m| {
+            let (status, reply, wait) = answer(m);
+            let headers = wait
+                .map(|w| ("retry-after".to_owned(), w.to_owned()))
+                .into_iter()
+                .collect();
+            (status, reply, headers)
+        })
+        .await
+    }
+
+    /// Como [`fake_messages`], con las cabeceras de la respuesta que se quieran.
+    pub(crate) async fn fake_messages_with(
+        answer: impl Fn(&str) -> (u16, Value, Vec<(String, String)>) + Clone + Send + Sync + 'static,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+    ) {
         use axum::extract::State;
         use axum::response::IntoResponse;
         type Seen = std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>;
@@ -641,15 +706,18 @@ pub(crate) mod tests {
                     move |State(seen): State<Seen>,
                           headers: axum::http::HeaderMap,
                           axum::Json(body): axum::Json<Value>| async move {
-                        let (status, reply, wait) = answer(body["model"].as_str().unwrap_or(""));
+                        let (status, reply, extra) = answer(body["model"].as_str().unwrap_or(""));
                         seen.lock().unwrap().push((headers, body));
                         let mut resp = (
                             axum::http::StatusCode::from_u16(status).unwrap(),
                             axum::Json(reply),
                         )
                             .into_response();
-                        if let Some(w) = wait {
-                            resp.headers_mut().insert("retry-after", w.parse().unwrap());
+                        for (k, v) in extra {
+                            resp.headers_mut().append(
+                                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                                v.parse().unwrap(),
+                            );
                         }
                         resp
                     },
@@ -672,7 +740,7 @@ pub(crate) mod tests {
             fake_messages(|_| (200, serde_json::json!({"type": "message"}), None)).await;
         let http = client();
         let r = prime_at(&http, &url, "tok-secreto", PRIME_MODELS).await;
-        assert!(matches!(r, Ok("claude-haiku-5-5")));
+        assert!(matches!(&r, Ok(p) if p.model == "claude-haiku-5-5"));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         let (h, body) = &seen[0];
@@ -684,6 +752,59 @@ pub(crate) mod tests {
         assert_eq!(body["system"], CLAUDE_CODE_SYSTEM);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    /// De la respuesta buena, solo las cabeceras de límite (nada de `set-cookie` ni otras), y el
+    /// reinicio de 5 h que dicen.
+    #[tokio::test]
+    async fn prime_reads_only_the_rate_limit_headers() {
+        let (url, _) = fake_messages_with(|_| {
+            let h = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+            (
+                200,
+                serde_json::json!({}),
+                vec![
+                    h("anthropic-ratelimit-unified-5h-reset", "1800003600"),
+                    h("anthropic-ratelimit-unified-5h-status", "allowed"),
+                    h("anthropic-ratelimit-unified-5h-utilization", "0.01"),
+                    h("set-cookie", "sesion=secreta"),
+                    h("authorization", "Bearer secreto"),
+                    h("x-otra", "algo"),
+                ],
+            )
+        })
+        .await;
+        let p = prime_at(&client(), &url, "tok", PRIME_MODELS)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(p.five_hour_reset, Some(1_800_003_600.0));
+        let names: Vec<&str> = p.limits.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "anthropic-ratelimit-unified-5h-reset",
+                "anthropic-ratelimit-unified-5h-status",
+                "anthropic-ratelimit-unified-5h-utilization",
+            ]
+        );
+        assert!(!format!("{:?}", p.limits).contains("secret"));
+        // Sin cabeceras de límite: nada, y sin reinicio.
+        let (url, _) = fake_messages(|_| (200, serde_json::json!({}), None)).await;
+        let p = prime_at(&client(), &url, "tok", PRIME_MODELS)
+            .await
+            .ok()
+            .unwrap();
+        assert!(p.limits.is_empty() && p.five_hour_reset.is_none());
+    }
+
+    #[test]
+    fn reset_time_takes_unix_seconds_milliseconds_or_rfc3339() {
+        assert_eq!(reset_time("1800003600"), Some(1_800_003_600.0));
+        assert_eq!(reset_time("1800003600000"), Some(1_800_003_600.0));
+        assert_eq!(reset_time("2027-01-15T09:00:00Z"), Some(1_800_003_600.0));
+        assert_eq!(reset_time("0"), None);
+        assert_eq!(reset_time("pronto"), None);
     }
 
     #[tokio::test]
@@ -699,7 +820,7 @@ pub(crate) mod tests {
         })
         .await;
         let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
-        assert!(matches!(r, Ok("claude-haiku-4-5")));
+        assert!(matches!(&r, Ok(p) if p.model == "claude-haiku-4-5"));
         assert_eq!(seen.lock().unwrap().len(), 2);
         // Un 400 que habla del modelo, también.
         let (url, _) = fake_messages(|m| match m {
@@ -712,7 +833,7 @@ pub(crate) mod tests {
         })
         .await;
         let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
-        assert!(matches!(r, Ok("claude-haiku-4-5")));
+        assert!(matches!(&r, Ok(p) if p.model == "claude-haiku-4-5"));
         // Ninguno existe.
         let (url, _) =
             fake_messages(|_| (404, not_found("not_found_error", "model: x"), None)).await;
