@@ -8,8 +8,15 @@
 //! - El uso se pregunta a Anthropic poco (la API admite muy pocas peticiones por hora): la activa
 //!   cada pocos minutos y las demás menos; tras un «demasiadas peticiones», se espera más.
 //! - La primera vez se traen las cuentas de cswap (claude-swap), si lo hay, con sus números.
-//! - Cambio automático (por equipo, apagado de entrada): cuando la cuenta activa llega al
-//!   [`AUTO_PCT`] de su ventana de 5 h o de la semanal, pasa a la siguiente que no esté agotada.
+//! - Cambio automático (por equipo, apagado de entrada; ver [`auto_decision`]):
+//!   - pasa a otra cuenta cuando la activa llega al [`AUTO_PCT`] (de su ventana de 5 h, de la
+//!     semanal o de la de un modelo), cuando a su ritmo llegaría antes de la próxima medida (que
+//!     cerca del límite es más a menudo, ver [`next_check`]) o cuando una sesión se queda parada
+//!     por el límite ([`Accounts::limit_seen`]);
+//!   - elige la que antes reinicia su semana, y pasa por adelantado a una que la reinicia pronto
+//!     con mucho sin gastar (lo que no se gasta se pierde);
+//!   - arranca la ventana de 5 h de cada cuenta en cuanto se reinicia, con un mensaje mínimo
+//!     ([`oauth::prime`]): así se reinicia antes y la cuenta tiene uso libre antes.
 //!
 //! A la web y a la app solo salen identidad y uso; nunca tokens.
 
@@ -23,7 +30,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 use crate::claude_store::{Live, write_atomic};
-use crate::oauth::{self, RefreshError, Usage, UsageError};
+use crate::oauth::{self, PrimeError, RefreshError, Usage, UsageError};
 
 /// Cada cuánto se mira el uso de la cuenta activa, y el de las demás.
 const ACTIVE_EVERY: Duration = Duration::from_secs(180);
@@ -31,6 +38,13 @@ const OTHERS_EVERY: Duration = Duration::from_secs(600);
 /// Tras un «demasiadas peticiones»: al menos esto, y el doble cada vez hasta el máximo.
 const AFTER_429: Duration = Duration::from_secs(360);
 const AFTER_429_MAX: Duration = Duration::from_secs(1800);
+/// Una pasada (medir lo que toque y decidir) al menos cada esto.
+const PASS_EVERY: Duration = Duration::from_secs(30);
+/// Durante [`AFTER_429_FOR`] tras el último «demasiadas peticiones» de una cuenta, no se mide
+/// más a menudo que esto aunque la medida siguiente salga bien (si no, cerca del límite se
+/// volvería a preguntar cada 30 s y a por otro 429).
+const AFTER_429_FLOOR: Duration = Duration::from_secs(90);
+const AFTER_429_FOR: Duration = Duration::from_secs(3600);
 /// Tras otro error (red…).
 const AFTER_ERROR: Duration = Duration::from_secs(120);
 /// Un dato más viejo que esto se enseña como «último bueno», no como el de ahora.
@@ -39,10 +53,55 @@ const FRESH_S: u64 = 20 * 60;
 const EXPIRY_MARGIN_MS: u64 = 5 * 60 * 1000;
 /// Un inicio de sesión a medias vale esto.
 const LOGIN_TTL: Duration = Duration::from_secs(15 * 60);
-/// El cambio automático pasa de cuenta desde este uso (de la ventana de 5 h o de la semanal).
+/// El cambio automático pasa de cuenta desde este uso (de la ventana de 5 h, de la semanal o de
+/// la semanal de un modelo).
 pub const AUTO_PCT: f64 = 99.0;
 /// Una cuenta a la que no se pudo cambiar no se vuelve a probar hasta pasado esto.
 const AUTO_RETRY: Duration = Duration::from_secs(600);
+/// Desde este uso, la cuenta activa se mide más a menudo (ver [`next_check`]).
+const NEAR_PCT: f64 = 80.0;
+/// Sin ritmo conocido: entre [`NEAR_PCT`] y esto, cada [`NEAR_EVERY`]; desde aquí, cada
+/// [`NEAR_LATE_EVERY`].
+const NEAR_LATE_PCT: f64 = 90.0;
+const NEAR_EVERY: Duration = Duration::from_secs(90);
+const NEAR_LATE_EVERY: Duration = Duration::from_secs(45);
+/// Lo más a menudo que se mide una cuenta (la API admite pocas peticiones por hora).
+const MEASURE_MIN: Duration = Duration::from_secs(30);
+/// Un aviso de límite de una sesión más viejo que esto no dice nada de ahora (ms).
+const NOTICE_MAX_AGE_MS: u64 = 2 * 60 * 1000;
+/// Un aviso de límite de hasta esto después de un cambio es aún de la cuenta de antes (una
+/// petición que ya había salido con ella), no de la nueva (ms).
+const SWITCH_SETTLE_MS: u64 = 10 * 1000;
+/// Antes de pasar a una cuenta cuya última medida es más vieja que esto, se mide (segundos).
+const STALE_S: f64 = 2.0 * 600.0;
+/// Una cuenta que se quedó sin uso (lo vio una sesión) no se vuelve a elegir hasta su próximo
+/// reinicio, como mucho esto; sin reinicio conocido, [`EXHAUSTED_UNKNOWN_S`].
+const EXHAUSTED_MAX_S: f64 = 5.0 * 3600.0;
+const EXHAUSTED_UNKNOWN_S: f64 = 3600.0;
+/// Otra cuenta que reinicia su semana antes de esto y aún tiene al menos [`LEFT_MIN`] por gastar
+/// lo perdería: se pasa a ella por adelantado (ver [`auto_decision`]).
+const EXPIRING_S: f64 = 24.0 * 3600.0;
+const LEFT_MIN: f64 = 20.0;
+/// Un cambio por adelantado como mucho cada esto (desde el último cambio, a mano o solo).
+const EXPIRING_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Tras mandar (o no poder mandar) el mensaje que arranca la ventana de 5 h de una cuenta, no se
+/// vuelve a probar con ella hasta pasado esto.
+const PRIME_RETRY: Duration = Duration::from_secs(600);
+/// Si arrancó se ve en la primera medida normal de la cuenta desde esto después del mensaje (s).
+const PRIME_CHECK_AFTER_S: u64 = 60;
+/// Una comprobación del arranque sin medida posterior se olvida pasado esto (segundos).
+const PRIME_CHECK_S: u64 = 2 * 3600;
+/// Tras un arranque que no cuenta (o que Anthropic rechaza), la cuenta no se vuelve a probar
+/// hasta esto después: así cada fallo es de una ventana distinta.
+const PRIME_FAILED_RETRY: Duration = Duration::from_secs(5 * 3600);
+/// Tantos fallos seguidos (en ventanas distintas) apagan el arranque de una cuenta durante
+/// [`PRIME_OFF_S`]; si les pasa a [`PRIME_OFF_ACCOUNTS`] cuentas, el de todas.
+const PRIME_FAILS_MAX: u32 = 3;
+const PRIME_OFF_ACCOUNTS: usize = 2;
+const PRIME_OFF_S: u64 = 24 * 3600;
+/// Un token guardado que sigue sin valer tras renovarlo no se vuelve a renovar para el arranque
+/// hasta pasado esto (lo arregla su medida, o volver a entrar).
+const PRIME_DEAD_TOKEN: Duration = Duration::from_secs(6 * 3600);
 
 fn now_s() -> u64 {
     oauth::now_ms() / 1000
@@ -92,9 +151,17 @@ struct SavedFile {
     /// Ya se miró si había cuentas de cswap que traer.
     #[serde(default)]
     cswap_imported: bool,
-    /// Cambio automático de cuenta al llegar al [`AUTO_PCT`].
+    /// Cambio automático de cuenta (ver [`auto_decision`]).
     #[serde(default)]
     auto_switch: bool,
+    /// Cuentas con las que Anthropic no cuenta el mensaje que arranca la ventana de 5 h: hasta
+    /// cuándo no se prueba con ellas (segundos desde 1970). Se borra al apagar y encender el
+    /// cambio automático. (El `prime_unsupported` de antes ya no se lee.)
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    prime_off: HashMap<u32, u64>,
+    /// Lo mismo para todas, si les pasa a varias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prime_off_all: Option<u64>,
 }
 
 /// Una cuenta, como la ven la web y la app.
@@ -130,6 +197,21 @@ pub struct View {
     /// Cambio automático de cuenta, y desde qué uso.
     pub auto_switch: bool,
     pub auto_pct: f64,
+    /// El último cambio automático (si lo ha habido desde que arrancó nido).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_auto: Option<AutoSwitch>,
+}
+
+/// Un cambio automático de cuenta: cuándo (segundos desde 1970), de cuál a cuál y por qué:
+/// `limit` (llegó al límite), `ahead` (a su ritmo llegaría antes de la siguiente medida), `seen`
+/// (una sesión se quedó parada por el límite) o `expiring` (otra cuenta pierde pronto lo que no
+/// ha gastado de su semana).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AutoSwitch {
+    pub at: u64,
+    pub from: u32,
+    pub to: u32,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +268,36 @@ struct Timing {
     auto_skip: HashMap<u32, Instant>,
     /// Ya se dijo que no queda ninguna cuenta a la que pasar (para no repetirlo cada pasada).
     auto_stuck: bool,
+    /// Las dos últimas medidas de cada cuenta (cuándo, en segundos, y lo más gastado), para
+    /// saber a qué ritmo gasta.
+    samples: HashMap<u32, Vec<(f64, f64)>>,
+    /// Cuándo pidió Anthropic esperar por última vez con cada cuenta (ver [`AFTER_429_FLOOR`]).
+    last_429: HashMap<u32, Instant>,
+    /// Una sesión se ha quedado parada por el límite (la hora del aviso, ms): la activa está
+    /// agotada (lo mira la siguiente pasada).
+    limit_seen: Option<u64>,
+    /// Cuándo se cambió de cuenta por última vez (a mano o solo), como `Instant` y en ms desde
+    /// 1970 (para compararlo con la hora de los avisos).
+    switched_at: Option<Instant>,
+    switched_ms: Option<u64>,
+    /// El cambio (`switched_ms`) tras el que ya se retomaron las sesiones por un aviso de la
+    /// cuenta de antes: una vez por cambio.
+    resumed_for: Option<u64>,
+    /// Cuándo se retomaron por última vez las sesiones paradas tras un cambio (ms desde 1970):
+    /// un aviso posterior ya es de la cuenta nueva, aunque caiga en los [`SWITCH_SETTLE_MS`].
+    resumed_ms: Option<u64>,
+    /// Cuentas que se quedaron sin uso según una sesión, hasta cuándo (segundos desde 1970).
+    exhausted: HashMap<u32, f64>,
+    /// El último cambio automático, para enseñarlo.
+    last_auto: Option<AutoSwitch>,
+    /// Arranque de la ventana de 5 h: desde cuándo se puede volver a probar con cada cuenta.
+    prime_next: HashMap<u32, Instant>,
+    /// Cuentas con el mensaje de arranque mandado y sin comprobar aún, desde cuándo (segundos).
+    prime_check: HashMap<u32, u64>,
+    /// El último fallo al arrancarla, para no repetirlo en el registro.
+    prime_failing: HashMap<u32, String>,
+    /// Arranques seguidos que no han contado (o que Anthropic ha rechazado), por cuenta.
+    prime_fails: HashMap<u32, u32>,
 }
 
 struct Inner {
@@ -200,6 +312,8 @@ pub struct Accounts {
     /// `<data>/accounts/`.
     creds_dir: PathBuf,
     http: reqwest::Client,
+    /// A dónde va el mensaje que arranca la ventana de 5 h (otra en las pruebas).
+    prime_url: String,
     /// Todo lo que cambia cuentas o credenciales va de uno en uno.
     inner: Mutex<Inner>,
     view: std::sync::Mutex<View>,
@@ -221,6 +335,7 @@ impl Accounts {
             file,
             creds_dir: data.join("accounts"),
             http: oauth::client(),
+            prime_url: oauth::MESSAGES_URL.to_owned(),
             inner: Mutex::new(Inner {
                 file: saved,
                 timing: Timing::default(),
@@ -261,8 +376,11 @@ impl Accounts {
             }
             loop {
                 me.pass().await;
+                // Hasta la próxima medida que toque (cerca del límite, la activa se mide cada
+                // menos de 30 s), y como mucho 30 s.
+                let wait = me.until_next().await;
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = me.kick.notified() => {}
                 }
             }
@@ -278,6 +396,65 @@ impl Accounts {
         &self.auto_switched
     }
 
+    /// Una sesión de Claude con la cuenta por defecto se ha quedado parada por el límite de uso
+    /// (`at`: la hora del aviso en su transcripción, ms). Ver [`Self::note_limit`].
+    pub async fn limit_seen(&self, at: u64) {
+        if disabled() {
+            return;
+        }
+        self.note_limit(at, oauth::now_ms()).await;
+    }
+
+    /// Las sesiones paradas por el límite ya se han retomado tras un cambio de cuenta: lo que
+    /// avisen desde ahora es de la cuenta nueva (ver [`Self::note_limit`]).
+    pub async fn resumed(&self) {
+        self.inner.lock().await.timing.resumed_ms = Some(oauth::now_ms());
+    }
+
+    /// Con el cambio automático encendido, un aviso de límite reciente (de menos de
+    /// [`NOTICE_MAX_AGE_MS`]; sin hora no se sabe) da la activa por agotada, sin esperar a medirla,
+    /// y se pasa a la siguiente. Si es de antes del último cambio (o de los
+    /// [`SWITCH_SETTLE_MS`] siguientes, salvo que sea de después de retomar las sesiones), es de
+    /// la cuenta de antes: solo se retoman las sesiones paradas (`auto_switched`), una vez por
+    /// cambio.
+    async fn note_limit(&self, at: u64, now: u64) {
+        let mut inner = self.inner.lock().await;
+        if !inner.file.auto_switch || at == 0 || now.saturating_sub(at) > NOTICE_MAX_AGE_MS {
+            return;
+        }
+        if let Some(sw) = inner.timing.switched_ms
+            && at <= sw + SWITCH_SETTLE_MS
+            && !inner.timing.resumed_ms.is_some_and(|r| r >= sw && at > r)
+        {
+            if inner.timing.resumed_for == Some(sw) {
+                return;
+            }
+            inner.timing.resumed_for = Some(sw);
+            drop(inner);
+            self.auto_switched.notify_one();
+            return;
+        }
+        inner.timing.limit_seen = Some(at);
+        drop(inner);
+        self.kick.notify_one();
+    }
+
+    /// Cuánto falta para la próxima medida que toque, entre 1 s y [`PASS_EVERY`]. Las que ya
+    /// tocaban y no se hicieron (una cuenta quitada…) no cuentan: no hacen dar vueltas.
+    async fn until_next(&self) -> Duration {
+        let inner = self.inner.lock().await;
+        let now = Instant::now();
+        inner
+            .timing
+            .next
+            .values()
+            .filter(|t| **t > now)
+            .map(|t| t.duration_since(now))
+            .min()
+            .unwrap_or(PASS_EVERY)
+            .clamp(Duration::from_secs(1), PASS_EVERY)
+    }
+
     /// Enciende o apaga el cambio automático de este equipo.
     pub async fn set_auto(&self, on: bool) -> Result<View, String> {
         if disabled() {
@@ -285,9 +462,7 @@ impl Accounts {
         }
         {
             let mut inner = self.inner.lock().await;
-            inner.file.auto_switch = on;
-            inner.timing.auto_skip.clear();
-            inner.timing.auto_stuck = false;
+            reset_auto(&mut inner, on);
             self.save(&inner);
         }
         let active = self.active_number().await;
@@ -332,6 +507,12 @@ impl Accounts {
         blocking(move || (live.read_identity(), live.read_oauth().ok().flatten())).await
     }
 
+    /// Quién es la cuenta de Claude ahora, sin leer sus credenciales.
+    async fn live_identity(&self) -> Option<Value> {
+        let live = self.live.clone();
+        blocking(move || live.read_identity()).await
+    }
+
     /// El número de la cuenta que usa Claude ahora (por usuario y organización).
     async fn active_number(&self) -> Option<u32> {
         let (identity, _) = self.live_now().await;
@@ -362,72 +543,381 @@ impl Accounts {
         for (number, is_active) in numbers {
             self.measure(number, is_active, live_oauth.as_ref()).await;
         }
+        self.check_primes().await;
         self.redraw(active).await;
-        self.auto(active).await;
+        // Tras un cambio, la activa es otra: lo demás, en la pasada siguiente (ya avisada).
+        if !self.auto(active).await {
+            self.prime_all().await;
+        }
     }
 
-    /// El cambio automático: si la cuenta activa (con un dato reciente) ha llegado al
-    /// [`AUTO_PCT`], pasa a la siguiente que pueda.
-    async fn auto(&self, active: Option<u32>) {
-        let (from, to, pct) = {
+    /// Arranca la ventana de 5 h de las cuentas que la tienen parada (ver [`needs_prime`]). Si
+    /// ha arrancado lo dice la siguiente medida normal de cada una ([`Self::check_primes`]).
+    async fn prime_all(&self) {
+        let todo: Vec<u32> = {
+            let inner = self.inner.lock().await;
+            let now = now_s();
+            let at = Instant::now();
+            inner
+                .file
+                .accounts
+                .iter()
+                .filter(|a| prime_watch(&inner.file, a.number, now) && needs_prime(a, now as f64))
+                .map(|a| a.number)
+                .filter(|n| {
+                    !inner.timing.prime_check.contains_key(n)
+                        && inner.timing.prime_next.get(n).is_none_or(|t| *t <= at)
+                })
+                .collect()
+        };
+        for number in todo {
+            self.prime(number).await;
+        }
+    }
+
+    /// Manda el mensaje que arranca la ventana de 5 h de una cuenta (ver [`Self::prime_with`]),
+    /// sabiendo antes si es la activa.
+    async fn prime(&self, number: u32) -> bool {
+        let (identity, live_oauth) = self.live_now().await;
+        let active = {
+            let inner = self.inner.lock().await;
+            number_of(&inner.file.accounts, identity.as_ref()) == Some(number)
+        };
+        self.prime_with(number, active, live_oauth.as_ref()).await
+    }
+
+    /// Manda el mensaje que arranca la ventana de 5 h de una cuenta, con su token: si es la
+    /// activa, el de Claude (`live_oauth`; como en `measure`, mientras está activa no se renueva
+    /// nunca); si no, el guardado. Las cuentas no se quedan cogidas durante la petición. Un fallo
+    /// no toca nada más: se vuelve a probar más tarde. Devuelve si se ha mandado.
+    async fn prime_with(&self, number: u32, active: bool, live_oauth: Option<&Value>) -> bool {
+        let mut token = {
+            let mut inner = self.inner.lock().await;
+            let Some(relogin) = inner
+                .file
+                .accounts
+                .iter()
+                .find(|a| a.number == number)
+                .map(|a| a.relogin)
+            else {
+                return false;
+            };
+            if active {
+                // Si va a caducar, la renueva Claude (o `measure`, si no hay ningún Claude).
+                match live_oauth
+                    .filter(|o| !expiring(o, 60_000))
+                    .and_then(|o| o["accessToken"].as_str())
+                {
+                    Some(t) => t.to_owned(),
+                    None => {
+                        prime_later(&mut inner, number, Duration::from_secs(60));
+                        return false;
+                    }
+                }
+            } else {
+                if relogin {
+                    return false;
+                }
+                // Si entretanto ha pasado a ser la de Claude, no se renueva aquí (lo hace Claude).
+                let identity = self.live_identity().await;
+                if number_of(&inner.file.accounts, identity.as_ref()) == Some(number) {
+                    prime_later(&mut inner, number, Duration::from_secs(60));
+                    return false;
+                }
+                match self.fresh_token(&mut inner, number, false).await {
+                    Ok(t) => t,
+                    // Lo cuenta su medida.
+                    Err(_) => {
+                        self.save(&inner);
+                        prime_later(&mut inner, number, PRIME_RETRY);
+                        return false;
+                    }
+                }
+            }
+        };
+        let mut retried = false;
+        loop {
+            let sent =
+                oauth::prime_at(&self.http, &self.prime_url, &token, oauth::PRIME_MODELS).await;
+            let mut inner = self.inner.lock().await;
+            let (msg, wait) = match sent {
+                Ok(_) => {
+                    inner.timing.prime_failing.remove(&number);
+                    inner.timing.prime_check.insert(number, now_s());
+                    prime_later(&mut inner, number, PRIME_RETRY);
+                    return true;
+                }
+                Err(PrimeError::Unauthorized) if !active && !retried => {
+                    // El token de acceso ya no vale aunque no haya caducado: renovarlo una vez,
+                    // si entretanto no ha pasado a ser la de Claude (esa no se renueva).
+                    retried = true;
+                    let identity = self.live_identity().await;
+                    if number_of(&inner.file.accounts, identity.as_ref()) == Some(number) {
+                        prime_later(&mut inner, number, PRIME_RETRY);
+                        return false;
+                    }
+                    match self.fresh_token(&mut inner, number, true).await {
+                        Ok(t) => {
+                            token = t;
+                            continue;
+                        }
+                        Err(e) => {
+                            self.save(&inner);
+                            (e, PRIME_RETRY)
+                        }
+                    }
+                }
+                // La de Claude: la renueva Claude. Las demás: sigue sin valer tras renovarla.
+                Err(PrimeError::Unauthorized) if active => {
+                    ("la sesión no vale".into(), PRIME_RETRY)
+                }
+                Err(PrimeError::Unauthorized) => (
+                    "la sesión sigue sin valer tras renovarla".into(),
+                    PRIME_DEAD_TOKEN,
+                ),
+                Err(PrimeError::RateLimited(after)) => (
+                    "Anthropic pide esperar".into(),
+                    PRIME_RETRY.max(Duration::from_secs(after.unwrap_or(0))),
+                ),
+                Err(PrimeError::Refused(e)) => {
+                    // No se arregla reintentando: cuenta como un arranque que no cuenta.
+                    eprintln!(
+                        "nido: Anthropic rechaza el arranque de la ventana de 5 h de la cuenta {number}: {e}"
+                    );
+                    let off = prime_failed(&mut inner, number, now_s());
+                    self.prime_off_said(number, off);
+                    self.save(&inner);
+                    return false;
+                }
+                Err(PrimeError::Other(e)) => (e, PRIME_RETRY),
+            };
+            if inner.timing.prime_failing.get(&number) != Some(&msg) {
+                eprintln!(
+                    "nido: no se pudo arrancar la ventana de 5 h de la cuenta {number}: {msg}"
+                );
+            }
+            inner.timing.prime_failing.insert(number, msg);
+            prime_later(&mut inner, number, wait);
+            return false;
+        }
+    }
+
+    /// Lo que se dice en el registro tras un arranque que no cuenta.
+    fn prime_off_said(&self, number: u32, off: PrimeOff) {
+        match off {
+            PrimeOff::Counted(n) => eprintln!(
+                "nido: la ventana de 5 h de la cuenta {number} no ha arrancado ({n} de \
+                 {PRIME_FAILS_MAX} seguidas): se vuelve a probar en otra ventana"
+            ),
+            PrimeOff::Account => eprintln!(
+                "nido: Anthropic no cuenta el arranque de la ventana de 5 h de la cuenta {number}: \
+                 no se prueba con ella en 24 h"
+            ),
+            PrimeOff::All => eprintln!(
+                "nido: Anthropic no cuenta el arranque de la ventana de 5 h en varias cuentas: no \
+                 se prueba con ninguna en 24 h (o hasta apagar y encender el cambio automático)"
+            ),
+        }
+    }
+
+    /// Con la primera medida normal de la cuenta desde [`PRIME_CHECK_AFTER_S`] después del
+    /// mensaje de arranque: si la ventana de 5 h se reinicia en el futuro, ha arrancado. Si sigue
+    /// parada y sin gastar, ese arranque no ha contado ([`prime_failed`]). Con algo gastado y sin
+    /// fecha de reinicio no se sabe: no cuenta para nada.
+    async fn check_primes(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.timing.prime_check.is_empty() {
+            return;
+        }
+        let now = now_s();
+        let pending: Vec<(u32, u64)> = inner
+            .timing
+            .prime_check
+            .iter()
+            .map(|(n, at)| (*n, *at))
+            .collect();
+        let mut changed = false;
+        for (number, at) in pending {
+            let Some(acc) = inner.file.accounts.iter().find(|a| a.number == number) else {
+                inner.timing.prime_check.remove(&number);
+                continue;
+            };
+            let Some((measured, u)) = acc
+                .usage_at
+                .zip(acc.usage.as_ref())
+                .filter(|(t, _)| *t >= at + PRIME_CHECK_AFTER_S)
+            else {
+                // Aún sin medir después (p. ej. Anthropic pidió esperar): en otra pasada.
+                if now.saturating_sub(at) > PRIME_CHECK_S {
+                    inner.timing.prime_check.remove(&number);
+                }
+                continue;
+            };
+            let started = five_hour_reset(u, measured as f64);
+            let used = u
+                .five_hour
+                .as_ref()
+                .and_then(|w| w.pct)
+                .is_some_and(|p| p > 0.0);
+            inner.timing.prime_check.remove(&number);
+            match started {
+                Some(r) => {
+                    inner.timing.prime_fails.remove(&number);
+                    eprintln!(
+                        "nido: ventana de 5 h de la cuenta {number} arrancada (se reinicia a las {})",
+                        clock(r)
+                    );
+                }
+                None if used => {}
+                None => {
+                    let off = prime_failed(&mut inner, number, now);
+                    self.prime_off_said(number, off);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save(&inner);
+        }
+    }
+
+    /// El cambio automático (ver [`auto_decision`]): pasa de cuenta si hace falta. Devuelve si
+    /// ha cambiado. Antes de pasar a una cuenta sin medida reciente (de hace más de [`STALE_S`]),
+    /// la mide (una vez por pasada; si Anthropic pidió esperar con ella, con lo que se sabe).
+    async fn auto(&self, active: Option<u32>) -> bool {
+        let mut measured: Vec<u32> = Vec::new();
+        let (from, to, why, seen_at) = loop {
             let mut inner = self.inner.lock().await;
             if !inner.file.auto_switch {
-                return;
+                inner.timing.limit_seen = None;
+                return false;
             }
-            let now = now_s();
-            let Some(cur) = active
-                .and_then(|n| inner.file.accounts.iter().find(|a| a.number == n))
-                .cloned()
-            else {
-                return;
+            // Sin saber cuál es la activa, el aviso espera a la pasada siguiente (si sigue
+            // siendo reciente).
+            let Some(cur) = active else {
+                return false;
             };
-            let fresh = cur
-                .usage_at
-                .is_some_and(|t| now.saturating_sub(t) <= FRESH_S);
-            let Some(pct) = cur
-                .usage
-                .as_ref()
-                .filter(|_| fresh)
-                .and_then(|u| spent(u, now as f64))
-                .filter(|p| *p >= AUTO_PCT)
-            else {
-                inner.timing.auto_stuck = false;
-                return;
-            };
+            let now_ms = oauth::now_ms();
+            let seen_at = inner
+                .timing
+                .limit_seen
+                .filter(|t| now_ms.saturating_sub(*t) <= NOTICE_MAX_AGE_MS);
+            let now = (now_ms / 1000) as f64;
             let at = Instant::now();
             inner.timing.auto_skip.retain(|_, until| *until > at);
-            let skip: Vec<u32> = inner.timing.auto_skip.keys().copied().collect();
-            match next_account(&inner.file.accounts, cur.number, &skip, now as f64) {
-                Some(to) => {
-                    inner.timing.auto_stuck = false;
-                    (cur.number, to, pct)
+            inner.timing.exhausted.retain(|_, until| *until > now);
+            let skip = skip_list(&inner.timing, now, at);
+            let input = AutoInput {
+                accounts: &inner.file.accounts,
+                active: cur,
+                skip: &skip,
+                rate: rate_of(inner.timing.samples.get(&cur)),
+                next: inner
+                    .timing
+                    .next
+                    .get(&cur)
+                    .map_or(Duration::ZERO, |t| t.saturating_duration_since(at)),
+                seen: seen_at.is_some(),
+                may_expire: inner
+                    .timing
+                    .switched_at
+                    .is_none_or(|t| at.duration_since(t) >= EXPIRING_EVERY),
+                now,
+            };
+            let decision = auto_decision(&input);
+            if let Decision::Switch { to, .. } = decision
+                && !measured.contains(&to)
+            {
+                let stale = inner
+                    .file
+                    .accounts
+                    .iter()
+                    .find(|a| a.number == to)
+                    .is_some_and(|a| a.usage_at.is_none_or(|t| now - t as f64 > STALE_S));
+                let waiting = inner.timing.backoff.contains_key(&to)
+                    && inner.timing.next.get(&to).is_some_and(|t| *t > at);
+                if stale && !waiting {
+                    measured.push(to);
+                    drop(inner);
+                    self.measure(to, false, None).await;
+                    continue;
                 }
-                None => {
+            }
+            inner.timing.limit_seen = None;
+            match decision {
+                Decision::Stay => {
+                    inner.timing.auto_stuck = false;
+                    return false;
+                }
+                Decision::Stuck(why) => {
                     if !inner.timing.auto_stuck {
-                        eprintln!(
-                            "nido: la cuenta {} va al {pct:.0} % y no queda ninguna otra a la que pasar",
-                            cur.number
-                        );
+                        match why {
+                            Why::Seen => eprintln!(
+                                "nido: la cuenta {cur} se ha quedado sin uso y no queda ninguna otra a la que pasar"
+                            ),
+                            Why::Limit { pct } | Why::Ahead { pct, .. } => eprintln!(
+                                "nido: la cuenta {cur} va al {pct:.0} % y no queda ninguna otra a la que pasar"
+                            ),
+                            // No se da: sin cuenta que caduque, no hay cambio.
+                            Why::Expiring { .. } => {}
+                        }
                         inner.timing.auto_stuck = true;
                     }
-                    return;
+                    return false;
+                }
+                Decision::Switch { to, why } => {
+                    inner.timing.auto_stuck = false;
+                    break (cur, to, why, seen_at);
                 }
             }
         };
         match self.switch(&to.to_string()).await {
             Ok(r) if r.switched => {
-                eprintln!("nido: la cuenta {from} va al {pct:.0} %: cambio automático a la {to}");
+                match why {
+                    Why::Limit { pct } => {
+                        eprintln!(
+                            "nido: la cuenta {from} va al {pct:.0} %: cambio automático a la {to}"
+                        )
+                    }
+                    Why::Ahead { pct, secs } => eprintln!(
+                        "nido: la cuenta {from} va al {pct:.0} % y a su ritmo se acabaría en {secs:.0} s: \
+                         cambio automático a la {to}"
+                    ),
+                    Why::Seen => eprintln!(
+                        "nido: una sesión se ha quedado parada por el límite de la cuenta {from}: \
+                         cambio automático a la {to}"
+                    ),
+                    Why::Expiring { resets_at, left } => eprintln!(
+                        "nido: cambio a la cuenta {to}, que reinicia su semana a las {}, con un \
+                         {left:.0} % sin gastar",
+                        clock(resets_at)
+                    ),
+                }
+                {
+                    let mut inner = self.inner.lock().await;
+                    let Inner { file, timing } = &mut *inner;
+                    after_switch(timing, &file.accounts, from, to, why, now_s());
+                }
+                self.redraw(Some(to)).await;
                 self.auto_switched.notify_one();
+                true
             }
-            Ok(_) => {}
+            Ok(_) => false,
             Err(e) => {
                 eprintln!("nido: el cambio automático no pudo pasar a la cuenta {to}: {e}");
-                self.inner
-                    .lock()
-                    .await
+                let mut inner = self.inner.lock().await;
+                inner
                     .timing
                     .auto_skip
                     .insert(to, Instant::now() + AUTO_RETRY);
+                // El aviso de una sesión parada no se repite: que la pasada siguiente pruebe
+                // con otra cuenta.
+                if why == Why::Seen {
+                    inner.timing.limit_seen = seen_at;
+                    drop(inner);
+                    self.kick.notify_one();
+                }
+                false
             }
         }
     }
@@ -445,13 +935,14 @@ impl Accounts {
             return;
         };
         // Si se reinició nido, no volver a preguntar lo que ya se sabe.
-        if let (std::collections::hash_map::Entry::Vacant(slot), Some(at)) =
-            (inner.timing.next.entry(number), acc.usage_at)
-        {
-            let every = if active { ACTIVE_EVERY } else { OTHERS_EVERY };
+        if let (false, Some(at)) = (inner.timing.next.contains_key(&number), acc.usage_at) {
+            let every = every_for(&inner, number, active, now_s() as f64, Instant::now());
             let age = Duration::from_secs(now_s().saturating_sub(at));
             if age < every {
-                slot.insert(Instant::now() + (every - age));
+                inner
+                    .timing
+                    .next
+                    .insert(number, Instant::now() + (every - age));
                 return;
             }
         }
@@ -499,6 +990,7 @@ impl Accounts {
                 Ok(v) => {
                     let at = now_s();
                     let usage = oauth::parse_usage(&v, at as f64);
+                    let pct = usage.as_ref().and_then(|u| spent(u, at as f64));
                     if let Some(a) = inner.file.accounts.iter_mut().find(|a| a.number == number) {
                         if usage.is_some() {
                             a.usage = usage;
@@ -508,7 +1000,10 @@ impl Accounts {
                     }
                     inner.timing.failing.remove(&number);
                     inner.timing.backoff.remove(&number);
-                    let every = if active { ACTIVE_EVERY } else { OTHERS_EVERY };
+                    if let Some(pct) = pct {
+                        add_sample(&mut inner.timing, number, at as f64, pct);
+                    }
+                    let every = every_for(&inner, number, active, at as f64, Instant::now());
                     inner.timing.next.insert(number, Instant::now() + every);
                     self.save(&inner);
                     return;
@@ -519,6 +1014,7 @@ impl Accounts {
                         .map_or(AFTER_429, |p| (p * 2).min(AFTER_429_MAX))
                         .max(Duration::from_secs(after.unwrap_or(0)));
                     inner.timing.backoff.insert(number, wait);
+                    inner.timing.last_429.insert(number, Instant::now());
                     inner.timing.next.insert(number, Instant::now() + wait);
                     if !inner.timing.failing.contains_key(&number) {
                         eprintln!(
@@ -718,6 +1214,7 @@ impl Accounts {
             installed: true,
             auto_switch: inner.file.auto_switch,
             auto_pct: AUTO_PCT,
+            last_auto: inner.timing.last_auto.clone(),
         };
     }
 
@@ -829,11 +1326,15 @@ impl Accounts {
         {
             a.relogin = false;
         }
-        // Las dos cuentas cambian de ritmo: medirlas ya.
+        // Las dos cuentas cambian de ritmo: medirlas ya, y su ritmo de antes ya no vale.
         inner.timing.next.remove(&to.number);
+        inner.timing.samples.remove(&to.number);
         if let Some(f) = &from {
             inner.timing.next.remove(&f.number);
+            inner.timing.samples.remove(&f.number);
         }
+        inner.timing.switched_at = Some(Instant::now());
+        inner.timing.switched_ms = Some(oauth::now_ms());
         self.save(&inner);
         drop(inner);
         // La vista ya con la nueva activa (la web la pide en cuanto contesta esto).
@@ -1012,6 +1513,12 @@ impl Accounts {
             return Err("es la que usa Claude ahora: cambia antes a otra".into());
         }
         inner.file.accounts.remove(i);
+        inner.file.prime_off.remove(&number);
+        let t = &mut inner.timing;
+        t.prime_next.remove(&number);
+        t.prime_check.remove(&number);
+        t.prime_failing.remove(&number);
+        t.prime_fails.remove(&number);
         let _ = std::fs::remove_file(self.creds_path(number));
         self.save(&inner);
         drop(inner);
@@ -1112,26 +1619,426 @@ pub fn disabled() -> bool {
 
 const OFF: &str = "las cuentas de Claude están desactivadas en este nido (NIDO_ACCOUNTS=off)";
 
-/// Lo más gastado de una cuenta (su ventana de 5 h o la semanal), sin contar las ventanas que
-/// ya se han reiniciado desde que se midió.
+/// Lo que lleva gastado una ventana, si no se ha reiniciado ya desde que se midió.
+fn live_pct(w: &oauth::Window, now: f64) -> Option<f64> {
+    let gone = w
+        .resets_at
+        .as_deref()
+        .and_then(oauth::ts)
+        .is_some_and(|r| r <= now);
+    if gone { None } else { w.pct }
+}
+
+/// Lo más gastado de una cuenta: su ventana de 5 h, la semanal o la semanal de un modelo (al
+/// llegar al límite de un modelo, las sesiones con ese modelo se paran igual). Sin contar las
+/// ventanas que ya se han reiniciado desde que se midió.
 fn spent(u: &Usage, now: f64) -> Option<f64> {
     [&u.five_hour, &u.seven_day]
         .into_iter()
         .flatten()
-        .filter(|w| {
-            w.resets_at
-                .as_deref()
-                .and_then(oauth::ts)
-                .is_none_or(|r| r > now)
-        })
-        .filter_map(|w| w.pct)
+        .chain(&u.models)
+        .filter_map(|w| live_pct(w, now))
         .reduce(f64::max)
 }
 
-/// A qué cuenta pasa el cambio automático desde `from`: la siguiente por número (dando la
-/// vuelta) que tenga sesión guardada válida, no esté en `skip` y no vaya ya al [`AUTO_PCT`].
+/// Apunta una medida de una cuenta (cuándo y lo más gastado); se quedan las dos últimas.
+fn add_sample(t: &mut Timing, number: u32, at: f64, pct: f64) {
+    let s = t.samples.entry(number).or_default();
+    s.push((at, pct));
+    if s.len() > 2 {
+        s.remove(0);
+    }
+}
+
+/// El ritmo de gasto (puntos por segundo) entre las dos últimas medidas. Sin ritmo si no hay
+/// dos, si no ha pasado el tiempo o si el uso ha bajado (se reinició una ventana entre medias).
+fn rate_of(samples: Option<&Vec<(f64, f64)>>) -> Option<f64> {
+    let [(t0, p0), (t1, p1)] = samples?.as_slice() else {
+        return None;
+    };
+    (t1 > t0 && p1 >= p0).then(|| (p1 - p0) / (t1 - t0))
+}
+
+/// Cuándo medir otra vez la cuenta activa, que va al `pct` y gasta a `rate` puntos por segundo.
+/// Lejos del límite, cada [`ACTIVE_EVERY`]. Desde el [`NEAR_PCT`], la mitad de lo que le falta
+/// para el [`AUTO_PCT`] a ese ritmo (entre [`MEASURE_MIN`] y [`ACTIVE_EVERY`]). Sin gasto entre
+/// las dos últimas medidas, también cada [`ACTIVE_EVERY`] (si se para por el límite, lo dice la
+/// sesión: ver [`Accounts::limit_seen`]). Sin ritmo (una sola medida, o una ventana reiniciada),
+/// cada [`NEAR_EVERY`] y, desde el [`NEAR_LATE_PCT`], cada [`NEAR_LATE_EVERY`].
+fn next_check(pct: Option<f64>, rate: Option<f64>) -> Duration {
+    let Some(pct) = pct.filter(|p| *p >= NEAR_PCT) else {
+        return ACTIVE_EVERY;
+    };
+    match rate {
+        Some(r) if r <= 0.0 => ACTIVE_EVERY,
+        Some(r) => {
+            let half = (AUTO_PCT - pct).max(0.0) / r / 2.0;
+            Duration::from_secs_f64(
+                half.clamp(MEASURE_MIN.as_secs_f64(), ACTIVE_EVERY.as_secs_f64()),
+            )
+        }
+        None if pct < NEAR_LATE_PCT => NEAR_EVERY,
+        None => NEAR_LATE_EVERY,
+    }
+}
+
+/// Cuándo medir otra vez una cuenta (`now` y `at`: ahora, en segundos y como `Instant`):
+/// - la activa, según su gasto ([`next_check`]), pero solo si eso sirve de algo: con el cambio
+///   automático encendido y alguna cuenta a la que pasar; si no, cada [`ACTIVE_EVERY`];
+/// - las demás, con [`others_every`];
+/// - y, durante [`AFTER_429_FOR`] tras un «demasiadas peticiones», no antes de
+///   [`AFTER_429_FLOOR`].
+fn every_for(inner: &Inner, number: u32, active: bool, now: f64, at: Instant) -> Duration {
+    let usage = inner
+        .file
+        .accounts
+        .iter()
+        .find(|a| a.number == number)
+        .and_then(|a| a.usage.as_ref());
+    let every = if !active {
+        others_every(usage, now, prime_watch(&inner.file, number, now as u64))
+    } else if inner.file.auto_switch
+        && next_account(
+            &inner.file.accounts,
+            number,
+            &skip_list(&inner.timing, now, at),
+            now,
+        )
+        .is_some()
+    {
+        next_check(
+            usage.and_then(|u| spent(u, now)),
+            rate_of(inner.timing.samples.get(&number)),
+        )
+    } else {
+        ACTIVE_EVERY
+    };
+    let after_429 = inner
+        .timing
+        .last_429
+        .get(&number)
+        .is_some_and(|t| at.saturating_duration_since(*t) < AFTER_429_FOR);
+    if after_429 {
+        every.max(AFTER_429_FLOOR)
+    } else {
+        every
+    }
+}
+
+/// Las cuentas a las que el cambio automático no pasa ahora: las que fallaron hace poco y las
+/// que se quedaron sin uso.
+fn skip_list(t: &Timing, now: f64, at: Instant) -> Vec<u32> {
+    t.auto_skip
+        .iter()
+        .filter(|(_, until)| **until > at)
+        .map(|(n, _)| *n)
+        .chain(
+            t.exhausted
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(n, _)| *n),
+        )
+        .collect()
+}
+
+/// Se arranca la ventana de 5 h de esta cuenta (y se vigila su reinicio): con el cambio
+/// automático encendido, y sin que esté apagado para ella o para todas (`now`, segundos).
+fn prime_watch(file: &SavedFile, number: u32, now: u64) -> bool {
+    file.auto_switch
+        && file.prime_off_all.is_none_or(|until| until <= now)
+        && file
+            .prime_off
+            .get(&number)
+            .is_none_or(|until| *until <= now)
+}
+
+/// No volver a probar el arranque de esta cuenta hasta pasado `wait`.
+fn prime_later(inner: &mut Inner, number: u32, wait: Duration) {
+    inner
+        .timing
+        .prime_next
+        .insert(number, Instant::now() + wait);
+}
+
+/// Cómo queda el arranque tras uno que no ha contado.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PrimeOff {
+    /// Lleva tantos seguidos; se vuelve a probar en otra ventana.
+    Counted(u32),
+    /// Apagado para esta cuenta.
+    Account,
+    /// Apagado para todas.
+    All,
+}
+
+/// Apunta un arranque que no ha contado (o que Anthropic ha rechazado) en `now` (segundos): la
+/// cuenta no se vuelve a probar hasta [`PRIME_FAILED_RETRY`] (otra ventana); al
+/// [`PRIME_FAILS_MAX`] seguido, se apaga para ella [`PRIME_OFF_S`]; y si ya está apagado para
+/// [`PRIME_OFF_ACCOUNTS`] cuentas, para todas.
+fn prime_failed(inner: &mut Inner, number: u32, now: u64) -> PrimeOff {
+    prime_later(inner, number, PRIME_FAILED_RETRY);
+    let fails = inner.timing.prime_fails.entry(number).or_default();
+    *fails += 1;
+    if *fails < PRIME_FAILS_MAX {
+        return PrimeOff::Counted(*fails);
+    }
+    inner.timing.prime_fails.remove(&number);
+    let file = &mut inner.file;
+    file.prime_off.retain(|_, until| *until > now);
+    file.prime_off.insert(number, now + PRIME_OFF_S);
+    if file.prime_off.len() >= PRIME_OFF_ACCOUNTS {
+        file.prime_off_all = Some(now + PRIME_OFF_S);
+        PrimeOff::All
+    } else {
+        PrimeOff::Account
+    }
+}
+
+/// Enciende o apaga el cambio automático, y empieza de cero lo suyo: también vuelve a probar el
+/// arranque de la ventana de 5 h.
+fn reset_auto(inner: &mut Inner, on: bool) {
+    inner.file.auto_switch = on;
+    inner.file.prime_off.clear();
+    inner.file.prime_off_all = None;
+    let t = &mut inner.timing;
+    t.auto_skip.clear();
+    t.auto_stuck = false;
+    t.limit_seen = None;
+    t.exhausted.clear();
+    t.prime_next.clear();
+    t.prime_check.clear();
+    t.prime_failing.clear();
+    t.prime_fails.clear();
+}
+
+/// Cuándo medir otra vez una cuenta que no es la activa: cada [`OTHERS_EVERY`]. Si se arrancan
+/// las ventanas de 5 h (`watch`) y la suya se reinicia antes, justo después (un minuto), para
+/// ver el reinicio enseguida y arrancarla.
+fn others_every(usage: Option<&Usage>, now: f64, watch: bool) -> Duration {
+    match usage
+        .and_then(|u| five_hour_reset(u, now))
+        .filter(|_| watch)
+    {
+        Some(r) => Duration::from_secs_f64(
+            (r + 60.0 - now).clamp(MEASURE_MIN.as_secs_f64(), OTHERS_EVERY.as_secs_f64()),
+        ),
+        None => OTHERS_EVERY,
+    }
+}
+
+/// Cuándo se reinicia la ventana de 5 h, si está en marcha.
+fn five_hour_reset(u: &Usage, now: f64) -> Option<f64> {
+    u.five_hour
+        .as_ref()?
+        .resets_at
+        .as_deref()
+        .and_then(oauth::ts)
+        .filter(|r| *r > now)
+}
+
+/// Hace falta arrancar la ventana de 5 h de una cuenta: tiene sesión válida, una medida
+/// reciente, la semanal por debajo del [`AUTO_PCT`] y la ventana de 5 h parada (sin ella en la
+/// medida, ya reiniciada, o sin fecha de reinicio y sin gastar nada).
+fn needs_prime(a: &Saved, now: f64) -> bool {
+    let fresh = a.usage_at.is_some_and(|t| now - t as f64 <= FRESH_S as f64);
+    let Some(u) = a.usage.as_ref().filter(|_| fresh && !a.relogin) else {
+        return false;
+    };
+    let week = u.seven_day.as_ref().and_then(|w| live_pct(w, now));
+    if week.is_some_and(|p| p >= AUTO_PCT) {
+        return false;
+    }
+    match &u.five_hour {
+        None => true,
+        Some(w) => match w.resets_at.as_deref().and_then(oauth::ts) {
+            Some(r) => r <= now,
+            None => w.pct.unwrap_or(0.0) <= 0.0,
+        },
+    }
+}
+
+/// Hasta cuándo no se vuelve a elegir una cuenta que se quedó sin uso: su próximo reinicio
+/// (de cualquiera de sus ventanas), como mucho [`EXHAUSTED_MAX_S`].
+fn exhausted_until(u: &Usage, now: f64) -> f64 {
+    [&u.five_hour, &u.seven_day]
+        .into_iter()
+        .flatten()
+        .chain(&u.models)
+        .filter_map(|w| w.resets_at.as_deref().and_then(oauth::ts))
+        .filter(|r| *r > now)
+        .reduce(f64::min)
+        .map_or(now + EXHAUSTED_UNKNOWN_S, |r| r.min(now + EXHAUSTED_MAX_S))
+}
+
+/// Lo que se apunta tras un cambio automático de `from` a `to` (en `now`, segundos): el aviso
+/// de límite ya está atendido; si fue por él, `from` no se vuelve a elegir hasta que se reinicie
+/// (su medida guardada puede decir que aún le queda); y el cambio, para enseñarlo.
+fn after_switch(t: &mut Timing, accounts: &[Saved], from: u32, to: u32, why: Why, now: u64) {
+    t.limit_seen = None;
+    if why == Why::Seen {
+        let until = accounts
+            .iter()
+            .find(|a| a.number == from)
+            .and_then(|a| a.usage.as_ref())
+            .map_or(now as f64 + EXHAUSTED_UNKNOWN_S, |u| {
+                exhausted_until(u, now as f64)
+            });
+        t.exhausted.insert(from, until);
+    }
+    t.last_auto = Some(AutoSwitch {
+        at: now,
+        from,
+        to,
+        reason: why.name(),
+    });
+}
+
+/// Lo que mira el cambio automático (ver [`auto_decision`]).
+struct AutoInput<'a> {
+    accounts: &'a [Saved],
+    active: u32,
+    /// Cuentas a las que no pasar ahora (no se pudo hace poco, o se quedaron sin uso).
+    skip: &'a [u32],
+    /// El ritmo de gasto de la activa (puntos por segundo).
+    rate: Option<f64>,
+    /// Cuánto falta para la próxima medida de la activa.
+    next: Duration,
+    /// Una sesión se ha quedado parada por el límite con la activa.
+    seen: bool,
+    /// Se puede cambiar por adelantado a una cuenta que caduca (ver [`EXPIRING_EVERY`]).
+    may_expire: bool,
+    /// Ahora (segundos desde 1970).
+    now: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Why {
+    /// La activa ha llegado al [`AUTO_PCT`].
+    Limit { pct: f64 },
+    /// A su ritmo, pasaría del 100 % antes de la próxima medida (en `secs`).
+    Ahead { pct: f64, secs: f64 },
+    /// Una sesión se ha quedado parada por el límite.
+    Seen,
+    /// Otra cuenta reinicia su semana en `resets_at` con un `left` % sin gastar.
+    Expiring { resets_at: f64, left: f64 },
+}
+
+impl Why {
+    fn name(self) -> &'static str {
+        match self {
+            Why::Limit { .. } => "limit",
+            Why::Ahead { .. } => "ahead",
+            Why::Seen => "seen",
+            Why::Expiring { .. } => "expiring",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Decision {
+    Stay,
+    Switch {
+        to: u32,
+        why: Why,
+    },
+    /// Habría que cambiar, pero no queda ninguna cuenta a la que pasar.
+    Stuck(Why),
+}
+
+/// El cambio automático: pasa de la activa a otra ([`next_account`]) si una sesión se ha
+/// quedado parada por el límite, si (con un dato reciente) ha llegado al [`AUTO_PCT`] o si, a su
+/// ritmo, pasaría del 100 % antes de la próxima medida. Si no, y si `may_expire`, pasa por
+/// adelantado a otra que reinicia su semana en menos de [`EXPIRING_S`], antes que la activa, con
+/// al menos un [`LEFT_MIN`] sin gastar y uso de sobra ahora (por debajo del [`NEAR_PCT`]; lo que
+/// no gaste se pierde): la que antes reinicia, y si empatan, la de menor número.
+fn auto_decision(i: &AutoInput) -> Decision {
+    let Some(cur) = i.accounts.iter().find(|a| a.number == i.active) else {
+        return Decision::Stay;
+    };
+    let fresh = cur
+        .usage_at
+        .is_some_and(|t| i.now - t as f64 <= FRESH_S as f64);
+    let pct = cur
+        .usage
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|u| spent(u, i.now));
+    let why = if i.seen {
+        Some(Why::Seen)
+    } else {
+        pct.and_then(|pct| {
+            if pct >= AUTO_PCT {
+                return Some(Why::Limit { pct });
+            }
+            let r = i.rate.filter(|r| *r > 0.0)?;
+            // Hasta la próxima medida, pero no más allá de lo normal: tras un 429 puede tardar
+            // mucho, y con ese horizonte se cambiaría por nada.
+            let horizon = i.next.min(ACTIVE_EVERY).as_secs_f64();
+            (pct + r * horizon >= 100.0).then(|| Why::Ahead {
+                pct,
+                secs: (100.0 - pct) / r,
+            })
+        })
+    };
+    if let Some(why) = why {
+        return match next_account(i.accounts, cur.number, i.skip, i.now) {
+            Some(to) => Decision::Switch { to, why },
+            None => Decision::Stuck(why),
+        };
+    }
+    if !i.may_expire {
+        return Decision::Stay;
+    }
+    let cur_reset = week_reset(cur, i.now);
+    i.accounts
+        .iter()
+        .filter(|c| c.number != cur.number && !c.relogin && !i.skip.contains(&c.number))
+        .filter(|c| {
+            c.usage_at
+                .is_some_and(|t| i.now - t as f64 <= FRESH_S as f64)
+        })
+        .filter_map(|c| {
+            let u = c.usage.as_ref()?;
+            let r = week_reset(c, i.now)?;
+            if r - i.now >= EXPIRING_S || cur_reset.is_some_and(|cr| r >= cr) {
+                return None;
+            }
+            let left = 100.0 - live_pct(u.seven_day.as_ref()?, i.now)?;
+            // Con uso de sobra ahora: si no, se pasaría a una que hay que dejar enseguida.
+            let free = spent(u, i.now).is_none_or(|p| p < NEAR_PCT);
+            (left >= LEFT_MIN && free).then_some((c.number, r, left))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+        .map_or(Decision::Stay, |(to, resets_at, left)| Decision::Switch {
+            to,
+            why: Why::Expiring { resets_at, left },
+        })
+}
+
+/// Cuándo reinicia su semana una cuenta (si se sabe y no ha pasado ya).
+fn week_reset(a: &Saved, now: f64) -> Option<f64> {
+    a.usage
+        .as_ref()?
+        .seven_day
+        .as_ref()?
+        .resets_at
+        .as_deref()
+        .and_then(oauth::ts)
+        .filter(|r| *r > now)
+}
+
+/// «HH:MM», en la hora de este equipo.
+fn clock(secs: f64) -> String {
+    crate::sys::local_time((secs.max(0.0) * 1000.0) as u64)
+        .map_or_else(String::new, |t| format!("{:02}:{:02}", t.hour, t.min))
+}
+
+/// A qué cuenta pasa el cambio automático desde `from`: de las que tienen sesión guardada válida,
+/// no están en `skip` y no van ya al [`AUTO_PCT`], la que antes reinicia su semana (lo que no
+/// gaste de ella es lo primero que se pierde); sin ese dato, al final. Si empatan, la de menor
+/// número.
 fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option<u32> {
-    let mut ok: Vec<u32> = accounts
+    accounts
         .iter()
         .filter(|a| a.number != from && !a.relogin && !skip.contains(&a.number))
         .filter(|a| {
@@ -1140,13 +2047,16 @@ fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option
                 .and_then(|u| spent(u, now))
                 .is_none_or(|p| p < AUTO_PCT)
         })
+        .min_by(|a, b| {
+            let order = match (week_reset(a, now), week_reset(b, now)) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            order.then(a.number.cmp(&b.number))
+        })
         .map(|a| a.number)
-        .collect();
-    ok.sort_unstable();
-    ok.iter()
-        .find(|n| **n > from)
-        .or_else(|| ok.first())
-        .copied()
 }
 
 fn set_relogin(inner: &mut Inner, number: u32, v: bool) {
@@ -1338,8 +2248,689 @@ mod tests {
         );
     }
 
+    fn model(name: &str, pct: f64, resets: &str) -> crate::oauth::Window {
+        crate::oauth::Window {
+            name: Some(name.into()),
+            pct: Some(pct),
+            resets_at: Some(resets.into()),
+            expected_pct: None,
+            ahead_of_pace: None,
+            will_last_to_reset: None,
+            projected_exhaustion_at: None,
+        }
+    }
+
     #[test]
-    fn next_account_goes_round_and_skips_spent_ones() {
+    fn spent_counts_the_weekly_limit_of_each_model() {
+        let now = 1_800_000_000.0;
+        let later = "2027-01-16T00:00:00Z";
+        let gone = "2027-01-01T00:00:00Z";
+        let mut a = acc(1, 40.0, 50.0, later);
+        a.usage.as_mut().unwrap().models = vec![model("Fable", 99.5, later)];
+        assert_eq!(spent(a.usage.as_ref().unwrap(), now), Some(99.5));
+        // La de un modelo que ya se ha reiniciado no cuenta.
+        a.usage.as_mut().unwrap().models = vec![model("Fable", 99.5, gone)];
+        assert_eq!(spent(a.usage.as_ref().unwrap(), now), Some(50.0));
+    }
+
+    #[test]
+    fn the_active_account_is_measured_more_often_near_the_limit() {
+        let s = Duration::from_secs;
+        // Lejos del límite (o sin dato), como siempre.
+        assert_eq!(next_check(None, None), ACTIVE_EVERY);
+        assert_eq!(next_check(Some(79.9), Some(1.0)), ACTIVE_EVERY);
+        // Sin ritmo: 90 s hasta el 90 %, 45 s desde ahí.
+        assert_eq!(next_check(Some(80.0), None), s(90));
+        assert_eq!(next_check(Some(89.0), None), s(90));
+        assert_eq!(next_check(Some(90.0), None), s(45));
+        // Sin gasto entre las dos últimas: como siempre (si se para, lo dice la sesión).
+        assert_eq!(next_check(Some(95.0), Some(0.0)), ACTIVE_EVERY);
+        // Con ritmo: la mitad de lo que falta para el 99 %, entre 30 s y 180 s.
+        assert_eq!(next_check(Some(89.0), Some(0.05)), s(100)); // 10 puntos en 200 s
+        assert_eq!(next_check(Some(80.0), Some(0.01)), s(180)); // 1900 s: el tope
+        assert_eq!(next_check(Some(97.0), Some(0.1)), s(30)); // 10 s: el mínimo
+        assert_eq!(next_check(Some(99.5), Some(0.1)), s(30));
+    }
+
+    #[test]
+    fn the_active_account_is_measured_often_only_if_it_helps() {
+        let now = 1_800_000_000.0;
+        let at = Instant::now();
+        let mut inner = Inner {
+            file: SavedFile {
+                accounts: fresh_accounts(95.0, now),
+                ..Default::default()
+            },
+            timing: Timing::default(),
+        };
+        // Sin cambio automático, como siempre.
+        assert_eq!(every_for(&inner, 1, true, now, at), ACTIVE_EVERY);
+        inner.file.auto_switch = true;
+        assert_eq!(every_for(&inner, 1, true, now, at), NEAR_LATE_EVERY);
+        // Sin otra cuenta a la que pasar, tampoco sirve de nada.
+        inner
+            .timing
+            .auto_skip
+            .insert(2, at + Duration::from_secs(60));
+        inner.timing.exhausted.insert(3, now + 60.0);
+        assert_eq!(every_for(&inner, 1, true, now, at), ACTIVE_EVERY);
+        inner.timing.auto_skip.clear();
+        // Tras un 429, no menos de 90 s durante una hora, aunque la medida salga bien.
+        inner.timing.last_429.insert(1, at);
+        assert_eq!(every_for(&inner, 1, true, now, at), AFTER_429_FLOOR);
+        let later = at + AFTER_429_FOR;
+        assert_eq!(every_for(&inner, 1, true, now, later), NEAR_LATE_EVERY);
+        // A las demás no les cambia nada (se miden cada 10 min).
+        assert_eq!(every_for(&inner, 2, false, now, at), OTHERS_EVERY);
+    }
+
+    #[test]
+    fn spending_rate_from_the_last_two_measures() {
+        let mut t = Timing::default();
+        assert_eq!(rate_of(t.samples.get(&1)), None);
+        add_sample(&mut t, 1, 1000.0, 80.0);
+        assert_eq!(
+            rate_of(t.samples.get(&1)),
+            None,
+            "con una sola no hay ritmo"
+        );
+        add_sample(&mut t, 1, 1100.0, 85.0);
+        assert_eq!(rate_of(t.samples.get(&1)), Some(0.05));
+        // Se quedan las dos últimas.
+        add_sample(&mut t, 1, 1200.0, 95.0);
+        assert_eq!(rate_of(t.samples.get(&1)), Some(0.1));
+        // Ha bajado: se reinició una ventana, no se sabe el ritmo.
+        add_sample(&mut t, 1, 1300.0, 3.0);
+        assert_eq!(rate_of(t.samples.get(&1)), None);
+    }
+
+    /// Cuentas con dato reciente en `now` (la 1, la activa, al `pct`; las demás con todo libre).
+    fn fresh_accounts(pct: f64, now: f64) -> Vec<Saved> {
+        let r = "2027-01-16T00:00:00Z";
+        let mut list = vec![
+            acc(1, pct, 10.0, r),
+            acc(2, 5.0, 10.0, r),
+            acc(3, 5.0, 10.0, r),
+        ];
+        for a in &mut list {
+            a.usage_at = Some(now as u64 - 10);
+        }
+        list
+    }
+
+    fn input<'a>(accounts: &'a [Saved], now: f64) -> AutoInput<'a> {
+        AutoInput {
+            accounts,
+            active: 1,
+            skip: &[],
+            rate: None,
+            next: Duration::from_secs(45),
+            seen: false,
+            may_expire: false,
+            now,
+        }
+    }
+
+    #[test]
+    fn auto_switches_at_the_limit_or_before_it() {
+        let now = 1_800_000_000.0;
+        let list = fresh_accounts(95.0, now);
+        assert_eq!(auto_decision(&input(&list, now)), Decision::Stay);
+        // Al 99 %: cambia.
+        let list = fresh_accounts(99.0, now);
+        assert_eq!(
+            auto_decision(&input(&list, now)),
+            Decision::Switch {
+                to: 2,
+                why: Why::Limit { pct: 99.0 }
+            }
+        );
+        // Al 97 % y a 0,1 puntos por segundo, en 45 s pasaría del 100 %: cambia ya.
+        let list = fresh_accounts(97.0, now);
+        let ahead = AutoInput {
+            rate: Some(0.1),
+            ..input(&list, now)
+        };
+        assert!(matches!(
+            auto_decision(&ahead),
+            Decision::Switch {
+                to: 2,
+                why: Why::Ahead { secs, .. }
+            } if (secs - 30.0).abs() < 1e-9
+        ));
+        // A ese ritmo, pero midiendo otra vez en 20 s: aún no.
+        let soon = AutoInput {
+            next: Duration::from_secs(20),
+            ..ahead
+        };
+        assert_eq!(auto_decision(&soon), Decision::Stay);
+        // Tras un 429 la próxima medida puede tardar: el horizonte no pasa de 180 s.
+        let list = fresh_accounts(97.0, now);
+        let late = AutoInput {
+            rate: Some(0.01),
+            next: Duration::from_secs(600),
+            ..input(&list, now)
+        };
+        assert_eq!(auto_decision(&late), Decision::Stay);
+        // Un dato viejo no decide nada.
+        let mut list = fresh_accounts(99.5, now);
+        list[0].usage_at = Some(now as u64 - FRESH_S - 1);
+        assert_eq!(auto_decision(&input(&list, now)), Decision::Stay);
+    }
+
+    #[test]
+    fn a_session_stopped_by_the_limit_switches_at_once() {
+        let now = 1_800_000_000.0;
+        // Aunque la medida diga que le queda (o sea vieja).
+        let mut list = fresh_accounts(40.0, now);
+        list[0].usage_at = None;
+        let seen = AutoInput {
+            seen: true,
+            ..input(&list, now)
+        };
+        assert_eq!(
+            auto_decision(&seen),
+            Decision::Switch {
+                to: 2,
+                why: Why::Seen
+            }
+        );
+        // Sin otra a la que pasar: atascado.
+        let only = &list[..1];
+        let seen = AutoInput {
+            seen: true,
+            ..input(only, now)
+        };
+        assert_eq!(auto_decision(&seen), Decision::Stuck(Why::Seen));
+        // Las de `skip` (agotadas o que fallaron) no se eligen.
+        let seen = AutoInput {
+            seen: true,
+            skip: &[2],
+            ..input(&list, now)
+        };
+        assert_eq!(
+            auto_decision(&seen),
+            Decision::Switch {
+                to: 3,
+                why: Why::Seen
+            }
+        );
+    }
+
+    /// Unas cuentas en un directorio de prueba (sin tocar las de verdad).
+    fn temp_accounts() -> (tempfile::TempDir, Arc<Accounts>) {
+        let dir = tempfile::tempdir().unwrap();
+        let acc = Accounts::new(dir.path(), &dir.path().join("data"));
+        (dir, acc)
+    }
+
+    async fn notified(n: &Notify) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), n.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_limit_notice_counts_only_if_recent_and_from_the_current_account() {
+        let (_dir, acc) = temp_accounts();
+        let now = 1_800_000_000_000u64;
+        let seen = || async { acc.inner.lock().await.timing.limit_seen };
+        // Sin cambio automático, nada.
+        acc.note_limit(now - 1000, now).await;
+        assert_eq!(seen().await, None);
+        acc.inner.lock().await.file.auto_switch = true;
+        // Sin hora, o de hace más de 2 min: no dice nada de ahora.
+        acc.note_limit(0, now).await;
+        acc.note_limit(now - NOTICE_MAX_AGE_MS - 1, now).await;
+        assert_eq!(seen().await, None);
+        // Reciente: la activa está agotada, y la pasada se despierta.
+        acc.note_limit(now - 1000, now).await;
+        assert_eq!(seen().await, Some(now - 1000));
+        assert!(notified(&acc.kick).await);
+        // Tras un cambio, un aviso de antes es de la cuenta de antes: solo se retoman las
+        // sesiones, una vez por cambio.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.switched_ms = Some(now - 30_000);
+        }
+        acc.note_limit(now - 40_000, now).await;
+        assert_eq!(seen().await, None);
+        assert!(notified(acc.auto_switched()).await);
+        // También los de justo después (una petición que ya había salido): sin repetir.
+        acc.note_limit(now - 30_000 + SWITCH_SETTLE_MS, now).await;
+        assert_eq!(seen().await, None);
+        assert!(!notified(acc.auto_switched()).await);
+        // Uno posterior es de la cuenta nueva.
+        acc.note_limit(now - 10_000, now).await;
+        assert_eq!(seen().await, Some(now - 10_000));
+        // Otro cambio: se puede retomar otra vez.
+        acc.inner.lock().await.timing.switched_ms = Some(now - 5_000);
+        acc.note_limit(now - 6_000, now).await;
+        assert!(notified(acc.auto_switched()).await);
+        // Ya retomadas, un aviso posterior es de la cuenta nueva, aunque caiga en los 10 s.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.resumed_ms = Some(now - 3_000);
+        }
+        acc.note_limit(now - 4_000, now).await;
+        assert_eq!(
+            seen().await,
+            None,
+            "anterior a retomar: de la cuenta de antes"
+        );
+        acc.note_limit(now - 2_000, now).await;
+        assert_eq!(seen().await, Some(now - 2_000));
+        assert!(notified(&acc.kick).await);
+        // Lo retomado tras un cambio anterior no cuenta para el siguiente.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.switched_ms = Some(now - 1_000);
+        }
+        acc.note_limit(now - 500, now).await;
+        assert_eq!(seen().await, None);
+        assert!(notified(acc.auto_switched()).await);
+    }
+
+    #[test]
+    fn after_a_switch_by_a_limit_notice_the_old_account_waits() {
+        let now = 1_800_000_000u64; // 2027-01-15T08:00:00Z
+        let mut a1 = acc(1, 50.0, 50.0, "2027-01-20T00:00:00Z");
+        a1.usage
+            .as_mut()
+            .unwrap()
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at = Some("2027-01-15T10:00:00Z".into());
+        let list = vec![a1, acc(2, 0.0, 0.0, "2027-01-20T00:00:00Z")];
+        let mut t = Timing {
+            limit_seen: Some(1),
+            ..Default::default()
+        };
+        after_switch(&mut t, &list, 1, 2, Why::Seen, now);
+        assert_eq!(t.limit_seen, None);
+        assert_eq!(t.exhausted.get(&1), Some(&(now as f64 + 7200.0)));
+        let last = t.last_auto.clone().unwrap();
+        assert_eq!((last.from, last.to, last.reason), (1, 2, "seen"));
+        // Por llegar al límite no se marca: su medida ya lo dice.
+        let mut t = Timing::default();
+        after_switch(&mut t, &list, 1, 2, Why::Limit { pct: 99.0 }, now);
+        assert!(t.exhausted.is_empty());
+        assert_eq!(t.last_auto.unwrap().reason, "limit");
+    }
+
+    /// `auto()` de verdad, con el Claude de un directorio de prueba. No en macOS: allí la
+    /// credencial de Claude está en el llavero del usuario, y cambiar de cuenta la escribiría.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn auto_switches_after_a_session_stops_by_the_limit() {
+        let (dir, acc) = temp_accounts();
+        let home = dir.path();
+        let now = now_s();
+        let resets = crate::oauth::iso((now + 3 * 86400) as f64);
+        let identity = |n: u32| serde_json::json!({"accountUuid": format!("u{n}"), "emailAddress": format!("c{n}@example.com")});
+        let far = oauth::now_ms() + 86_400_000;
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            serde_json::json!({"claudeAiOauth": {"accessToken": "a1", "refreshToken": "r1", "expiresAt": far}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({"oauthAccount": identity(1)}).to_string(),
+        )
+        .unwrap();
+        acc.save_creds(
+            2,
+            &serde_json::json!({"accessToken": "a2", "refreshToken": "r2", "expiresAt": far}),
+        )
+        .unwrap();
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            for n in [1, 2] {
+                let mut a = self::acc(n, 30.0, 30.0, &resets);
+                a.identity = identity(n);
+                a.usage_at = Some(now);
+                inner.file.accounts.push(a);
+            }
+        }
+        // La 1 va al 30 %, pero una sesión se ha parado por su límite.
+        acc.note_limit(oauth::now_ms() - 1000, oauth::now_ms())
+            .await;
+        assert!(acc.auto(Some(1)).await);
+        assert_eq!(acc.active_number().await, Some(2));
+        let claude: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".claude/.credentials.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude["claudeAiOauth"]["accessToken"], "a2");
+        assert_eq!(acc.load_creds(1).unwrap()["accessToken"], "a1");
+        {
+            let inner = acc.inner.lock().await;
+            assert_eq!(inner.timing.limit_seen, None);
+            assert!(inner.timing.exhausted.contains_key(&1));
+            assert_eq!(inner.timing.last_auto.as_ref().unwrap().reason, "seen");
+        }
+        assert!(notified(acc.auto_switched()).await);
+        assert_eq!(acc.view().last_auto.unwrap().to, 2);
+        // Ya atendido: la pasada siguiente no cambia otra vez.
+        assert!(!acc.auto(Some(2)).await);
+    }
+
+    #[test]
+    fn an_exhausted_account_waits_for_its_next_reset() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let mut a = acc(1, 50.0, 50.0, "2027-01-20T00:00:00Z");
+        a.usage
+            .as_mut()
+            .unwrap()
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at = Some("2027-01-15T10:00:00Z".into());
+        assert_eq!(
+            exhausted_until(a.usage.as_ref().unwrap(), now),
+            now + 7200.0
+        );
+        // Lejos o sin reinicio conocido: un tope.
+        let far = acc(1, 50.0, 50.0, "2027-01-20T00:00:00Z");
+        assert_eq!(
+            exhausted_until(far.usage.as_ref().unwrap(), now),
+            now + EXHAUSTED_MAX_S
+        );
+        let gone = acc(1, 50.0, 50.0, "2027-01-01T00:00:00Z");
+        assert_eq!(
+            exhausted_until(gone.usage.as_ref().unwrap(), now),
+            now + EXHAUSTED_UNKNOWN_S
+        );
+    }
+
+    #[test]
+    fn a_stopped_five_hour_window_needs_starting() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let week = "2027-01-20T00:00:00Z";
+        let with_five = |pct: f64, resets: Option<&str>| {
+            let mut a = acc(1, pct, 30.0, week);
+            a.usage
+                .as_mut()
+                .unwrap()
+                .five_hour
+                .as_mut()
+                .unwrap()
+                .resets_at = resets.map(str::to_owned);
+            a.usage_at = Some(now as u64 - 60);
+            a
+        };
+        // En marcha: no.
+        assert!(!needs_prime(
+            &with_five(20.0, Some("2027-01-15T10:00:00Z")),
+            now
+        ));
+        // Ya reiniciada, sin fecha y al 0 %, o sin ventana en la medida: sí.
+        assert!(needs_prime(
+            &with_five(20.0, Some("2027-01-15T07:00:00Z")),
+            now
+        ));
+        assert!(needs_prime(&with_five(0.0, None), now));
+        assert!(!needs_prime(&with_five(3.0, None), now));
+        let mut none = with_five(0.0, None);
+        none.usage.as_mut().unwrap().five_hour = None;
+        assert!(needs_prime(&none, now));
+        // Sin sesión válida, con una medida vieja o con la semana gastada: no.
+        let mut a = with_five(0.0, None);
+        a.relogin = true;
+        assert!(!needs_prime(&a, now));
+        let mut a = with_five(0.0, None);
+        a.usage_at = Some(now as u64 - FRESH_S - 1);
+        assert!(!needs_prime(&a, now));
+        let mut a = acc(1, 0.0, 99.0, week);
+        a.usage_at = Some(now as u64);
+        a.usage
+            .as_mut()
+            .unwrap()
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at = None;
+        assert!(!needs_prime(&a, now));
+        // La semana gastada, pero ya reiniciada: sí.
+        let mut a = acc(1, 0.0, 99.0, "2027-01-15T07:00:00Z");
+        a.usage_at = Some(now as u64);
+        assert!(needs_prime(&a, now));
+    }
+
+    #[test]
+    fn the_other_accounts_are_measured_just_after_their_window_resets() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let u = |resets: &str| acc(2, 50.0, 30.0, resets).usage.unwrap();
+        // Se reinicia dentro de 5 min: se mide un minuto después.
+        let soon = u("2027-01-15T08:05:00Z");
+        assert_eq!(
+            others_every(Some(&soon), now, true),
+            Duration::from_secs(360)
+        );
+        // Sin arrancar ventanas, como siempre.
+        assert_eq!(others_every(Some(&soon), now, false), OTHERS_EVERY);
+        // Más tarde que la medida de siempre, o ya reiniciada: como siempre.
+        let later = u("2027-01-15T10:00:00Z");
+        assert_eq!(others_every(Some(&later), now, true), OTHERS_EVERY);
+        let gone = u("2027-01-15T07:00:00Z");
+        assert_eq!(others_every(Some(&gone), now, true), OTHERS_EVERY);
+        assert_eq!(others_every(None, now, true), OTHERS_EVERY);
+        // Justo encima: no menos de 30 s.
+        let now_ish = u("2027-01-15T07:59:30Z");
+        assert_eq!(
+            others_every(Some(&now_ish), now - 60.0, true),
+            Duration::from_secs(90)
+        );
+        let edge = u("2027-01-15T08:00:01Z");
+        assert_eq!(
+            others_every(Some(&edge), now + 0.5, true).as_secs_f64(),
+            60.5
+        );
+    }
+
+    #[test]
+    fn three_primes_that_do_not_count_turn_it_off_for_a_day() {
+        let now = 1_800_000_000u64;
+        let mut inner = Inner {
+            file: SavedFile {
+                auto_switch: true,
+                ..Default::default()
+            },
+            timing: Timing::default(),
+        };
+        assert!(prime_watch(&inner.file, 1, now));
+        assert_eq!(prime_failed(&mut inner, 1, now), PrimeOff::Counted(1));
+        // La siguiente prueba, en otra ventana.
+        let next = inner.timing.prime_next[&1];
+        assert!(next > Instant::now() + PRIME_FAILED_RETRY - Duration::from_secs(5));
+        assert_eq!(prime_failed(&mut inner, 1, now), PrimeOff::Counted(2));
+        assert_eq!(prime_failed(&mut inner, 1, now), PrimeOff::Account);
+        assert!(!prime_watch(&inner.file, 1, now));
+        assert!(prime_watch(&inner.file, 1, now + PRIME_OFF_S), "caduca");
+        assert!(prime_watch(&inner.file, 2, now));
+        // Si le pasa a otra, apagado para todas.
+        for _ in 0..2 {
+            prime_failed(&mut inner, 2, now);
+        }
+        assert_eq!(prime_failed(&mut inner, 2, now), PrimeOff::All);
+        assert!(!prime_watch(&inner.file, 3, now));
+        assert!(prime_watch(&inner.file, 3, now + PRIME_OFF_S));
+        // Se guarda; el `prime_unsupported` de antes no se lee.
+        let saved = serde_json::to_value(&inner.file).unwrap();
+        assert_eq!(saved["prime_off"]["1"], now + PRIME_OFF_S);
+        assert_eq!(saved["prime_off_all"], now + PRIME_OFF_S);
+        let old: SavedFile = serde_json::from_value(
+            serde_json::json!({"accounts": [], "auto_switch": true, "prime_unsupported": true}),
+        )
+        .unwrap();
+        assert!(prime_watch(&old, 1, now));
+        // Apagar y encender el cambio automático lo vuelve a probar.
+        reset_auto(&mut inner, true);
+        assert!(prime_watch(&inner.file, 1, now) && prime_watch(&inner.file, 3, now));
+        assert!(inner.timing.prime_next.is_empty() && inner.timing.prime_fails.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_prime_is_checked_with_the_next_normal_measure() {
+        let (_dir, acc) = temp_accounts();
+        let now = now_s();
+        let future = crate::oauth::iso((now + 3600) as f64);
+        let set = |five: Option<(f64, Option<String>)>, measured: u64| {
+            let mut a = self::acc(1, 0.0, 10.0, &future);
+            a.usage_at = Some(measured);
+            let u = a.usage.as_mut().unwrap();
+            match five {
+                Some((pct, resets)) => {
+                    let w = u.five_hour.as_mut().unwrap();
+                    w.pct = Some(pct);
+                    w.resets_at = resets;
+                }
+                None => u.five_hour = None,
+            }
+            a
+        };
+        let sent = now - 120;
+        let state = |a: Saved| async {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            inner.file.accounts = vec![a];
+            inner.timing.prime_check.insert(1, sent);
+        };
+        let fails = || async {
+            let inner = acc.inner.lock().await;
+            (
+                inner.timing.prime_check.contains_key(&1),
+                inner.timing.prime_fails.get(&1).copied().unwrap_or(0),
+            )
+        };
+        // Una medida de menos de un minuto después no vale: se espera a la siguiente.
+        state(set(None, sent + 30)).await;
+        acc.check_primes().await;
+        assert_eq!(fails().await, (true, 0));
+        // Parada y sin gastar: no ha contado.
+        state(set(None, now)).await;
+        acc.check_primes().await;
+        assert_eq!(fails().await, (false, 1));
+        // Algo gastado y sin fecha: no se sabe, no cuenta.
+        state(set(Some((2.0, None)), now)).await;
+        acc.check_primes().await;
+        assert_eq!(fails().await, (false, 1));
+        // En marcha: ha arrancado, y la cuenta de fallos vuelve a cero.
+        state(set(Some((0.0, Some(future.clone()))), now)).await;
+        acc.check_primes().await;
+        assert_eq!(fails().await, (false, 0));
+        // Una cuenta que ya no está, o una comprobación sin medida en dos horas: se olvida.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.prime_check.insert(7, sent);
+            inner.timing.prime_check.insert(1, now - PRIME_CHECK_S - 1);
+            inner.file.accounts[0].usage_at = Some(now - PRIME_CHECK_S - 10);
+        }
+        acc.check_primes().await;
+        assert!(acc.inner.lock().await.timing.prime_check.is_empty());
+    }
+
+    /// El arranque de la activa va con el token de Claude y nunca lo renueva; el de las demás,
+    /// con el suyo guardado. Contra un `/v1/messages` de prueba (y nada de lo de aquí llega a
+    /// Claude: `live_oauth` se le pasa).
+    #[tokio::test]
+    async fn the_active_account_is_primed_with_claudes_token_and_never_renews_it() {
+        let (url, seen) =
+            crate::oauth::tests::fake_messages(|_| (401, serde_json::json!({}), None)).await;
+        let (_dir, mut acc) = temp_accounts();
+        Arc::get_mut(&mut acc).unwrap().prime_url = url;
+        let far = oauth::now_ms() + 86_400_000;
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            inner.file.accounts = vec![self::acc(1, 0.0, 0.0, "2027-01-20T00:00:00Z")];
+        }
+        let claude =
+            serde_json::json!({"accessToken": "tok-claude", "refreshToken": "r", "expiresAt": far});
+        // 401: no se renueva (sin guardar nada ni volver a probar enseguida).
+        assert!(!acc.prime_with(1, true, Some(&claude)).await);
+        {
+            let s = seen.lock().unwrap();
+            assert_eq!(s.len(), 1);
+            assert_eq!(s[0].0["authorization"], "Bearer tok-claude");
+        }
+        assert!(acc.load_creds(1).is_none());
+        let inner = acc.inner.lock().await;
+        assert!(inner.timing.prime_next[&1] > Instant::now());
+        assert_eq!(
+            inner.timing.prime_failing[&1], "la sesión no vale",
+            "lo renueva Claude"
+        );
+        drop(inner);
+        // A punto de caducar: ni se pide nada (la renueva Claude, o su medida).
+        acc.inner.lock().await.timing.prime_next.clear();
+        let old =
+            serde_json::json!({"accessToken": "tok-claude", "refreshToken": "r", "expiresAt": 1});
+        assert!(!acc.prime_with(1, true, Some(&old)).await);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Bien: queda por comprobar.
+        let (url, seen) =
+            crate::oauth::tests::fake_messages(|_| (200, serde_json::json!({}), None)).await;
+        Arc::get_mut(&mut acc).unwrap().prime_url = url;
+        assert!(acc.prime_with(1, true, Some(&claude)).await);
+        assert_eq!(
+            seen.lock().unwrap()[0].0["authorization"],
+            "Bearer tok-claude"
+        );
+        assert!(acc.inner.lock().await.timing.prime_check.contains_key(&1));
+        // Otra cuenta, con su token guardado (que no caduca: no se renueva).
+        {
+            let mut inner = acc.inner.lock().await;
+            inner
+                .file
+                .accounts
+                .push(self::acc(2, 0.0, 0.0, "2027-01-20T00:00:00Z"));
+        }
+        acc.save_creds(
+            2,
+            &serde_json::json!({"accessToken": "tok-2", "refreshToken": "r2", "expiresAt": far}),
+        )
+        .unwrap();
+        assert!(acc.prime_with(2, false, Some(&claude)).await);
+        assert_eq!(seen.lock().unwrap()[1].0["authorization"], "Bearer tok-2");
+        // Si entretanto ha pasado a ser la de Claude, ni se renueva ni se pide nada.
+        std::fs::write(
+            _dir.path().join(".claude.json"),
+            r#"{"oauthAccount": {"accountUuid": "u2"}}"#,
+        )
+        .unwrap();
+        acc.inner.lock().await.timing.prime_next.clear();
+        assert!(!acc.prime_with(2, false, Some(&claude)).await);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(acc.inner.lock().await.timing.prime_next[&2] > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn a_refused_prime_counts_as_one_that_does_not_count() {
+        let (url, _) =
+            crate::oauth::tests::fake_messages(|_| (403, serde_json::json!({}), None)).await;
+        let (_dir, mut acc) = temp_accounts();
+        Arc::get_mut(&mut acc).unwrap().prime_url = url;
+        let far = oauth::now_ms() + 86_400_000;
+        acc.inner.lock().await.file.accounts = vec![self::acc(1, 0.0, 0.0, "2027-01-20T00:00:00Z")];
+        let claude = serde_json::json!({"accessToken": "t", "expiresAt": far});
+        assert!(!acc.prime_with(1, true, Some(&claude)).await);
+        let inner = acc.inner.lock().await;
+        assert_eq!(inner.timing.prime_fails[&1], 1);
+        assert!(
+            inner.timing.prime_next[&1]
+                > Instant::now() + PRIME_FAILED_RETRY - Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn next_account_skips_spent_ones_and_breaks_ties_by_number() {
         let now = 1_800_000_000.0;
         let r = "2027-01-16T00:00:00Z";
         let mut list = vec![
@@ -1350,7 +2941,7 @@ mod tests {
         ];
         assert_eq!(next_account(&list, 1, &[], now), Some(3), "la 2 va agotada");
         assert_eq!(next_account(&list, 3, &[], now), Some(5));
-        assert_eq!(next_account(&list, 5, &[], now), Some(3), "da la vuelta");
+        assert_eq!(next_account(&list, 5, &[], now), Some(3));
         assert_eq!(
             next_account(&list, 1, &[3], now),
             Some(5),
@@ -1365,6 +2956,116 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(next_account(&list, 3, &[], now), Some(9));
+    }
+
+    #[test]
+    fn next_account_spends_first_the_week_that_resets_soonest() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let list = vec![
+            acc(1, 99.0, 50.0, "2027-01-16T00:00:00Z"),
+            acc(2, 10.0, 10.0, "2027-01-20T00:00:00Z"),
+            acc(3, 10.0, 10.0, "2027-01-17T00:00:00Z"),
+            // Su semana ya se reinició: no se sabe cuándo será la próxima, al final.
+            acc(4, 10.0, 10.0, "2027-01-01T00:00:00Z"),
+            Saved {
+                number: 5,
+                uuid: "u5".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(next_account(&list, 1, &[], now), Some(3));
+        assert_eq!(next_account(&list, 1, &[3], now), Some(2));
+        assert_eq!(
+            next_account(&list, 1, &[2, 3], now),
+            Some(4),
+            "sin dato, por número"
+        );
+        assert_eq!(next_account(&list, 3, &[], now), Some(2), "la 1 va agotada");
+    }
+
+    #[test]
+    fn auto_moves_early_to_an_account_whose_week_is_about_to_reset() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let soon = "2027-01-15T20:00:00Z"; // dentro de 12 h
+        let mut list = vec![
+            acc(1, 30.0, 40.0, "2027-01-19T00:00:00Z"),
+            acc(2, 10.0, 70.0, soon),
+            acc(3, 5.0, 10.0, "2027-01-18T00:00:00Z"),
+        ];
+        for a in &mut list {
+            a.usage_at = Some(now as u64 - 10);
+        }
+        let ok = AutoInput {
+            may_expire: true,
+            ..input(&list, now)
+        };
+        let resets = crate::oauth::ts(soon).unwrap();
+        assert!(matches!(
+            auto_decision(&ok),
+            Decision::Switch { to: 2, why: Why::Expiring { resets_at, left } }
+                if resets_at == resets && (left - 30.0).abs() < 1e-9
+        ));
+        // Como mucho uno cada 30 min.
+        assert_eq!(auto_decision(&input(&list, now)), Decision::Stay);
+        // Con menos de un 20 % sin gastar, no compensa.
+        let mut few = list.clone();
+        few[1] = acc(2, 10.0, 85.0, soon);
+        few[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&few, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Sin uso de sobra en la ventana de 5 h (desde el 80 %), tampoco.
+        let mut busy = list.clone();
+        busy[1] = acc(2, 85.0, 70.0, soon);
+        busy[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&busy, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Si la activa reinicia antes, se queda en ella.
+        let mut first = list.clone();
+        first[0] = acc(1, 30.0, 40.0, "2027-01-15T12:00:00Z");
+        first[0].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&first, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // A más de 24 h, tampoco.
+        let mut later = list.clone();
+        later[1] = acc(2, 10.0, 70.0, "2027-01-16T09:00:00Z");
+        later[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&later, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Con un dato viejo de la otra, no se fía.
+        let mut stale = list.clone();
+        stale[1].usage_at = Some(now as u64 - FRESH_S - 1);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&stale, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // El límite de la activa manda: cambio normal, a la que antes reinicia.
+        let mut full = list.clone();
+        full[0] = acc(1, 99.0, 40.0, "2027-01-19T00:00:00Z");
+        full[0].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&full, now)
+        };
+        assert_eq!(
+            auto_decision(&i),
+            Decision::Switch {
+                to: 2,
+                why: Why::Limit { pct: 99.0 }
+            }
+        );
     }
 
     #[test]

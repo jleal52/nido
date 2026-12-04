@@ -78,7 +78,9 @@ enum AccountsCmd {
     Login { account: Option<String> },
     /// Olvidar una cuenta guardada (no la activa).
     Rm { number: u32 },
-    /// Cambio automático: al llegar la cuenta activa al 99 % (5 h o semana), pasar a otra.
+    /// Cambio automático: pasar a otra cuenta antes de que la activa se quede sin uso, gastar
+    /// primero la que antes reinicia su semana y arrancar la ventana de 5 h de cada cuenta en
+    /// cuanto se reinicia.
     /// Sin más, cómo está.
     Auto {
         #[arg(value_parser = ["on", "off"])]
@@ -1638,13 +1640,12 @@ fn alert_lines(
     (lines, warnings)
 }
 
-/// «Cambio automático de cuenta: sí, al 99 %» (o «no»).
+/// «Cambio automático de cuenta: sí» (o «no»).
 fn auto_line(v: &serde_json::Value) -> String {
     match v["auto_switch"].as_bool() {
-        Some(true) => format!(
-            "Cambio automático de cuenta: sí, al {} % (5 h o semana). `nido accounts auto off` lo apaga.",
-            v["auto_pct"].as_f64().unwrap_or(99.0)
-        ),
+        Some(true) => "Cambio automático de cuenta: sí (pasa a otra antes de que la activa se \
+                       quede sin uso). `nido accounts auto off` lo apaga."
+            .to_owned(),
         Some(false) => {
             "Cambio automático de cuenta: no. `nido accounts auto on` lo enciende.".to_owned()
         }

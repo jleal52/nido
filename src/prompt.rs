@@ -639,16 +639,18 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
         Kind::Permission
     } else if t.contains("Would you like to proceed") {
         Kind::Plan
-    } else if options.iter().any(|o| {
-        [
-            "limit to reset",
-            "continue automatically",
-            "limit reset",
-            "Upgrade your plan",
-        ]
-        .iter()
-        .any(|p| o.label.contains(p))
-    }) {
+    } else if t == LIMIT_TITLE
+        && options.iter().any(|o| {
+            [
+                "limit to reset",
+                "continue automatically",
+                "limit reset",
+                "Upgrade your plan",
+            ]
+            .iter()
+            .any(|p| o.label.contains(p))
+        })
+    {
         Kind::Limit
     } else {
         Kind::Menu
@@ -2110,9 +2112,50 @@ pub async fn send_suggestion<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr.keys(b"\r").await
 }
 
-/// Claude espera a que se renueve el límite para seguir solo («…Press esc to cancel the wait»).
+/// El título del menú que saca Claude al acabarse el límite de uso.
+const LIMIT_TITLE: &str = "What do you want to do?";
+
+/// Claude espera a que se renueve el límite para seguir solo («Claude Code will continue
+/// automatically at 5pm. … Press esc to cancel the wait.»). Solo abajo, en las últimas filas con
+/// algo (unidas y sin espacios: la frase no cabe en una fila): esas palabras citadas en la
+/// conversación no cuentan.
 pub fn waiting_for_limit(screen: &str) -> bool {
-    strip_sgr(screen).contains("esc to cancel the wait")
+    const ROWS: usize = 10;
+    let screen = strip_sgr(screen);
+    let mut rows: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(ROWS)
+        .collect();
+    rows.reverse();
+    let tail: String = rows
+        .concat()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    tail.contains("willcontinueautomaticallyat") && tail.contains("esctocancelthewait")
+}
+
+/// Claude se ha quedado parado por el límite de uso: su menú («What do you want to do?») o la
+/// espera a que se renueve, abajo. Para ver un aviso nuevo sin más pruebas que la pantalla.
+pub fn limit_on_screen(screen: &str) -> bool {
+    parse(screen).is_some_and(|m| m.kind == Kind::Limit) || waiting_for_limit(screen)
+}
+
+/// El aviso del límite en cualquier sitio de la pantalla: su menú o la espera («esc to cancel
+/// the wait», aunque esté partido entre dos filas), aunque debajo haya la caja, el pie y una
+/// lista de tareas. Solo cuando ya se sabe (por la transcripción) que la sesión está parada por
+/// el límite.
+fn limit_anywhere(screen: &str) -> bool {
+    parse(screen).is_some_and(|m| m.kind == Kind::Limit)
+        || strip_sgr(screen)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+            .contains("esctocancelthewait")
 }
 
 /// El aviso de `--dangerously-load-development-channels`, leído fila a fila: los channels que
@@ -2328,25 +2371,22 @@ pub fn startup(screen: &str) -> Startup {
 }
 
 /// Tras cambiar de cuenta: si la sesión se quedó parada por el límite (`stopped`, según su
-/// transcripción, o por lo que hay en pantalla), quita el aviso (su menú o la espera) y le dice a
-/// Claude que siga. Devuelve si lo ha hecho.
+/// transcripción: la pantalla sola no basta), quita el aviso que haya en pantalla (su menú o la
+/// espera, en cualquier sitio) y le dice a Claude que siga. Devuelve si lo ha hecho.
 pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     stopped: bool,
 ) -> Result<bool, String> {
-    let text = scr.read().await?;
-    let menu = parse(&text);
-    let on_screen =
-        menu.as_ref().is_some_and(|m| m.kind == Kind::Limit) || waiting_for_limit(&text);
-    if !stopped && !on_screen {
+    if !stopped {
         return Ok(false);
     }
-    if on_screen {
+    let text = scr.read().await?;
+    if limit_anywhere(&text) {
         scr.keys(b"\x1b").await?;
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let t = scr.read().await?;
-            if parse(&t).is_none_or(|m| m.kind != Kind::Limit) && !waiting_for_limit(&t) {
+            if !limit_anywhere(&t) {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -3572,6 +3612,20 @@ Compound command contains cd with write operation - manual approval required to 
         assert!(waiting_for_limit(
             "Claude Code will continue automatically at 5pm. Keep this session open; it may still pause for permission prompts. Press esc to cancel the wait."
         ));
+        assert!(limit_on_screen(s));
+        // La espera, partida en filas de 80 columnas, abajo.
+        let wait = "● Hecho.\n\n Claude Code will continue automatically at 5pm. Keep this session open; it\n may still pause for permission prompts. Press esc to cancel the wa\nit.\n\n";
+        assert!(limit_on_screen(wait));
+        // Solo una de las dos frases, o citadas más arriba en la conversación: no.
+        assert!(!limit_on_screen("Press esc to cancel the wait."));
+        let quoted = format!("{wait}{}", "● sigue\n".repeat(12));
+        assert!(!limit_on_screen(&quoted));
+        assert!(!limit_on_screen(
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        ));
+        // Las mismas opciones con otro título no son el menú del límite.
+        let other = s.replace("What do you want to do?", "Pick one");
+        assert_ne!(parse(&other).map(|m| m.kind), Some(Kind::Limit));
     }
 
     #[test]
@@ -5211,6 +5265,63 @@ Compound command contains cd with write operation - manual approval required to 
         claude(|c| c.raw = Some(screen))
     }
 
+    /// La espera del límite, como la pinta Claude: la frase partida en filas de 80 columnas y,
+    /// debajo, la caja, el pie, la línea de estado y la lista de tareas.
+    fn waiting_screen(at: &str) -> String {
+        let wait = format!(
+            "  Claude Code will continue automatically at {at}. Keep this session open; it may still pause for permission prompts. Press esc to cancel the wait."
+        );
+        let rows: Vec<String> = wait
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(80)
+            .map(|c| c.iter().collect())
+            .collect();
+        let rule = "─".repeat(80);
+        let mut s = format!("● Hecho el paso 3.\n\n{}\n\n", rows.join("\n"));
+        s += &format!("{rule}\n❯ \n{rule}\n");
+        s += "  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+        s += "✻ Waiting for the usage limit to reset…\n";
+        s += "  ⎿  ☒ Paso 1\n     ☒ Paso 2\n     ☒ Paso 3\n     ☐ Paso 4\n     ☐ Paso 5\n     ☐ Paso 6\n";
+        s
+    }
+
+    /// Con la transcripción parada por el límite, la espera se quita aunque no esté en las
+    /// últimas filas, y luego se le dice que siga. Sin ella, no se toca nada.
+    #[tokio::test(start_paused = true)]
+    async fn resume_after_limit_clears_the_wait_anywhere_on_screen() {
+        // Con una hora más larga, el corte de fila cae dentro de «esc to cancel the wait».
+        let long = waiting_screen("5pm (Europe/Madrid)");
+        assert!(!long.contains("esc to cancel the wait"));
+        assert!(limit_anywhere(&long));
+        assert!(!limit_on_screen(&long));
+        let screen = waiting_screen("5pm");
+        assert!(
+            !limit_on_screen(&screen),
+            "como aviso nuevo, solo abajo del todo"
+        );
+        let done = "● Hecho el paso 3.\n\n".to_owned() + &screen[screen.find('─').unwrap()..];
+        let c = claude(|c| {
+            c.raw = Some(screen.clone());
+            c.raw_after_esc = Some(done);
+        });
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(resume_after_limit(&mut scr, true).await, Ok(true));
+        // Una lectura más: así ya le ha llegado todo lo escrito.
+        let after = scr.read().await.unwrap();
+        assert!(!after.contains("esc to cancel"));
+        let k = keys(&c);
+        assert_eq!(k.len(), 3, "{k:?}");
+        assert_eq!(k[0], b"\x1b".to_vec());
+        assert_eq!(k[1], "\x1b[200~continúa\x1b[201~".as_bytes().to_vec());
+        assert_eq!(k[2], b"\r".to_vec());
+        // Sin la transcripción, el aviso en pantalla no basta.
+        let c = claude(|c| c.raw = Some(screen.clone()));
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(resume_after_limit(&mut scr, false).await, Ok(false));
+        assert!(keys(&c).is_empty());
+    }
+
     /// Lo pegado llega sin caracteres de control: ni el final del pegado (`ESC[201~`), que
     /// convertiría lo de detrás en teclas (shift+tab, Esc, ctrl+c), ni otros. Los saltos de línea
     /// y los tabuladores siguen.
@@ -5805,6 +5916,8 @@ pub(crate) mod fake {
         pub log: Vec<String>,
         /// Lo que ha llegado, trama a trama.
         pub keys: Vec<Vec<u8>>,
+        /// La pantalla fija (`raw`) que queda tras pulsar Esc.
+        pub raw_after_esc: Option<String>,
         /// Enter con el menú de `/model` abierto (lo guardaría para todas las sesiones).
         pub saved_default: bool,
         /// ←/→ con el menú abierto (el esfuerzo).
@@ -5902,6 +6015,7 @@ pub(crate) mod fake {
                 effort_changed: false,
                 shift_tab_in_menu: false,
                 models_as_labels: false,
+                raw_after_esc: None,
                 asks_switch: false,
                 switch: None,
                 switch_stuck: false,
@@ -6103,6 +6217,12 @@ pub(crate) mod fake {
 
         fn key(&mut self, k: &[u8]) {
             self.keys.push(k.to_vec());
+            if k == b"\x1b"
+                && let Some(next) = self.raw_after_esc.take()
+            {
+                self.raw = Some(next);
+                return;
+            }
             if let Some((prefix, n)) = self.menu_after
                 && k.starts_with(prefix)
             {

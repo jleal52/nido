@@ -565,17 +565,23 @@ fn is_limit(d: &Value) -> bool {
 
 /// La conversación se quedó parada por el límite de uso: lo último que hay en ella es ese aviso.
 pub fn stopped_by_limit(path: &Path) -> bool {
+    limit_stop(path).is_some()
+}
+
+/// Como [`stopped_by_limit`], diciendo cuándo se paró: la hora del aviso (ms desde 1970; 0 si la
+/// línea no la lleva).
+pub fn limit_stop(path: &Path) -> Option<u64> {
     const TAIL: u64 = 512 * 1024;
     let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
+        return None;
     };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).is_err() {
-        return false;
+        return None;
     }
     let mut buf = Vec::new();
     if f.read_to_end(&mut buf).is_err() {
-        return false;
+        return None;
     }
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines().rev() {
@@ -590,9 +596,17 @@ pub fn stopped_by_limit(path: &Path) -> bool {
         {
             continue;
         }
-        return is_limit(&d);
+        if !is_limit(&d) {
+            return None;
+        }
+        let at = d
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(crate::oauth::ts)
+            .map_or(0, |t| (t * 1000.0) as u64);
+        return Some(at);
     }
-    false
+    None
 }
 
 /// El modelo del último mensaje de Claude en la conversación principal (sin los de los subagentes,
@@ -1831,12 +1845,22 @@ mod tests {
             "message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit · resets Oct 19, 7am (Europe/Madrid)"}]}});
         std::fs::write(
             &path,
-            line(hit) + &line(serde_json::json!({"type":"system","subtype":"x"})),
+            line(hit.clone()) + &line(serde_json::json!({"type":"system","subtype":"x"})),
         )
         .unwrap();
         let c = read_chunk(&path, 0, None).unwrap();
         assert!(matches!(&c.items[0], ChatItem::Notice { status: Some(s), .. } if s == "limit"));
         assert!(stopped_by_limit(&path));
+        // Sin la hora en la línea, 0; con ella, la suya.
+        assert_eq!(limit_stop(&path), Some(0));
+        let mut dated = hit.clone();
+        dated["timestamp"] = "2026-12-04T10:00:01.500Z".into();
+        let dated_path = dir.path().join("d.jsonl");
+        std::fs::write(&dated_path, line(dated)).unwrap();
+        assert_eq!(
+            limit_stop(&dated_path),
+            Some(crate::oauth::ts("2026-12-04T10:00:01.500Z").unwrap() as u64 * 1000 + 500)
+        );
         // Al seguir la conversación, ya no.
         let mut f = std::fs::OpenOptions::new()
             .append(true)
