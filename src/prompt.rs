@@ -639,16 +639,18 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
         Kind::Permission
     } else if t.contains("Would you like to proceed") {
         Kind::Plan
-    } else if options.iter().any(|o| {
-        [
-            "limit to reset",
-            "continue automatically",
-            "limit reset",
-            "Upgrade your plan",
-        ]
-        .iter()
-        .any(|p| o.label.contains(p))
-    }) {
+    } else if t == LIMIT_TITLE
+        && options.iter().any(|o| {
+            [
+                "limit to reset",
+                "continue automatically",
+                "limit reset",
+                "Upgrade your plan",
+            ]
+            .iter()
+            .any(|p| o.label.contains(p))
+        })
+    {
         Kind::Limit
     } else {
         Kind::Menu
@@ -2110,9 +2112,30 @@ pub async fn send_suggestion<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr.keys(b"\r").await
 }
 
-/// Claude espera a que se renueve el límite para seguir solo («…Press esc to cancel the wait»).
+/// El título del menú que saca Claude al acabarse el límite de uso.
+const LIMIT_TITLE: &str = "What do you want to do?";
+
+/// Claude espera a que se renueve el límite para seguir solo («Claude Code will continue
+/// automatically at 5pm. … Press esc to cancel the wait.»). Solo abajo, en las últimas filas con
+/// algo (unidas y sin espacios: la frase no cabe en una fila): esas palabras citadas en la
+/// conversación no cuentan.
 pub fn waiting_for_limit(screen: &str) -> bool {
-    strip_sgr(screen).contains("esc to cancel the wait")
+    const ROWS: usize = 10;
+    let screen = strip_sgr(screen);
+    let mut rows: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(ROWS)
+        .collect();
+    rows.reverse();
+    let tail: String = rows
+        .concat()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    tail.contains("willcontinueautomaticallyat") && tail.contains("esctocancelthewait")
 }
 
 /// Claude se ha quedado parado por el límite de uso: su menú («What do you want to do?») o la
@@ -3577,10 +3600,19 @@ Compound command contains cd with write operation - manual approval required to 
             "Claude Code will continue automatically at 5pm. Keep this session open; it may still pause for permission prompts. Press esc to cancel the wait."
         ));
         assert!(limit_on_screen(s));
-        assert!(limit_on_screen("Press esc to cancel the wait."));
+        // La espera, partida en filas de 80 columnas, abajo.
+        let wait = "● Hecho.\n\n Claude Code will continue automatically at 5pm. Keep this session open; it\n may still pause for permission prompts. Press esc to cancel the wa\nit.\n\n";
+        assert!(limit_on_screen(wait));
+        // Solo una de las dos frases, o citadas más arriba en la conversación: no.
+        assert!(!limit_on_screen("Press esc to cancel the wait."));
+        let quoted = format!("{wait}{}", "● sigue\n".repeat(12));
+        assert!(!limit_on_screen(&quoted));
         assert!(!limit_on_screen(
             " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
         ));
+        // Las mismas opciones con otro título no son el menú del límite.
+        let other = s.replace("What do you want to do?", "Pick one");
+        assert_ne!(parse(&other).map(|m| m.kind), Some(Kind::Limit));
     }
 
     #[test]
