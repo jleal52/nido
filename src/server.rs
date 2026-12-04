@@ -2937,10 +2937,13 @@ fn spawn_background(state: Arc<AppState>) {
             let sessions = state.views.borrow().sessions.clone();
             let mut seen = std::collections::HashMap::new();
             let mut limited_now = std::collections::HashSet::new();
+            // Las que se han intentado mirar y no se ha podido.
+            let mut unread = std::collections::HashSet::new();
             for s in sessions {
                 if !s.alive || !s.claude.as_ref().is_some_and(|c| c.running) {
                     continue;
                 }
+                unread.insert(s.id.clone());
                 let hello = Hello {
                     role: Role::Viewer,
                     cols: 80,
@@ -2958,11 +2961,17 @@ fn spawn_background(state: Arc<AppState>) {
                 if let Some(bg) = prompt::background(&text) {
                     seen.insert(s.id.clone(), background_json(&bg));
                 }
+                unread.remove(&s.id);
                 if s.claude.as_ref().is_some_and(|c| c.account.is_none())
                     && prompt::limit_on_screen(&text)
                 {
                     limited_now.insert(s.id.clone());
                 }
+            }
+            // Las que no se han podido mirar esta vez siguen como estaban (si no, al volver a
+            // verlas parecería un aviso nuevo).
+            if let Some(before) = &limited {
+                limited_now.extend(before.intersection(&unread).cloned());
             }
             // Un aviso del límite que no estaba: la cuenta por defecto se ha quedado sin uso.
             if limited
