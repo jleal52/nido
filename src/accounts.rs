@@ -507,6 +507,12 @@ impl Accounts {
         blocking(move || (live.read_identity(), live.read_oauth().ok().flatten())).await
     }
 
+    /// Quién es la cuenta de Claude ahora, sin leer sus credenciales.
+    async fn live_identity(&self) -> Option<Value> {
+        let live = self.live.clone();
+        blocking(move || live.read_identity()).await
+    }
+
     /// El número de la cuenta que usa Claude ahora (por usuario y organización).
     async fn active_number(&self) -> Option<u32> {
         let (identity, _) = self.live_now().await;
@@ -612,6 +618,12 @@ impl Accounts {
                 if relogin {
                     return false;
                 }
+                // Si entretanto ha pasado a ser la de Claude, no se renueva aquí (lo hace Claude).
+                let identity = self.live_identity().await;
+                if number_of(&inner.file.accounts, identity.as_ref()) == Some(number) {
+                    prime_later(&mut inner, number, Duration::from_secs(60));
+                    return false;
+                }
                 match self.fresh_token(&mut inner, number, false).await {
                     Ok(t) => t,
                     // Lo cuenta su medida.
@@ -639,7 +651,7 @@ impl Accounts {
                     // El token de acceso ya no vale aunque no haya caducado: renovarlo una vez,
                     // si entretanto no ha pasado a ser la de Claude (esa no se renueva).
                     retried = true;
-                    let (identity, _) = self.live_now().await;
+                    let identity = self.live_identity().await;
                     if number_of(&inner.file.accounts, identity.as_ref()) == Some(number) {
                         prime_later(&mut inner, number, PRIME_RETRY);
                         return false;
@@ -2887,6 +2899,16 @@ mod tests {
         .unwrap();
         assert!(acc.prime_with(2, false, Some(&claude)).await);
         assert_eq!(seen.lock().unwrap()[1].0["authorization"], "Bearer tok-2");
+        // Si entretanto ha pasado a ser la de Claude, ni se renueva ni se pide nada.
+        std::fs::write(
+            _dir.path().join(".claude.json"),
+            r#"{"oauthAccount": {"accountUuid": "u2"}}"#,
+        )
+        .unwrap();
+        acc.inner.lock().await.timing.prime_next.clear();
+        assert!(!acc.prime_with(2, false, Some(&claude)).await);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(acc.inner.lock().await.timing.prime_next[&2] > Instant::now());
     }
 
     #[tokio::test]
