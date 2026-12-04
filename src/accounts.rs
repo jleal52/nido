@@ -67,9 +67,13 @@ const NEAR_EVERY: Duration = Duration::from_secs(90);
 const NEAR_LATE_EVERY: Duration = Duration::from_secs(45);
 /// Lo más a menudo que se mide una cuenta (la API admite pocas peticiones por hora).
 const MEASURE_MIN: Duration = Duration::from_secs(30);
-/// Justo después de un cambio, una sesión parada por el límite lo estaba aún con la cuenta de
-/// antes: no dice nada de la nueva.
-const SEEN_GRACE: Duration = Duration::from_secs(60);
+/// Un aviso de límite de una sesión más viejo que esto no dice nada de ahora (ms).
+const NOTICE_MAX_AGE_MS: u64 = 2 * 60 * 1000;
+/// Un aviso de límite de hasta esto después de un cambio es aún de la cuenta de antes (una
+/// petición que ya había salido con ella), no de la nueva (ms).
+const SWITCH_SETTLE_MS: u64 = 10 * 1000;
+/// Antes de pasar a una cuenta cuya última medida es más vieja que esto, se mide (segundos).
+const STALE_S: f64 = 2.0 * 600.0;
 /// Una cuenta que se quedó sin uso (lo vio una sesión) no se vuelve a elegir hasta su próximo
 /// reinicio, como mucho esto; sin reinicio conocido, [`EXHAUSTED_UNKNOWN_S`].
 const EXHAUSTED_MAX_S: f64 = 5.0 * 3600.0;
@@ -254,11 +258,16 @@ struct Timing {
     samples: HashMap<u32, Vec<(f64, f64)>>,
     /// Cuándo pidió Anthropic esperar por última vez con cada cuenta (ver [`AFTER_429_FLOOR`]).
     last_429: HashMap<u32, Instant>,
-    /// Una sesión se ha quedado parada por el límite: la activa está agotada (lo mira la
-    /// siguiente pasada).
-    limit_seen: bool,
-    /// Cuándo se cambió de cuenta por última vez (a mano o solo).
+    /// Una sesión se ha quedado parada por el límite (la hora del aviso, ms): la activa está
+    /// agotada (lo mira la siguiente pasada).
+    limit_seen: Option<u64>,
+    /// Cuándo se cambió de cuenta por última vez (a mano o solo), como `Instant` y en ms desde
+    /// 1970 (para compararlo con la hora de los avisos).
     switched_at: Option<Instant>,
+    switched_ms: Option<u64>,
+    /// El cambio (`switched_ms`) tras el que ya se retomaron las sesiones por un aviso de la
+    /// cuenta de antes: una vez por cambio.
+    resumed_for: Option<u64>,
     /// Cuentas que se quedaron sin uso según una sesión, hasta cuándo (segundos desde 1970).
     exhausted: HashMap<u32, f64>,
     /// El último cambio automático, para enseñarlo.
@@ -364,28 +373,37 @@ impl Accounts {
         &self.auto_switched
     }
 
-    /// Una sesión de Claude con la cuenta por defecto se ha quedado parada por el límite de uso.
-    /// Con el cambio automático encendido, la activa se da por agotada (sin esperar a medirla) y
-    /// se pasa a la siguiente. Justo después de un cambio, el aviso es aún de la cuenta de antes:
-    /// solo se retoman las sesiones paradas (`auto_switched`).
-    pub async fn limit_seen(&self) {
+    /// Una sesión de Claude con la cuenta por defecto se ha quedado parada por el límite de uso
+    /// (`at`: la hora del aviso en su transcripción, ms). Ver [`Self::note_limit`].
+    pub async fn limit_seen(&self, at: u64) {
         if disabled() {
             return;
         }
+        self.note_limit(at, oauth::now_ms()).await;
+    }
+
+    /// Con el cambio automático encendido, un aviso de límite reciente (de menos de
+    /// [`NOTICE_MAX_AGE_MS`]; sin hora no se sabe) da la activa por agotada, sin esperar a medirla,
+    /// y se pasa a la siguiente. Si es de antes del último cambio (o de los
+    /// [`SWITCH_SETTLE_MS`] siguientes), es de la cuenta de antes: solo se retoman las sesiones
+    /// paradas (`auto_switched`), una vez por cambio.
+    async fn note_limit(&self, at: u64, now: u64) {
         let mut inner = self.inner.lock().await;
-        if !inner.file.auto_switch {
+        if !inner.file.auto_switch || at == 0 || now.saturating_sub(at) > NOTICE_MAX_AGE_MS {
             return;
         }
-        if inner
-            .timing
-            .switched_at
-            .is_some_and(|t| t.elapsed() < SEEN_GRACE)
+        if let Some(sw) = inner.timing.switched_ms
+            && at <= sw + SWITCH_SETTLE_MS
         {
+            if inner.timing.resumed_for == Some(sw) {
+                return;
+            }
+            inner.timing.resumed_for = Some(sw);
             drop(inner);
             self.auto_switched.notify_one();
             return;
         }
-        inner.timing.limit_seen = true;
+        inner.timing.limit_seen = Some(at);
         drop(inner);
         self.kick.notify_one();
     }
@@ -416,7 +434,7 @@ impl Accounts {
             inner.file.auto_switch = on;
             inner.timing.auto_skip.clear();
             inner.timing.auto_stuck = false;
-            inner.timing.limit_seen = false;
+            inner.timing.limit_seen = None;
             inner.timing.exhausted.clear();
             // Apagarlo y encenderlo vuelve a probar el arranque de la ventana de 5 h.
             inner.file.prime_unsupported = false;
@@ -701,18 +719,27 @@ impl Accounts {
     }
 
     /// El cambio automático (ver [`auto_decision`]): pasa de cuenta si hace falta. Devuelve si
-    /// ha cambiado.
+    /// ha cambiado. Antes de pasar a una cuenta sin medida reciente (de hace más de [`STALE_S`]),
+    /// la mide (una vez por pasada; si Anthropic pidió esperar con ella, con lo que se sabe).
     async fn auto(&self, active: Option<u32>) -> bool {
-        let (from, to, why) = {
+        let mut measured: Vec<u32> = Vec::new();
+        let (from, to, why, seen_at) = loop {
             let mut inner = self.inner.lock().await;
-            let seen = std::mem::take(&mut inner.timing.limit_seen);
             if !inner.file.auto_switch {
+                inner.timing.limit_seen = None;
                 return false;
             }
+            // Sin saber cuál es la activa, el aviso espera a la pasada siguiente (si sigue
+            // siendo reciente).
             let Some(cur) = active else {
                 return false;
             };
-            let now = now_s() as f64;
+            let now_ms = oauth::now_ms();
+            let seen_at = inner
+                .timing
+                .limit_seen
+                .filter(|t| now_ms.saturating_sub(*t) <= NOTICE_MAX_AGE_MS);
+            let now = (now_ms / 1000) as f64;
             let at = Instant::now();
             inner.timing.auto_skip.retain(|_, until| *until > at);
             inner.timing.exhausted.retain(|_, until| *until > now);
@@ -727,14 +754,34 @@ impl Accounts {
                     .next
                     .get(&cur)
                     .map_or(Duration::ZERO, |t| t.saturating_duration_since(at)),
-                seen,
+                seen: seen_at.is_some(),
                 may_expire: inner
                     .timing
                     .switched_at
                     .is_none_or(|t| at.duration_since(t) >= EXPIRING_EVERY),
                 now,
             };
-            match auto_decision(&input) {
+            let decision = auto_decision(&input);
+            if let Decision::Switch { to, .. } = decision
+                && !measured.contains(&to)
+            {
+                let stale = inner
+                    .file
+                    .accounts
+                    .iter()
+                    .find(|a| a.number == to)
+                    .is_some_and(|a| a.usage_at.is_none_or(|t| now - t as f64 > STALE_S));
+                let waiting = inner.timing.backoff.contains_key(&to)
+                    && inner.timing.next.get(&to).is_some_and(|t| *t > at);
+                if stale && !waiting {
+                    measured.push(to);
+                    drop(inner);
+                    self.measure(to, false, None).await;
+                    continue;
+                }
+            }
+            inner.timing.limit_seen = None;
+            match decision {
                 Decision::Stay => {
                     inner.timing.auto_stuck = false;
                     return false;
@@ -757,7 +804,7 @@ impl Accounts {
                 }
                 Decision::Switch { to, why } => {
                     inner.timing.auto_stuck = false;
-                    (cur, to, why)
+                    break (cur, to, why, seen_at);
                 }
             }
         };
@@ -785,27 +832,8 @@ impl Accounts {
                 }
                 {
                     let mut inner = self.inner.lock().await;
-                    let now = now_s();
-                    if why == Why::Seen {
-                        // Su medida guardada puede decir que aún le queda: que no se vuelva a
-                        // elegir hasta que se reinicie.
-                        let until = inner
-                            .file
-                            .accounts
-                            .iter()
-                            .find(|a| a.number == from)
-                            .and_then(|a| a.usage.as_ref())
-                            .map_or(now as f64 + EXHAUSTED_UNKNOWN_S, |u| {
-                                exhausted_until(u, now as f64)
-                            });
-                        inner.timing.exhausted.insert(from, until);
-                    }
-                    inner.timing.last_auto = Some(AutoSwitch {
-                        at: now,
-                        from,
-                        to,
-                        reason: why.name(),
-                    });
+                    let Inner { file, timing } = &mut *inner;
+                    after_switch(timing, &file.accounts, from, to, why, now_s());
                 }
                 self.redraw(Some(to)).await;
                 self.auto_switched.notify_one();
@@ -822,7 +850,7 @@ impl Accounts {
                 // El aviso de una sesión parada no se repite: que la pasada siguiente pruebe
                 // con otra cuenta.
                 if why == Why::Seen {
-                    inner.timing.limit_seen = true;
+                    inner.timing.limit_seen = seen_at;
                     drop(inner);
                     self.kick.notify_one();
                 }
@@ -1243,6 +1271,7 @@ impl Accounts {
             inner.timing.samples.remove(&f.number);
         }
         inner.timing.switched_at = Some(Instant::now());
+        inner.timing.switched_ms = Some(oauth::now_ms());
         self.save(&inner);
         drop(inner);
         // La vista ya con la nueva activa (la web la pide en cuanto contesta esto).
@@ -1705,6 +1734,29 @@ fn exhausted_until(u: &Usage, now: f64) -> f64 {
         .filter(|r| *r > now)
         .reduce(f64::min)
         .map_or(now + EXHAUSTED_UNKNOWN_S, |r| r.min(now + EXHAUSTED_MAX_S))
+}
+
+/// Lo que se apunta tras un cambio automático de `from` a `to` (en `now`, segundos): el aviso
+/// de límite ya está atendido; si fue por él, `from` no se vuelve a elegir hasta que se reinicie
+/// (su medida guardada puede decir que aún le queda); y el cambio, para enseñarlo.
+fn after_switch(t: &mut Timing, accounts: &[Saved], from: u32, to: u32, why: Why, now: u64) {
+    t.limit_seen = None;
+    if why == Why::Seen {
+        let until = accounts
+            .iter()
+            .find(|a| a.number == from)
+            .and_then(|a| a.usage.as_ref())
+            .map_or(now as f64 + EXHAUSTED_UNKNOWN_S, |u| {
+                exhausted_until(u, now as f64)
+            });
+        t.exhausted.insert(from, until);
+    }
+    t.last_auto = Some(AutoSwitch {
+        at: now,
+        from,
+        to,
+        reason: why.name(),
+    });
 }
 
 /// Lo que mira el cambio automático (ver [`auto_decision`]).
@@ -2269,6 +2321,146 @@ mod tests {
                 why: Why::Seen
             }
         );
+    }
+
+    /// Unas cuentas en un directorio de prueba (sin tocar las de verdad).
+    fn temp_accounts() -> (tempfile::TempDir, Arc<Accounts>) {
+        let dir = tempfile::tempdir().unwrap();
+        let acc = Accounts::new(dir.path(), &dir.path().join("data"));
+        (dir, acc)
+    }
+
+    async fn notified(n: &Notify) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), n.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_limit_notice_counts_only_if_recent_and_from_the_current_account() {
+        let (_dir, acc) = temp_accounts();
+        let now = 1_800_000_000_000u64;
+        let seen = || async { acc.inner.lock().await.timing.limit_seen };
+        // Sin cambio automático, nada.
+        acc.note_limit(now - 1000, now).await;
+        assert_eq!(seen().await, None);
+        acc.inner.lock().await.file.auto_switch = true;
+        // Sin hora, o de hace más de 2 min: no dice nada de ahora.
+        acc.note_limit(0, now).await;
+        acc.note_limit(now - NOTICE_MAX_AGE_MS - 1, now).await;
+        assert_eq!(seen().await, None);
+        // Reciente: la activa está agotada, y la pasada se despierta.
+        acc.note_limit(now - 1000, now).await;
+        assert_eq!(seen().await, Some(now - 1000));
+        assert!(notified(&acc.kick).await);
+        // Tras un cambio, un aviso de antes es de la cuenta de antes: solo se retoman las
+        // sesiones, una vez por cambio.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.switched_ms = Some(now - 30_000);
+        }
+        acc.note_limit(now - 40_000, now).await;
+        assert_eq!(seen().await, None);
+        assert!(notified(acc.auto_switched()).await);
+        // También los de justo después (una petición que ya había salido): sin repetir.
+        acc.note_limit(now - 30_000 + SWITCH_SETTLE_MS, now).await;
+        assert_eq!(seen().await, None);
+        assert!(!notified(acc.auto_switched()).await);
+        // Uno posterior es de la cuenta nueva.
+        acc.note_limit(now - 10_000, now).await;
+        assert_eq!(seen().await, Some(now - 10_000));
+        // Otro cambio: se puede retomar otra vez.
+        acc.inner.lock().await.timing.switched_ms = Some(now - 5_000);
+        acc.note_limit(now - 6_000, now).await;
+        assert!(notified(acc.auto_switched()).await);
+    }
+
+    #[test]
+    fn after_a_switch_by_a_limit_notice_the_old_account_waits() {
+        let now = 1_800_000_000u64; // 2027-01-15T08:00:00Z
+        let mut a1 = acc(1, 50.0, 50.0, "2027-01-20T00:00:00Z");
+        a1.usage
+            .as_mut()
+            .unwrap()
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at = Some("2027-01-15T10:00:00Z".into());
+        let list = vec![a1, acc(2, 0.0, 0.0, "2027-01-20T00:00:00Z")];
+        let mut t = Timing {
+            limit_seen: Some(1),
+            ..Default::default()
+        };
+        after_switch(&mut t, &list, 1, 2, Why::Seen, now);
+        assert_eq!(t.limit_seen, None);
+        assert_eq!(t.exhausted.get(&1), Some(&(now as f64 + 7200.0)));
+        let last = t.last_auto.clone().unwrap();
+        assert_eq!((last.from, last.to, last.reason), (1, 2, "seen"));
+        // Por llegar al límite no se marca: su medida ya lo dice.
+        let mut t = Timing::default();
+        after_switch(&mut t, &list, 1, 2, Why::Limit { pct: 99.0 }, now);
+        assert!(t.exhausted.is_empty());
+        assert_eq!(t.last_auto.unwrap().reason, "limit");
+    }
+
+    /// `auto()` de verdad, con el Claude de un directorio de prueba. No en macOS: allí la
+    /// credencial de Claude está en el llavero del usuario, y cambiar de cuenta la escribiría.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn auto_switches_after_a_session_stops_by_the_limit() {
+        let (dir, acc) = temp_accounts();
+        let home = dir.path();
+        let now = now_s();
+        let resets = crate::oauth::iso((now + 3 * 86400) as f64);
+        let identity = |n: u32| serde_json::json!({"accountUuid": format!("u{n}"), "emailAddress": format!("c{n}@example.com")});
+        let far = oauth::now_ms() + 86_400_000;
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            serde_json::json!({"claudeAiOauth": {"accessToken": "a1", "refreshToken": "r1", "expiresAt": far}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({"oauthAccount": identity(1)}).to_string(),
+        )
+        .unwrap();
+        acc.save_creds(
+            2,
+            &serde_json::json!({"accessToken": "a2", "refreshToken": "r2", "expiresAt": far}),
+        )
+        .unwrap();
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            for n in [1, 2] {
+                let mut a = self::acc(n, 30.0, 30.0, &resets);
+                a.identity = identity(n);
+                a.usage_at = Some(now);
+                inner.file.accounts.push(a);
+            }
+        }
+        // La 1 va al 30 %, pero una sesión se ha parado por su límite.
+        acc.note_limit(oauth::now_ms() - 1000, oauth::now_ms())
+            .await;
+        assert!(acc.auto(Some(1)).await);
+        assert_eq!(acc.active_number().await, Some(2));
+        let claude: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".claude/.credentials.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude["claudeAiOauth"]["accessToken"], "a2");
+        assert_eq!(acc.load_creds(1).unwrap()["accessToken"], "a1");
+        {
+            let inner = acc.inner.lock().await;
+            assert_eq!(inner.timing.limit_seen, None);
+            assert!(inner.timing.exhausted.contains_key(&1));
+            assert_eq!(inner.timing.last_auto.as_ref().unwrap().reason, "seen");
+        }
+        assert!(notified(acc.auto_switched()).await);
+        assert_eq!(acc.view().last_auto.unwrap().to, 2);
+        // Ya atendido: la pasada siguiente no cambia otra vez.
+        assert!(!acc.auto(Some(2)).await);
     }
 
     #[test]

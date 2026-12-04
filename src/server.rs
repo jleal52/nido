@@ -926,7 +926,10 @@ impl AppState {
                 // las cuentas (con el cambio automático, pasa ya a otra). Solo al parar: así no
                 // cuentan las que ya estaban paradas, ni las que siguen con el aviso tras un
                 // cambio.
-                if let Some(l) = link.as_ref().filter(|l| l.account.is_none()) {
+                if let Some(l) = link
+                    .as_ref()
+                    .filter(|l| default_account(l, &self.paths.home))
+                {
                     limit_checks.push(l.clone());
                 }
                 finished = now_ms();
@@ -1008,23 +1011,7 @@ impl AppState {
         if !limit_checks.is_empty() && self.accounts.view().auto_switch {
             let accounts = self.accounts.clone();
             let home = self.paths.home.clone();
-            tokio::spawn(async move {
-                let limited = tokio::task::spawn_blocking(move || {
-                    limit_checks.iter().any(|l| {
-                        let config = l
-                            .config_dir
-                            .clone()
-                            .unwrap_or_else(|| claude::default_config_dir(&home));
-                        crate::transcript::find(&config, &l.session_id)
-                            .is_some_and(|p| crate::transcript::stopped_by_limit(&p))
-                    })
-                })
-                .await
-                .unwrap_or(false);
-                if limited {
-                    accounts.limit_seen().await;
-                }
-            });
+            tokio::spawn(report_limit(accounts, home, limit_checks));
         }
         self.adopt_daemons(alive_ids);
         self.refresh_models(targets).await;
@@ -2922,6 +2909,40 @@ pub fn background_json(bg: &prompt::Background) -> serde_json::Value {
     serde_json::json!({ "agents": agents, "shells": bg.shells, "since": oldest.map(since) })
 }
 
+/// La sesión va con la cuenta de Claude que cambia nido: sin perfil propio (`account`) y con la
+/// configuración de siempre (`~/.claude`).
+fn default_account(link: &ClaudeLink, home: &std::path::Path) -> bool {
+    link.account.is_none()
+        && link
+            .config_dir
+            .as_ref()
+            .is_none_or(|d| *d == claude::default_config_dir(home))
+}
+
+/// Si alguna de estas sesiones (con la cuenta por defecto) está parada por el límite según su
+/// transcripción, se lo dice a las cuentas con la hora del aviso más reciente.
+async fn report_limit(accounts: Arc<accounts::Accounts>, home: PathBuf, links: Vec<ClaudeLink>) {
+    let at = tokio::task::spawn_blocking(move || {
+        links
+            .iter()
+            .filter_map(|l| {
+                let config = l
+                    .config_dir
+                    .clone()
+                    .unwrap_or_else(|| claude::default_config_dir(&home));
+                crate::transcript::find(&config, &l.session_id)
+                    .and_then(|p| crate::transcript::limit_stop(&p))
+            })
+            .max()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(at) = at {
+        accounts.limit_seen(at).await;
+    }
+}
+
 /// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
 /// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
 /// el límite de uso (ver `Accounts::limit_seen`).
@@ -2973,14 +2994,32 @@ fn spawn_background(state: Arc<AppState>) {
             if let Some(before) = &limited {
                 limited_now.extend(before.intersection(&unread).cloned());
             }
-            // Un aviso del límite que no estaba: la cuenta por defecto se ha quedado sin uso.
-            if limited
-                .as_ref()
-                .is_some_and(|before| limited_now.iter().any(|id| !before.contains(id)))
-            {
-                // Sin esperar aquí al cerrojo de las cuentas (una medida en curso lo tiene).
-                let st = state.clone();
-                tokio::spawn(async move { st.accounts.limit_seen().await });
+            // Un aviso del límite que no estaba: si su transcripción lo confirma (la pantalla
+            // sola puede engañar), la cuenta por defecto se ha quedado sin uso.
+            let new: Vec<String> = match &limited {
+                Some(before) => limited_now
+                    .iter()
+                    .filter(|id| !before.contains(*id))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            if !new.is_empty() && state.accounts.view().auto_switch {
+                let links: Vec<ClaudeLink> = {
+                    let reg = state.registry.lock().await;
+                    new.iter()
+                        .filter_map(|id| reg.get(id).and_then(|x| x.claude.clone()))
+                        .filter(|l| default_account(l, &state.paths.home))
+                        .collect()
+                };
+                if !links.is_empty() {
+                    // Sin esperar aquí al cerrojo de las cuentas (una medida en curso lo tiene).
+                    tokio::spawn(report_limit(
+                        state.accounts.clone(),
+                        state.paths.home.clone(),
+                        links,
+                    ));
+                }
             }
             limited = Some(limited_now);
             let changed = {
