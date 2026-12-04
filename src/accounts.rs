@@ -62,6 +62,12 @@ const SEEN_GRACE: Duration = Duration::from_secs(60);
 /// reinicio, como mucho esto; sin reinicio conocido, [`EXHAUSTED_UNKNOWN_S`].
 const EXHAUSTED_MAX_S: f64 = 5.0 * 3600.0;
 const EXHAUSTED_UNKNOWN_S: f64 = 3600.0;
+/// Otra cuenta que reinicia su semana antes de esto y aún tiene al menos [`LEFT_MIN`] por gastar
+/// lo perdería: se pasa a ella por adelantado (ver [`auto_decision`]).
+const EXPIRING_S: f64 = 24.0 * 3600.0;
+const LEFT_MIN: f64 = 20.0;
+/// Un cambio por adelantado como mucho cada esto (desde el último cambio, a mano o solo).
+const EXPIRING_EVERY: Duration = Duration::from_secs(30 * 60);
 
 fn now_s() -> u64 {
     oauth::now_ms() / 1000
@@ -493,6 +499,10 @@ impl Accounts {
                     .get(&cur)
                     .map_or(Duration::ZERO, |t| t.saturating_duration_since(at)),
                 seen,
+                may_expire: inner
+                    .timing
+                    .switched_at
+                    .is_none_or(|t| at.duration_since(t) >= EXPIRING_EVERY),
                 now,
             };
             match auto_decision(&input) {
@@ -509,6 +519,8 @@ impl Accounts {
                             Why::Limit { pct } | Why::Ahead { pct, .. } => eprintln!(
                                 "nido: la cuenta {cur} va al {pct:.0} % y no queda ninguna otra a la que pasar"
                             ),
+                            // No se da: sin cuenta que caduque, no hay cambio.
+                            Why::Expiring { .. } => {}
                         }
                         inner.timing.auto_stuck = true;
                     }
@@ -535,6 +547,11 @@ impl Accounts {
                     Why::Seen => eprintln!(
                         "nido: una sesión se ha quedado parada por el límite de la cuenta {from}: \
                          cambio automático a la {to}"
+                    ),
+                    Why::Expiring { resets_at, left } => eprintln!(
+                        "nido: cambio a la cuenta {to}, que reinicia su semana a las {}, con un \
+                         {left:.0} % sin gastar",
+                        clock(resets_at)
                     ),
                 }
                 {
@@ -1370,6 +1387,8 @@ struct AutoInput<'a> {
     next: Duration,
     /// Una sesión se ha quedado parada por el límite con la activa.
     seen: bool,
+    /// Se puede cambiar por adelantado a una cuenta que caduca (ver [`EXPIRING_EVERY`]).
+    may_expire: bool,
     /// Ahora (segundos desde 1970).
     now: f64,
 }
@@ -1382,6 +1401,8 @@ enum Why {
     Ahead { pct: f64, secs: f64 },
     /// Una sesión se ha quedado parada por el límite.
     Seen,
+    /// Otra cuenta reinicia su semana en `resets_at` con un `left` % sin gastar.
+    Expiring { resets_at: f64, left: f64 },
 }
 
 impl Why {
@@ -1390,6 +1411,7 @@ impl Why {
             Why::Limit { .. } => "limit",
             Why::Ahead { .. } => "ahead",
             Why::Seen => "seen",
+            Why::Expiring { .. } => "expiring",
         }
     }
 }
@@ -1407,7 +1429,10 @@ enum Decision {
 
 /// El cambio automático: pasa de la activa a otra ([`next_account`]) si una sesión se ha
 /// quedado parada por el límite, si (con un dato reciente) ha llegado al [`AUTO_PCT`] o si, a su
-/// ritmo, pasaría del 100 % antes de la próxima medida.
+/// ritmo, pasaría del 100 % antes de la próxima medida. Si no, y si `may_expire`, pasa por
+/// adelantado a otra que reinicia su semana en menos de [`EXPIRING_S`], antes que la activa, con
+/// al menos un [`LEFT_MIN`] sin gastar y uso libre ahora (lo que no gaste se pierde): la que
+/// antes reinicia, y si empatan, la de menor número.
 fn auto_decision(i: &AutoInput) -> Decision {
     let Some(cur) = i.accounts.iter().find(|a| a.number == i.active) else {
         return Decision::Stay;
@@ -1434,19 +1459,64 @@ fn auto_decision(i: &AutoInput) -> Decision {
             })
         })
     };
-    let Some(why) = why else {
-        return Decision::Stay;
-    };
-    match next_account(i.accounts, cur.number, i.skip, i.now) {
-        Some(to) => Decision::Switch { to, why },
-        None => Decision::Stuck(why),
+    if let Some(why) = why {
+        return match next_account(i.accounts, cur.number, i.skip, i.now) {
+            Some(to) => Decision::Switch { to, why },
+            None => Decision::Stuck(why),
+        };
     }
+    if !i.may_expire {
+        return Decision::Stay;
+    }
+    let cur_reset = week_reset(cur, i.now);
+    i.accounts
+        .iter()
+        .filter(|c| c.number != cur.number && !c.relogin && !i.skip.contains(&c.number))
+        .filter(|c| {
+            c.usage_at
+                .is_some_and(|t| i.now - t as f64 <= FRESH_S as f64)
+        })
+        .filter_map(|c| {
+            let u = c.usage.as_ref()?;
+            let r = week_reset(c, i.now)?;
+            if r - i.now >= EXPIRING_S || cur_reset.is_some_and(|cr| r >= cr) {
+                return None;
+            }
+            let left = 100.0 - live_pct(u.seven_day.as_ref()?, i.now)?;
+            let free = spent(u, i.now).is_none_or(|p| p < AUTO_PCT);
+            (left >= LEFT_MIN && free).then_some((c.number, r, left))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+        .map_or(Decision::Stay, |(to, resets_at, left)| Decision::Switch {
+            to,
+            why: Why::Expiring { resets_at, left },
+        })
 }
 
-/// A qué cuenta pasa el cambio automático desde `from`: la siguiente por número (dando la
-/// vuelta) que tenga sesión guardada válida, no esté en `skip` y no vaya ya al [`AUTO_PCT`].
+/// Cuándo reinicia su semana una cuenta (si se sabe y no ha pasado ya).
+fn week_reset(a: &Saved, now: f64) -> Option<f64> {
+    a.usage
+        .as_ref()?
+        .seven_day
+        .as_ref()?
+        .resets_at
+        .as_deref()
+        .and_then(oauth::ts)
+        .filter(|r| *r > now)
+}
+
+/// «HH:MM», en la hora de este equipo.
+fn clock(secs: f64) -> String {
+    crate::sys::local_time((secs.max(0.0) * 1000.0) as u64)
+        .map_or_else(String::new, |t| format!("{:02}:{:02}", t.hour, t.min))
+}
+
+/// A qué cuenta pasa el cambio automático desde `from`: de las que tienen sesión guardada válida,
+/// no están en `skip` y no van ya al [`AUTO_PCT`], la que antes reinicia su semana (lo que no
+/// gaste de ella es lo primero que se pierde); sin ese dato, al final. Si empatan, la de menor
+/// número.
 fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option<u32> {
-    let mut ok: Vec<u32> = accounts
+    accounts
         .iter()
         .filter(|a| a.number != from && !a.relogin && !skip.contains(&a.number))
         .filter(|a| {
@@ -1455,13 +1525,16 @@ fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option
                 .and_then(|u| spent(u, now))
                 .is_none_or(|p| p < AUTO_PCT)
         })
+        .min_by(|a, b| {
+            let order = match (week_reset(a, now), week_reset(b, now)) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            order.then(a.number.cmp(&b.number))
+        })
         .map(|a| a.number)
-        .collect();
-    ok.sort_unstable();
-    ok.iter()
-        .find(|n| **n > from)
-        .or_else(|| ok.first())
-        .copied()
 }
 
 fn set_relogin(inner: &mut Inner, number: u32, v: bool) {
@@ -1739,6 +1812,7 @@ mod tests {
             rate: None,
             next: Duration::from_secs(45),
             seen: false,
+            may_expire: false,
             now,
         }
     }
@@ -1850,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn next_account_goes_round_and_skips_spent_ones() {
+    fn next_account_skips_spent_ones_and_breaks_ties_by_number() {
         let now = 1_800_000_000.0;
         let r = "2027-01-16T00:00:00Z";
         let mut list = vec![
@@ -1861,7 +1935,7 @@ mod tests {
         ];
         assert_eq!(next_account(&list, 1, &[], now), Some(3), "la 2 va agotada");
         assert_eq!(next_account(&list, 3, &[], now), Some(5));
-        assert_eq!(next_account(&list, 5, &[], now), Some(3), "da la vuelta");
+        assert_eq!(next_account(&list, 5, &[], now), Some(3));
         assert_eq!(
             next_account(&list, 1, &[3], now),
             Some(5),
@@ -1876,6 +1950,116 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(next_account(&list, 3, &[], now), Some(9));
+    }
+
+    #[test]
+    fn next_account_spends_first_the_week_that_resets_soonest() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let list = vec![
+            acc(1, 99.0, 50.0, "2027-01-16T00:00:00Z"),
+            acc(2, 10.0, 10.0, "2027-01-20T00:00:00Z"),
+            acc(3, 10.0, 10.0, "2027-01-17T00:00:00Z"),
+            // Su semana ya se reinició: no se sabe cuándo será la próxima, al final.
+            acc(4, 10.0, 10.0, "2027-01-01T00:00:00Z"),
+            Saved {
+                number: 5,
+                uuid: "u5".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(next_account(&list, 1, &[], now), Some(3));
+        assert_eq!(next_account(&list, 1, &[3], now), Some(2));
+        assert_eq!(
+            next_account(&list, 1, &[2, 3], now),
+            Some(4),
+            "sin dato, por número"
+        );
+        assert_eq!(next_account(&list, 3, &[], now), Some(2), "la 1 va agotada");
+    }
+
+    #[test]
+    fn auto_moves_early_to_an_account_whose_week_is_about_to_reset() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let soon = "2027-01-15T20:00:00Z"; // dentro de 12 h
+        let mut list = vec![
+            acc(1, 30.0, 40.0, "2027-01-19T00:00:00Z"),
+            acc(2, 10.0, 70.0, soon),
+            acc(3, 5.0, 10.0, "2027-01-18T00:00:00Z"),
+        ];
+        for a in &mut list {
+            a.usage_at = Some(now as u64 - 10);
+        }
+        let ok = AutoInput {
+            may_expire: true,
+            ..input(&list, now)
+        };
+        let resets = crate::oauth::ts(soon).unwrap();
+        assert!(matches!(
+            auto_decision(&ok),
+            Decision::Switch { to: 2, why: Why::Expiring { resets_at, left } }
+                if resets_at == resets && (left - 30.0).abs() < 1e-9
+        ));
+        // Como mucho uno cada 30 min.
+        assert_eq!(auto_decision(&input(&list, now)), Decision::Stay);
+        // Con menos de un 20 % sin gastar, no compensa.
+        let mut few = list.clone();
+        few[1] = acc(2, 10.0, 85.0, soon);
+        few[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&few, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Sin la ventana de 5 h libre, tampoco.
+        let mut busy = list.clone();
+        busy[1] = acc(2, 99.5, 70.0, soon);
+        busy[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&busy, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Si la activa reinicia antes, se queda en ella.
+        let mut first = list.clone();
+        first[0] = acc(1, 30.0, 40.0, "2027-01-15T12:00:00Z");
+        first[0].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&first, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // A más de 24 h, tampoco.
+        let mut later = list.clone();
+        later[1] = acc(2, 10.0, 70.0, "2027-01-16T09:00:00Z");
+        later[1].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&later, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // Con un dato viejo de la otra, no se fía.
+        let mut stale = list.clone();
+        stale[1].usage_at = Some(now as u64 - FRESH_S - 1);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&stale, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        // El límite de la activa manda: cambio normal, a la que antes reinicia.
+        let mut full = list.clone();
+        full[0] = acc(1, 99.0, 40.0, "2027-01-19T00:00:00Z");
+        full[0].usage_at = Some(now as u64 - 10);
+        let i = AutoInput {
+            may_expire: true,
+            ..input(&full, now)
+        };
+        assert_eq!(
+            auto_decision(&i),
+            Decision::Switch {
+                to: 2,
+                why: Why::Limit { pct: 99.0 }
+            }
+        );
     }
 
     #[test]
