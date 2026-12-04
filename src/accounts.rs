@@ -40,6 +40,11 @@ const AFTER_429: Duration = Duration::from_secs(360);
 const AFTER_429_MAX: Duration = Duration::from_secs(1800);
 /// Una pasada (medir lo que toque y decidir) al menos cada esto.
 const PASS_EVERY: Duration = Duration::from_secs(30);
+/// Durante [`AFTER_429_FOR`] tras el último «demasiadas peticiones» de una cuenta, no se mide
+/// más a menudo que esto aunque la medida siguiente salga bien (si no, cerca del límite se
+/// volvería a preguntar cada 30 s y a por otro 429).
+const AFTER_429_FLOOR: Duration = Duration::from_secs(90);
+const AFTER_429_FOR: Duration = Duration::from_secs(3600);
 /// Tras otro error (red…).
 const AFTER_ERROR: Duration = Duration::from_secs(120);
 /// Un dato más viejo que esto se enseña como «último bueno», no como el de ahora.
@@ -247,6 +252,8 @@ struct Timing {
     /// Las dos últimas medidas de cada cuenta (cuándo, en segundos, y lo más gastado), para
     /// saber a qué ritmo gasta.
     samples: HashMap<u32, Vec<(f64, f64)>>,
+    /// Cuándo pidió Anthropic esperar por última vez con cada cuenta (ver [`AFTER_429_FLOOR`]).
+    last_429: HashMap<u32, Instant>,
     /// Una sesión se ha quedado parada por el límite: la activa está agotada (lo mira la
     /// siguiente pasada).
     limit_seen: bool,
@@ -709,13 +716,7 @@ impl Accounts {
             let at = Instant::now();
             inner.timing.auto_skip.retain(|_, until| *until > at);
             inner.timing.exhausted.retain(|_, until| *until > now);
-            let skip: Vec<u32> = inner
-                .timing
-                .auto_skip
-                .keys()
-                .chain(inner.timing.exhausted.keys())
-                .copied()
-                .collect();
+            let skip = skip_list(&inner.timing, now, at);
             let input = AutoInput {
                 accounts: &inner.file.accounts,
                 active: cur,
@@ -844,7 +845,7 @@ impl Accounts {
         };
         // Si se reinició nido, no volver a preguntar lo que ya se sabe.
         if let (false, Some(at)) = (inner.timing.next.contains_key(&number), acc.usage_at) {
-            let every = every_for(&inner, number, active, now_s() as f64);
+            let every = every_for(&inner, number, active, now_s() as f64, Instant::now());
             let age = Duration::from_secs(now_s().saturating_sub(at));
             if age < every {
                 inner
@@ -911,7 +912,7 @@ impl Accounts {
                     if let Some(pct) = pct {
                         add_sample(&mut inner.timing, number, at as f64, pct);
                     }
-                    let every = every_for(&inner, number, active, at as f64);
+                    let every = every_for(&inner, number, active, at as f64, Instant::now());
                     inner.timing.next.insert(number, Instant::now() + every);
                     self.save(&inner);
                     return;
@@ -922,6 +923,7 @@ impl Accounts {
                         .map_or(AFTER_429, |p| (p * 2).min(AFTER_429_MAX))
                         .max(Duration::from_secs(after.unwrap_or(0)));
                     inner.timing.backoff.insert(number, wait);
+                    inner.timing.last_429.insert(number, Instant::now());
                     inner.timing.next.insert(number, Instant::now() + wait);
                     if !inner.timing.failing.contains_key(&number) {
                         eprintln!(
@@ -1561,14 +1563,16 @@ fn rate_of(samples: Option<&Vec<(f64, f64)>>) -> Option<f64> {
 
 /// Cuándo medir otra vez la cuenta activa, que va al `pct` y gasta a `rate` puntos por segundo.
 /// Lejos del límite, cada [`ACTIVE_EVERY`]. Desde el [`NEAR_PCT`], la mitad de lo que le falta
-/// para el [`AUTO_PCT`] a ese ritmo (entre [`MEASURE_MIN`] y [`ACTIVE_EVERY`]). Sin ritmo (o sin
-/// gasto entre las dos últimas medidas, que no dice cuánto puede gastar en cuanto se ponga),
+/// para el [`AUTO_PCT`] a ese ritmo (entre [`MEASURE_MIN`] y [`ACTIVE_EVERY`]). Sin gasto entre
+/// las dos últimas medidas, también cada [`ACTIVE_EVERY`] (si se para por el límite, lo dice la
+/// sesión: ver [`Accounts::limit_seen`]). Sin ritmo (una sola medida, o una ventana reiniciada),
 /// cada [`NEAR_EVERY`] y, desde el [`NEAR_LATE_PCT`], cada [`NEAR_LATE_EVERY`].
 fn next_check(pct: Option<f64>, rate: Option<f64>) -> Duration {
     let Some(pct) = pct.filter(|p| *p >= NEAR_PCT) else {
         return ACTIVE_EVERY;
     };
-    match rate.filter(|r| *r > 0.0) {
+    match rate {
+        Some(r) if r <= 0.0 => ACTIVE_EVERY,
         Some(r) => {
             let half = (AUTO_PCT - pct).max(0.0) / r / 2.0;
             Duration::from_secs_f64(
@@ -1580,23 +1584,68 @@ fn next_check(pct: Option<f64>, rate: Option<f64>) -> Duration {
     }
 }
 
-/// Cuándo medir otra vez una cuenta: la activa según su gasto ([`next_check`]); las demás, con
-/// [`others_every`].
-fn every_for(inner: &Inner, number: u32, active: bool, now: f64) -> Duration {
+/// Cuándo medir otra vez una cuenta (`now` y `at`: ahora, en segundos y como `Instant`):
+/// - la activa, según su gasto ([`next_check`]), pero solo si eso sirve de algo: con el cambio
+///   automático encendido y alguna cuenta a la que pasar; si no, cada [`ACTIVE_EVERY`];
+/// - las demás, con [`others_every`];
+/// - y, durante [`AFTER_429_FOR`] tras un «demasiadas peticiones», no antes de
+///   [`AFTER_429_FLOOR`].
+fn every_for(inner: &Inner, number: u32, active: bool, now: f64, at: Instant) -> Duration {
     let usage = inner
         .file
         .accounts
         .iter()
         .find(|a| a.number == number)
         .and_then(|a| a.usage.as_ref());
-    if !active {
-        let watch = inner.file.auto_switch && !inner.file.prime_unsupported;
-        return others_every(usage, now, watch);
+    let every = if !active {
+        others_every(usage, now, prime_watch(&inner.file, number, now as u64))
+    } else if inner.file.auto_switch
+        && next_account(
+            &inner.file.accounts,
+            number,
+            &skip_list(&inner.timing, now, at),
+            now,
+        )
+        .is_some()
+    {
+        next_check(
+            usage.and_then(|u| spent(u, now)),
+            rate_of(inner.timing.samples.get(&number)),
+        )
+    } else {
+        ACTIVE_EVERY
+    };
+    let after_429 = inner
+        .timing
+        .last_429
+        .get(&number)
+        .is_some_and(|t| at.saturating_duration_since(*t) < AFTER_429_FOR);
+    if after_429 {
+        every.max(AFTER_429_FLOOR)
+    } else {
+        every
     }
-    next_check(
-        usage.and_then(|u| spent(u, now)),
-        rate_of(inner.timing.samples.get(&number)),
-    )
+}
+
+/// Las cuentas a las que el cambio automático no pasa ahora: las que fallaron hace poco y las
+/// que se quedaron sin uso.
+fn skip_list(t: &Timing, now: f64, at: Instant) -> Vec<u32> {
+    t.auto_skip
+        .iter()
+        .filter(|(_, until)| **until > at)
+        .map(|(n, _)| *n)
+        .chain(
+            t.exhausted
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(n, _)| *n),
+        )
+        .collect()
+}
+
+/// Se arrancan las ventanas de 5 h, y se vigila el reinicio de la de esta cuenta.
+fn prime_watch(file: &SavedFile, _number: u32, _now: u64) -> bool {
+    file.auto_switch && !file.prime_unsupported
 }
 
 /// Cuándo medir otra vez una cuenta que no es la activa: cada [`OTHERS_EVERY`]. Si se arrancan
@@ -1714,8 +1763,8 @@ enum Decision {
 /// quedado parada por el límite, si (con un dato reciente) ha llegado al [`AUTO_PCT`] o si, a su
 /// ritmo, pasaría del 100 % antes de la próxima medida. Si no, y si `may_expire`, pasa por
 /// adelantado a otra que reinicia su semana en menos de [`EXPIRING_S`], antes que la activa, con
-/// al menos un [`LEFT_MIN`] sin gastar y uso libre ahora (lo que no gaste se pierde): la que
-/// antes reinicia, y si empatan, la de menor número.
+/// al menos un [`LEFT_MIN`] sin gastar y uso de sobra ahora (por debajo del [`NEAR_PCT`]; lo que
+/// no gaste se pierde): la que antes reinicia, y si empatan, la de menor número.
 fn auto_decision(i: &AutoInput) -> Decision {
     let Some(cur) = i.accounts.iter().find(|a| a.number == i.active) else {
         return Decision::Stay;
@@ -1736,7 +1785,10 @@ fn auto_decision(i: &AutoInput) -> Decision {
                 return Some(Why::Limit { pct });
             }
             let r = i.rate.filter(|r| *r > 0.0)?;
-            (pct + r * i.next.as_secs_f64() >= 100.0).then(|| Why::Ahead {
+            // Hasta la próxima medida, pero no más allá de lo normal: tras un 429 puede tardar
+            // mucho, y con ese horizonte se cambiaría por nada.
+            let horizon = i.next.min(ACTIVE_EVERY).as_secs_f64();
+            (pct + r * horizon >= 100.0).then(|| Why::Ahead {
                 pct,
                 secs: (100.0 - pct) / r,
             })
@@ -1766,7 +1818,8 @@ fn auto_decision(i: &AutoInput) -> Decision {
                 return None;
             }
             let left = 100.0 - live_pct(u.seven_day.as_ref()?, i.now)?;
-            let free = spent(u, i.now).is_none_or(|p| p < AUTO_PCT);
+            // Con uso de sobra ahora: si no, se pasaría a una que hay que dejar enseguida.
+            let free = spent(u, i.now).is_none_or(|p| p < NEAR_PCT);
             (left >= LEFT_MIN && free).then_some((c.number, r, left))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
@@ -2044,13 +2097,45 @@ mod tests {
         assert_eq!(next_check(Some(80.0), None), s(90));
         assert_eq!(next_check(Some(89.0), None), s(90));
         assert_eq!(next_check(Some(90.0), None), s(45));
-        // Sin gasto entre las dos últimas: tampoco se sabe cuánto gastará en cuanto se ponga.
-        assert_eq!(next_check(Some(95.0), Some(0.0)), s(45));
+        // Sin gasto entre las dos últimas: como siempre (si se para, lo dice la sesión).
+        assert_eq!(next_check(Some(95.0), Some(0.0)), ACTIVE_EVERY);
         // Con ritmo: la mitad de lo que falta para el 99 %, entre 30 s y 180 s.
         assert_eq!(next_check(Some(89.0), Some(0.05)), s(100)); // 10 puntos en 200 s
         assert_eq!(next_check(Some(80.0), Some(0.01)), s(180)); // 1900 s: el tope
         assert_eq!(next_check(Some(97.0), Some(0.1)), s(30)); // 10 s: el mínimo
         assert_eq!(next_check(Some(99.5), Some(0.1)), s(30));
+    }
+
+    #[test]
+    fn the_active_account_is_measured_often_only_if_it_helps() {
+        let now = 1_800_000_000.0;
+        let at = Instant::now();
+        let mut inner = Inner {
+            file: SavedFile {
+                accounts: fresh_accounts(95.0, now),
+                ..Default::default()
+            },
+            timing: Timing::default(),
+        };
+        // Sin cambio automático, como siempre.
+        assert_eq!(every_for(&inner, 1, true, now, at), ACTIVE_EVERY);
+        inner.file.auto_switch = true;
+        assert_eq!(every_for(&inner, 1, true, now, at), NEAR_LATE_EVERY);
+        // Sin otra cuenta a la que pasar, tampoco sirve de nada.
+        inner
+            .timing
+            .auto_skip
+            .insert(2, at + Duration::from_secs(60));
+        inner.timing.exhausted.insert(3, now + 60.0);
+        assert_eq!(every_for(&inner, 1, true, now, at), ACTIVE_EVERY);
+        inner.timing.auto_skip.clear();
+        // Tras un 429, no menos de 90 s durante una hora, aunque la medida salga bien.
+        inner.timing.last_429.insert(1, at);
+        assert_eq!(every_for(&inner, 1, true, now, at), AFTER_429_FLOOR);
+        let later = at + AFTER_429_FOR;
+        assert_eq!(every_for(&inner, 1, true, now, later), NEAR_LATE_EVERY);
+        // A las demás no les cambia nada (se miden cada 10 min).
+        assert_eq!(every_for(&inner, 2, false, now, at), OTHERS_EVERY);
     }
 
     #[test]
@@ -2133,6 +2218,14 @@ mod tests {
             ..ahead
         };
         assert_eq!(auto_decision(&soon), Decision::Stay);
+        // Tras un 429 la próxima medida puede tardar: el horizonte no pasa de 180 s.
+        let list = fresh_accounts(97.0, now);
+        let late = AutoInput {
+            rate: Some(0.01),
+            next: Duration::from_secs(600),
+            ..input(&list, now)
+        };
+        assert_eq!(auto_decision(&late), Decision::Stay);
         // Un dato viejo no decide nada.
         let mut list = fresh_accounts(99.5, now);
         list[0].usage_at = Some(now as u64 - FRESH_S - 1);
@@ -2438,9 +2531,9 @@ mod tests {
             ..input(&few, now)
         };
         assert_eq!(auto_decision(&i), Decision::Stay);
-        // Sin la ventana de 5 h libre, tampoco.
+        // Sin uso de sobra en la ventana de 5 h (desde el 80 %), tampoco.
         let mut busy = list.clone();
-        busy[1] = acc(2, 99.5, 70.0, soon);
+        busy[1] = acc(2, 85.0, 70.0, soon);
         busy[1].usage_at = Some(now as u64 - 10);
         let i = AutoInput {
             may_expire: true,
