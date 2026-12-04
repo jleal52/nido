@@ -3912,12 +3912,14 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
         if !s.alive || !c.running || c.account.is_some() {
             continue;
         }
+        // Solo las de la cuenta por defecto (sin perfil de cswap aparte), como los avisos.
         let link = st
             .registry
             .lock()
             .await
             .get(&s.id)
-            .and_then(|x| x.claude.clone());
+            .and_then(|x| x.claude.clone())
+            .filter(|l| default_account(l, &st.paths.home));
         let stopped = link
             .and_then(|l| {
                 let config = l
@@ -3927,6 +3929,9 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
                 crate::transcript::find(&config, &l.session_id)
             })
             .is_some_and(|p| crate::transcript::stopped_by_limit(&p));
+        if !stopped {
+            continue;
+        }
         let hello = Hello {
             role: Role::Viewer,
             cols: 80,
