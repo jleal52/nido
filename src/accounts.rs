@@ -1904,8 +1904,9 @@ fn five_hour_reset(u: &Usage, now: f64) -> Option<f64> {
 }
 
 /// Hace falta arrancar la ventana de 5 h de una cuenta: tiene sesión válida, una medida
-/// reciente, la semanal por debajo del [`AUTO_PCT`] y la ventana de 5 h parada (sin ella en la
-/// medida, ya reiniciada, o sin fecha de reinicio y sin gastar nada).
+/// reciente, la semanal por debajo del [`AUTO_PCT`] y la ventana de 5 h parada (ya reiniciada, o
+/// sin fecha de reinicio y sin gastar nada). Una cuenta cuya medida no trae ventana de 5 h no la
+/// tiene (Anthropic tampoco manda sus cabeceras al arrancarla): no se arranca.
 fn needs_prime(a: &Saved, now: f64) -> bool {
     let fresh = a.usage_at.is_some_and(|t| now - t as f64 <= FRESH_S as f64);
     let Some(u) = a.usage.as_ref().filter(|_| fresh && !a.relogin) else {
@@ -1916,7 +1917,7 @@ fn needs_prime(a: &Saved, now: f64) -> bool {
         return false;
     }
     match &u.five_hour {
-        None => true,
+        None => false,
         Some(w) => match w.resets_at.as_deref().and_then(oauth::ts) {
             Some(r) => r <= now,
             None => w.pct.unwrap_or(0.0) <= 0.0,
@@ -2799,7 +2800,10 @@ mod tests {
         assert!(!needs_prime(&with_five(3.0, None), now));
         let mut none = with_five(0.0, None);
         none.usage.as_mut().unwrap().five_hour = None;
-        assert!(needs_prime(&none, now));
+        assert!(
+            !needs_prime(&none, now),
+            "sin ventana de 5 h no hay nada que arrancar"
+        );
         // Sin sesión válida, con una medida vieja o con la semana gastada: no.
         let mut a = with_five(0.0, None);
         a.relogin = true;
