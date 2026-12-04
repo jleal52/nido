@@ -1,6 +1,7 @@
 //! Las llamadas de una cuenta de Claude: entrar (OAuth con PKCE, el mismo camino que
 //! `claude /login` cuando no puede abrir el navegador: se abre un enlace, se entra y se pega el
-//! código que enseña la página), renovar el token, el perfil y el uso.
+//! código que enseña la página), renovar el token, el perfil, el uso y el mensaje mínimo que
+//! arranca la ventana de 5 h.
 //!
 //! Nada de esto escribe tokens en el registro ni los devuelve en errores.
 
@@ -21,6 +22,12 @@ const REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const BETA: &str = "oauth-2025-04-20";
+const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+const API_VERSION: &str = "2023-06-01";
+/// El `system` que la API pide a los tokens de Claude Code.
+const CLAUDE_CODE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// Con qué modelo se arranca la ventana de 5 h: el primero que exista.
+pub const PRIME_MODELS: &[&str] = &["claude-haiku-5-5", "claude-haiku-4-5"];
 /// Los mismos permisos que pide `claude /login` con una cuenta de claude.ai.
 const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code \
                       user:mcp_servers user:file_upload user:plugins";
@@ -363,15 +370,86 @@ pub async fn usage(http: &reqwest::Client, access_token: &str) -> Result<Value, 
             .await
             .map_err(|_| UsageError::Other("respuesta que no se entiende".into())),
         401 => Err(UsageError::Unauthorized),
-        429 => Err(UsageError::RateLimited(
-            resp.headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .map(|s| s.max(0.0) as u64),
-        )),
+        429 => Err(UsageError::RateLimited(retry_after(&resp))),
         s => Err(UsageError::Other(format!("HTTP {s}"))),
     }
+}
+
+/// Cuántos segundos pide esperar un «demasiadas peticiones» (`Retry-After`), si lo dice.
+fn retry_after(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|s| s.max(0.0) as u64)
+}
+
+pub enum PrimeError {
+    /// Demasiadas peticiones: esperar (lo que diga `Retry-After`, si lo dice).
+    RateLimited(Option<u64>),
+    /// El token no vale.
+    Unauthorized,
+    Other(String),
+}
+
+/// Arranca la ventana de 5 h de una cuenta: la ventana empieza con el primer uso tras
+/// reiniciarse, y este es el más pequeño (un mensaje de una palabra a Haiku, con un token de
+/// respuesta). Prueba los modelos de [`PRIME_MODELS`] en orden: si uno no existe, el siguiente.
+/// Devuelve el que ha respondido.
+pub async fn prime(http: &reqwest::Client, access_token: &str) -> Result<&'static str, PrimeError> {
+    prime_at(http, MESSAGES_URL, access_token, PRIME_MODELS).await
+}
+
+async fn prime_at(
+    http: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    models: &[&'static str],
+) -> Result<&'static str, PrimeError> {
+    for model in models {
+        let body = serde_json::json!({
+            "model": model,
+            "max_tokens": 1,
+            "system": CLAUDE_CODE_SYSTEM,
+            "messages": [{"role": "user", "content": "hola"}],
+        });
+        let resp = http
+            .post(url)
+            .bearer_auth(access_token)
+            .header("anthropic-beta", BETA)
+            .header("anthropic-version", API_VERSION)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| PrimeError::Other(e.without_url().to_string()))?;
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => return Ok(model),
+            401 => return Err(PrimeError::Unauthorized),
+            429 => return Err(PrimeError::RateLimited(retry_after(&resp))),
+            400 | 404 => {
+                let err: Value = resp.json().await.unwrap_or_default();
+                if unknown_model(status, &err) {
+                    continue;
+                }
+                // Solo el tipo de error: lo demás no hace falta en el registro.
+                return Err(PrimeError::Other(match err["error"]["type"].as_str() {
+                    Some(t) => format!("HTTP {status}, {t}"),
+                    None => format!("HTTP {status}"),
+                }));
+            }
+            s => return Err(PrimeError::Other(format!("HTTP {s}"))),
+        }
+    }
+    Err(PrimeError::Other("no existe ninguno de sus modelos".into()))
+}
+
+/// La API no conoce el modelo pedido: un 404, o un 400 cuyo error habla del modelo.
+fn unknown_model(status: u16, err: &Value) -> bool {
+    status == 404
+        || err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("model"))
 }
 
 /// Una ventana de uso: el porcentaje gastado, cuándo se reinicia y, en las semanales, el ritmo.
@@ -444,7 +522,7 @@ pub(crate) fn ts(s: &str) -> Option<f64> {
     Some((days * 86400 + hh * 3600 + mm * 60 - offset_s) as f64 + ss)
 }
 
-fn iso(secs: f64) -> String {
+pub(crate) fn iso(secs: f64) -> String {
     let s = secs.floor() as i64;
     let days = s.div_euclid(86400);
     let rem = s.rem_euclid(86400);
@@ -536,6 +614,148 @@ pub fn parse_usage(v: &Value, at: f64) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un `/v1/messages` de prueba: apunta lo que recibe y contesta lo que diga `answer` para
+    /// cada modelo (estado, cuerpo y, si lo hay, `Retry-After`).
+    async fn fake_messages(
+        answer: fn(&str) -> (u16, Value, Option<&'static str>),
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+    ) {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>;
+        let seen: Seen = Default::default();
+        let app = axum::Router::new()
+            .route(
+                "/v1/messages",
+                axum::routing::post(
+                    move |State(seen): State<Seen>,
+                          headers: axum::http::HeaderMap,
+                          axum::Json(body): axum::Json<Value>| async move {
+                        let (status, reply, wait) = answer(body["model"].as_str().unwrap_or(""));
+                        seen.lock().unwrap().push((headers, body));
+                        let mut resp = (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            axum::Json(reply),
+                        )
+                            .into_response();
+                        if let Some(w) = wait {
+                            resp.headers_mut().insert("retry-after", w.parse().unwrap());
+                        }
+                        resp
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1/messages"), seen)
+    }
+
+    fn not_found(kind: &str, message: &str) -> Value {
+        serde_json::json!({"type": "error", "error": {"type": kind, "message": message}})
+    }
+
+    #[tokio::test]
+    async fn prime_sends_the_smallest_message_with_the_claude_code_headers() {
+        let (url, seen) =
+            fake_messages(|_| (200, serde_json::json!({"type": "message"}), None)).await;
+        let http = client();
+        let r = prime_at(&http, &url, "tok-secreto", PRIME_MODELS).await;
+        assert!(matches!(r, Ok("claude-haiku-5-5")));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (h, body) = &seen[0];
+        assert_eq!(h["authorization"], "Bearer tok-secreto");
+        assert_eq!(h["anthropic-beta"], BETA);
+        assert_eq!(h["anthropic-version"], API_VERSION);
+        assert_eq!(body["model"], "claude-haiku-5-5");
+        assert_eq!(body["max_tokens"], 1);
+        assert_eq!(body["system"], CLAUDE_CODE_SYSTEM);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn prime_tries_the_next_model_when_one_does_not_exist() {
+        // Un 404 de modelo: el siguiente.
+        let (url, seen) = fake_messages(|m| match m {
+            "claude-haiku-5-5" => (
+                404,
+                not_found("not_found_error", "model: claude-haiku-5-5"),
+                None,
+            ),
+            _ => (200, serde_json::json!({}), None),
+        })
+        .await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Ok("claude-haiku-4-5")));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Un 400 que habla del modelo, también.
+        let (url, _) = fake_messages(|m| match m {
+            "claude-haiku-5-5" => (
+                400,
+                not_found("invalid_request_error", "Unknown Model claude-haiku-5-5"),
+                None,
+            ),
+            _ => (200, serde_json::json!({}), None),
+        })
+        .await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Ok("claude-haiku-4-5")));
+        // Ninguno existe.
+        let (url, _) =
+            fake_messages(|_| (404, not_found("not_found_error", "model: x"), None)).await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Err(PrimeError::Other(_))));
+    }
+
+    #[tokio::test]
+    async fn prime_stops_at_other_errors_without_leaking_the_token() {
+        // Otro 400: no se prueba más, y el error no lleva el cuerpo.
+        let (url, seen) = fake_messages(|_| {
+            (
+                400,
+                not_found("invalid_request_error", "max_tokens: tok-secreto"),
+                None,
+            )
+        })
+        .await;
+        match prime_at(&client(), &url, "tok-secreto", PRIME_MODELS).await {
+            Err(PrimeError::Other(e)) => {
+                assert_eq!(e, "HTTP 400, invalid_request_error");
+            }
+            _ => panic!("tenía que fallar"),
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Demasiadas peticiones, con su espera.
+        let (url, seen) = fake_messages(|_| (429, serde_json::json!({}), Some("30"))).await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Err(PrimeError::RateLimited(Some(30)))));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // El token no vale.
+        let (url, _) = fake_messages(|_| (401, serde_json::json!({}), None)).await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Err(PrimeError::Unauthorized)));
+        // Sin servidor: error de red, sin la dirección.
+        let r = prime_at(
+            &client(),
+            "http://127.0.0.1:9/v1/messages",
+            "tok-secreto",
+            PRIME_MODELS,
+        )
+        .await;
+        match r {
+            Err(PrimeError::Other(e)) => assert!(
+                !e.contains("tok-secreto") && !e.contains("127.0.0.1"),
+                "{e}"
+            ),
+            _ => panic!("tenía que fallar"),
+        }
+    }
 
     #[test]
     fn a_refused_refresh_asks_to_log_in_again() {

@@ -8,8 +8,15 @@
 //! - El uso se pregunta a Anthropic poco (la API admite muy pocas peticiones por hora): la activa
 //!   cada pocos minutos y las demás menos; tras un «demasiadas peticiones», se espera más.
 //! - La primera vez se traen las cuentas de cswap (claude-swap), si lo hay, con sus números.
-//! - Cambio automático (por equipo, apagado de entrada): cuando la cuenta activa llega al
-//!   [`AUTO_PCT`] de su ventana de 5 h o de la semanal, pasa a la siguiente que no esté agotada.
+//! - Cambio automático (por equipo, apagado de entrada; ver [`auto_decision`]):
+//!   - pasa a otra cuenta cuando la activa llega al [`AUTO_PCT`] (de su ventana de 5 h, de la
+//!     semanal o de la de un modelo), cuando a su ritmo llegaría antes de la próxima medida (que
+//!     cerca del límite es más a menudo, ver [`next_check`]) o cuando una sesión se queda parada
+//!     por el límite ([`Accounts::limit_seen`]);
+//!   - elige la que antes reinicia su semana, y pasa por adelantado a una que la reinicia pronto
+//!     con mucho sin gastar (lo que no se gasta se pierde);
+//!   - arranca la ventana de 5 h de cada cuenta en cuanto se reinicia, con un mensaje mínimo
+//!     ([`oauth::prime`]): así se reinicia antes y la cuenta tiene uso libre antes.
 //!
 //! A la web y a la app solo salen identidad y uso; nunca tokens.
 
@@ -23,7 +30,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 use crate::claude_store::{Live, write_atomic};
-use crate::oauth::{self, RefreshError, Usage, UsageError};
+use crate::oauth::{self, PrimeError, RefreshError, Usage, UsageError};
 
 /// Cada cuánto se mira el uso de la cuenta activa, y el de las demás.
 const ACTIVE_EVERY: Duration = Duration::from_secs(180);
@@ -68,6 +75,13 @@ const EXPIRING_S: f64 = 24.0 * 3600.0;
 const LEFT_MIN: f64 = 20.0;
 /// Un cambio por adelantado como mucho cada esto (desde el último cambio, a mano o solo).
 const EXPIRING_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Tras mandar (o no poder mandar) el mensaje que arranca la ventana de 5 h de una cuenta, no se
+/// vuelve a probar con ella hasta pasado esto.
+const PRIME_RETRY: Duration = Duration::from_secs(600);
+/// Lo que se espera tras ese mensaje antes de medir la cuenta, para que Anthropic lo cuente.
+const PRIME_SETTLE: Duration = Duration::from_secs(5);
+/// Una comprobación del arranque sin medida posterior se olvida pasado esto (segundos).
+const PRIME_CHECK_S: u64 = 3600;
 
 fn now_s() -> u64 {
     oauth::now_ms() / 1000
@@ -117,9 +131,13 @@ struct SavedFile {
     /// Ya se miró si había cuentas de cswap que traer.
     #[serde(default)]
     cswap_imported: bool,
-    /// Cambio automático de cuenta al llegar al [`AUTO_PCT`].
+    /// Cambio automático de cuenta (ver [`auto_decision`]).
     #[serde(default)]
     auto_switch: bool,
+    /// Anthropic no contó el mensaje que arranca la ventana de 5 h: no se vuelve a probar (hasta
+    /// apagar y encender el cambio automático).
+    #[serde(default)]
+    prime_unsupported: bool,
 }
 
 /// Una cuenta, como la ven la web y la app.
@@ -238,6 +256,12 @@ struct Timing {
     exhausted: HashMap<u32, f64>,
     /// El último cambio automático, para enseñarlo.
     last_auto: Option<AutoSwitch>,
+    /// Arranque de la ventana de 5 h: desde cuándo se puede volver a probar con cada cuenta.
+    prime_next: HashMap<u32, Instant>,
+    /// Cuentas con el mensaje de arranque mandado y sin comprobar aún, desde cuándo (segundos).
+    prime_check: HashMap<u32, u64>,
+    /// El último fallo al arrancarla, para no repetirlo en el registro.
+    prime_failing: HashMap<u32, String>,
 }
 
 struct Inner {
@@ -387,6 +411,11 @@ impl Accounts {
             inner.timing.auto_stuck = false;
             inner.timing.limit_seen = false;
             inner.timing.exhausted.clear();
+            // Apagarlo y encenderlo vuelve a probar el arranque de la ventana de 5 h.
+            inner.file.prime_unsupported = false;
+            inner.timing.prime_next.clear();
+            inner.timing.prime_check.clear();
+            inner.timing.prime_failing.clear();
             self.save(&inner);
         }
         let active = self.active_number().await;
@@ -461,8 +490,202 @@ impl Accounts {
         for (number, is_active) in numbers {
             self.measure(number, is_active, live_oauth.as_ref()).await;
         }
+        self.check_primes().await;
         self.redraw(active).await;
-        self.auto(active).await;
+        // Tras un cambio, la activa es otra: lo demás, en la pasada siguiente (ya avisada).
+        if !self.auto(active).await && self.prime_all().await {
+            self.redraw(active).await;
+        }
+    }
+
+    /// Arranca la ventana de 5 h de las cuentas que la tienen parada (ver [`needs_prime`]) y las
+    /// mide enseguida, para ver si Anthropic lo ha contado ([`Self::check_primes`]). Devuelve si
+    /// ha mandado alguno.
+    async fn prime_all(&self) -> bool {
+        let todo: Vec<u32> = {
+            let inner = self.inner.lock().await;
+            if !inner.file.auto_switch || inner.file.prime_unsupported {
+                return false;
+            }
+            let now = now_s() as f64;
+            let at = Instant::now();
+            inner
+                .file
+                .accounts
+                .iter()
+                .filter(|a| needs_prime(a, now))
+                .map(|a| a.number)
+                .filter(|n| {
+                    !inner.timing.prime_check.contains_key(n)
+                        && inner.timing.prime_next.get(n).is_none_or(|t| *t <= at)
+                })
+                .collect()
+        };
+        let mut primed = false;
+        for number in todo {
+            if !self.prime(number).await {
+                continue;
+            }
+            primed = true;
+            tokio::time::sleep(PRIME_SETTLE).await;
+            // Si entretanto se ha cambiado de cuenta, la activa es otra.
+            let (identity, live_oauth) = self.live_now().await;
+            let active = {
+                let mut inner = self.inner.lock().await;
+                inner.timing.next.insert(number, Instant::now());
+                number_of(&inner.file.accounts, identity.as_ref()) == Some(number)
+            };
+            self.measure(number, active, live_oauth.as_ref()).await;
+        }
+        if primed {
+            self.check_primes().await;
+        }
+        primed
+    }
+
+    /// Manda el mensaje que arranca la ventana de 5 h de una cuenta, con su token: el de Claude
+    /// si es la activa (como en `measure`: mientras está activa no se renueva), el guardado si
+    /// no. Un fallo no toca nada más: se vuelve a probar pasado [`PRIME_RETRY`]. Devuelve si se
+    /// ha mandado.
+    async fn prime(&self, number: u32) -> bool {
+        let mut inner = self.inner.lock().await;
+        // Con las cuentas cogidas: un cambio de cuenta no se cuela entre saber cuál es la activa
+        // y coger su token.
+        let (identity, live_oauth) = self.live_now().await;
+        let active = number_of(&inner.file.accounts, identity.as_ref()) == Some(number);
+        let Some(relogin) = inner
+            .file
+            .accounts
+            .iter()
+            .find(|a| a.number == number)
+            .map(|a| a.relogin)
+        else {
+            return false;
+        };
+        let later = |inner: &mut Inner, wait: Duration| {
+            inner
+                .timing
+                .prime_next
+                .insert(number, Instant::now() + wait);
+        };
+        let mut token = if active {
+            // Si va a caducar, la renueva Claude (o `measure`, si no hay ningún Claude): luego.
+            match live_oauth
+                .as_ref()
+                .filter(|o| !expiring(o, 60_000))
+                .and_then(|o| o["accessToken"].as_str())
+            {
+                Some(t) => t.to_owned(),
+                None => {
+                    later(&mut inner, Duration::from_secs(60));
+                    return false;
+                }
+            }
+        } else {
+            if relogin {
+                return false;
+            }
+            match self.fresh_token(&mut inner, number, false).await {
+                Ok(t) => t,
+                // Lo cuenta su medida.
+                Err(_) => {
+                    self.save(&inner);
+                    later(&mut inner, PRIME_RETRY);
+                    return false;
+                }
+            }
+        };
+        let mut retried = false;
+        loop {
+            let err = match oauth::prime(&self.http, &token).await {
+                Ok(_) => {
+                    inner.timing.prime_failing.remove(&number);
+                    inner.timing.prime_check.insert(number, now_s());
+                    later(&mut inner, PRIME_RETRY);
+                    return true;
+                }
+                Err(PrimeError::Unauthorized) if !active && !retried => {
+                    // El token de acceso ya no vale aunque no haya caducado: renovarlo una vez.
+                    retried = true;
+                    match self.fresh_token(&mut inner, number, true).await {
+                        Ok(t) => {
+                            token = t;
+                            continue;
+                        }
+                        Err(e) => {
+                            self.save(&inner);
+                            (e, PRIME_RETRY)
+                        }
+                    }
+                }
+                Err(PrimeError::Unauthorized) => ("la sesión no vale".into(), PRIME_RETRY),
+                Err(PrimeError::RateLimited(after)) => (
+                    "Anthropic pide esperar".into(),
+                    PRIME_RETRY.max(Duration::from_secs(after.unwrap_or(0))),
+                ),
+                Err(PrimeError::Other(e)) => (e, PRIME_RETRY),
+            };
+            let (msg, wait) = err;
+            if inner.timing.prime_failing.get(&number) != Some(&msg) {
+                eprintln!(
+                    "nido: no se pudo arrancar la ventana de 5 h de la cuenta {number}: {msg}"
+                );
+            }
+            inner.timing.prime_failing.insert(number, msg);
+            later(&mut inner, wait);
+            return false;
+        }
+    }
+
+    /// Con la primera medida posterior al mensaje de arranque: si la ventana de 5 h de la cuenta
+    /// ya se reinicia en el futuro, ha arrancado. Si no, Anthropic no cuenta ese mensaje y no se
+    /// vuelve a probar (`prime_unsupported`).
+    async fn check_primes(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.timing.prime_check.is_empty() {
+            return;
+        }
+        let now = now_s();
+        let pending: Vec<(u32, u64)> = inner
+            .timing
+            .prime_check
+            .iter()
+            .map(|(n, at)| (*n, *at))
+            .collect();
+        for (number, at) in pending {
+            let Some(acc) = inner.file.accounts.iter().find(|a| a.number == number) else {
+                inner.timing.prime_check.remove(&number);
+                continue;
+            };
+            if acc.usage_at.is_none_or(|t| t <= at) {
+                // Aún sin medir después (p. ej. Anthropic pidió esperar): en otra pasada.
+                if now.saturating_sub(at) > PRIME_CHECK_S {
+                    inner.timing.prime_check.remove(&number);
+                }
+                continue;
+            }
+            let started = acc
+                .usage
+                .as_ref()
+                .and_then(|u| five_hour_reset(u, now as f64));
+            inner.timing.prime_check.remove(&number);
+            match started {
+                Some(r) => eprintln!(
+                    "nido: ventana de 5 h de la cuenta {number} arrancada (se reinicia a las {})",
+                    clock(r)
+                ),
+                None if !inner.file.prime_unsupported => {
+                    eprintln!(
+                        "nido: Anthropic no cuenta el arranque de la ventana de 5 h (cuenta \
+                         {number}): no se vuelve a probar hasta apagar y encender el cambio \
+                         automático"
+                    );
+                    inner.file.prime_unsupported = true;
+                    self.save(&inner);
+                }
+                None => {}
+            }
+        }
     }
 
     /// El cambio automático (ver [`auto_decision`]): pasa de cuenta si hace falta. Devuelve si
@@ -1346,20 +1569,69 @@ fn next_check(pct: Option<f64>, rate: Option<f64>) -> Duration {
     }
 }
 
-/// Cuándo medir otra vez una cuenta (la activa según su gasto; las demás, cada
-/// [`OTHERS_EVERY`]).
+/// Cuándo medir otra vez una cuenta: la activa según su gasto ([`next_check`]); las demás, con
+/// [`others_every`].
 fn every_for(inner: &Inner, number: u32, active: bool, now: f64) -> Duration {
-    if !active {
-        return OTHERS_EVERY;
-    }
-    let pct = inner
+    let usage = inner
         .file
         .accounts
         .iter()
         .find(|a| a.number == number)
-        .and_then(|a| a.usage.as_ref())
-        .and_then(|u| spent(u, now));
-    next_check(pct, rate_of(inner.timing.samples.get(&number)))
+        .and_then(|a| a.usage.as_ref());
+    if !active {
+        let watch = inner.file.auto_switch && !inner.file.prime_unsupported;
+        return others_every(usage, now, watch);
+    }
+    next_check(
+        usage.and_then(|u| spent(u, now)),
+        rate_of(inner.timing.samples.get(&number)),
+    )
+}
+
+/// Cuándo medir otra vez una cuenta que no es la activa: cada [`OTHERS_EVERY`]. Si se arrancan
+/// las ventanas de 5 h (`watch`) y la suya se reinicia antes, justo después (un minuto), para
+/// ver el reinicio enseguida y arrancarla.
+fn others_every(usage: Option<&Usage>, now: f64, watch: bool) -> Duration {
+    match usage
+        .and_then(|u| five_hour_reset(u, now))
+        .filter(|_| watch)
+    {
+        Some(r) => Duration::from_secs_f64(
+            (r + 60.0 - now).clamp(MEASURE_MIN.as_secs_f64(), OTHERS_EVERY.as_secs_f64()),
+        ),
+        None => OTHERS_EVERY,
+    }
+}
+
+/// Cuándo se reinicia la ventana de 5 h, si está en marcha.
+fn five_hour_reset(u: &Usage, now: f64) -> Option<f64> {
+    u.five_hour
+        .as_ref()?
+        .resets_at
+        .as_deref()
+        .and_then(oauth::ts)
+        .filter(|r| *r > now)
+}
+
+/// Hace falta arrancar la ventana de 5 h de una cuenta: tiene sesión válida, una medida
+/// reciente, la semanal por debajo del [`AUTO_PCT`] y la ventana de 5 h parada (sin ella en la
+/// medida, ya reiniciada, o sin fecha de reinicio y sin gastar nada).
+fn needs_prime(a: &Saved, now: f64) -> bool {
+    let fresh = a.usage_at.is_some_and(|t| now - t as f64 <= FRESH_S as f64);
+    let Some(u) = a.usage.as_ref().filter(|_| fresh && !a.relogin) else {
+        return false;
+    };
+    let week = u.seven_day.as_ref().and_then(|w| live_pct(w, now));
+    if week.is_some_and(|p| p >= AUTO_PCT) {
+        return false;
+    }
+    match &u.five_hour {
+        None => true,
+        Some(w) => match w.resets_at.as_deref().and_then(oauth::ts) {
+            Some(r) => r <= now,
+            None => w.pct.unwrap_or(0.0) <= 0.0,
+        },
+    }
 }
 
 /// Hasta cuándo no se vuelve a elegir una cuenta que se quedó sin uso: su próximo reinicio
@@ -1921,6 +2193,151 @@ mod tests {
             exhausted_until(gone.usage.as_ref().unwrap(), now),
             now + EXHAUSTED_UNKNOWN_S
         );
+    }
+
+    #[test]
+    fn a_stopped_five_hour_window_needs_starting() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let week = "2027-01-20T00:00:00Z";
+        let with_five = |pct: f64, resets: Option<&str>| {
+            let mut a = acc(1, pct, 30.0, week);
+            a.usage
+                .as_mut()
+                .unwrap()
+                .five_hour
+                .as_mut()
+                .unwrap()
+                .resets_at = resets.map(str::to_owned);
+            a.usage_at = Some(now as u64 - 60);
+            a
+        };
+        // En marcha: no.
+        assert!(!needs_prime(
+            &with_five(20.0, Some("2027-01-15T10:00:00Z")),
+            now
+        ));
+        // Ya reiniciada, sin fecha y al 0 %, o sin ventana en la medida: sí.
+        assert!(needs_prime(
+            &with_five(20.0, Some("2027-01-15T07:00:00Z")),
+            now
+        ));
+        assert!(needs_prime(&with_five(0.0, None), now));
+        assert!(!needs_prime(&with_five(3.0, None), now));
+        let mut none = with_five(0.0, None);
+        none.usage.as_mut().unwrap().five_hour = None;
+        assert!(needs_prime(&none, now));
+        // Sin sesión válida, con una medida vieja o con la semana gastada: no.
+        let mut a = with_five(0.0, None);
+        a.relogin = true;
+        assert!(!needs_prime(&a, now));
+        let mut a = with_five(0.0, None);
+        a.usage_at = Some(now as u64 - FRESH_S - 1);
+        assert!(!needs_prime(&a, now));
+        let mut a = acc(1, 0.0, 99.0, week);
+        a.usage_at = Some(now as u64);
+        a.usage
+            .as_mut()
+            .unwrap()
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at = None;
+        assert!(!needs_prime(&a, now));
+        // La semana gastada, pero ya reiniciada: sí.
+        let mut a = acc(1, 0.0, 99.0, "2027-01-15T07:00:00Z");
+        a.usage_at = Some(now as u64);
+        assert!(needs_prime(&a, now));
+    }
+
+    #[test]
+    fn the_other_accounts_are_measured_just_after_their_window_resets() {
+        let now = 1_800_000_000.0; // 2027-01-15T08:00:00Z
+        let u = |resets: &str| acc(2, 50.0, 30.0, resets).usage.unwrap();
+        // Se reinicia dentro de 5 min: se mide un minuto después.
+        let soon = u("2027-01-15T08:05:00Z");
+        assert_eq!(
+            others_every(Some(&soon), now, true),
+            Duration::from_secs(360)
+        );
+        // Sin arrancar ventanas, como siempre.
+        assert_eq!(others_every(Some(&soon), now, false), OTHERS_EVERY);
+        // Más tarde que la medida de siempre, o ya reiniciada: como siempre.
+        let later = u("2027-01-15T10:00:00Z");
+        assert_eq!(others_every(Some(&later), now, true), OTHERS_EVERY);
+        let gone = u("2027-01-15T07:00:00Z");
+        assert_eq!(others_every(Some(&gone), now, true), OTHERS_EVERY);
+        assert_eq!(others_every(None, now, true), OTHERS_EVERY);
+        // Justo encima: no menos de 30 s.
+        let now_ish = u("2027-01-15T07:59:30Z");
+        assert_eq!(
+            others_every(Some(&now_ish), now - 60.0, true),
+            Duration::from_secs(90)
+        );
+        let edge = u("2027-01-15T08:00:01Z");
+        assert_eq!(
+            others_every(Some(&edge), now + 0.5, true).as_secs_f64(),
+            60.5
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prime_that_anthropic_does_not_count_is_not_tried_again() {
+        let home = std::env::temp_dir().join(format!("nido-prime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let data = home.join("data");
+        let acc = Accounts::new(&home, &data);
+        let now = now_s();
+        let five = |a: &mut Saved, resets: Option<String>, at: u64| {
+            a.usage_at = Some(at);
+            a.usage
+                .as_mut()
+                .unwrap()
+                .five_hour
+                .as_mut()
+                .unwrap()
+                .resets_at = resets;
+        };
+        let future = crate::oauth::iso((now + 3600) as f64);
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            let mut a1 = self::acc(1, 0.0, 10.0, &future);
+            let mut a2 = self::acc(2, 0.0, 10.0, &future);
+            // La 1 ya arrancó (se reinicia en el futuro); la 2 sigue parada.
+            five(&mut a1, Some(future.clone()), now);
+            five(&mut a2, None, now);
+            inner.file.accounts = vec![a1, a2];
+            // La 1, comprobada con su medida posterior; la 2, también; la 3 no existe.
+            inner.timing.prime_check.insert(1, now - 10);
+            inner.timing.prime_check.insert(3, now - 10);
+        }
+        acc.check_primes().await;
+        {
+            let inner = acc.inner.lock().await;
+            assert!(inner.timing.prime_check.is_empty());
+            assert!(!inner.file.prime_unsupported);
+        }
+        // Sin medida posterior, se espera.
+        acc.inner.lock().await.timing.prime_check.insert(2, now);
+        acc.check_primes().await;
+        assert!(acc.inner.lock().await.timing.prime_check.contains_key(&2));
+        // Con ella y la ventana parada: Anthropic no lo cuenta, no se vuelve a probar.
+        acc.inner
+            .lock()
+            .await
+            .timing
+            .prime_check
+            .insert(2, now - 10);
+        acc.check_primes().await;
+        assert!(acc.inner.lock().await.file.prime_unsupported);
+        assert!(!acc.prime_all().await, "ya no se prueba");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join("accounts.json")).unwrap()).unwrap();
+        assert_eq!(saved["prime_unsupported"], true);
+        // Apagar y encender lo vuelve a probar.
+        let _ = acc.set_auto(true).await;
+        assert!(!acc.inner.lock().await.file.prime_unsupported);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
