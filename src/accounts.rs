@@ -532,6 +532,11 @@ impl Accounts {
             let (identity, live_oauth) = self.live_now().await;
             let active = {
                 let mut inner = self.inner.lock().await;
+                // Si Anthropic pidió esperar con esta cuenta, se espera: lo comprueba la medida
+                // que toque.
+                if inner.timing.backoff.contains_key(&number) {
+                    continue;
+                }
                 inner.timing.next.insert(number, Instant::now());
                 number_of(&inner.file.accounts, identity.as_ref()) == Some(number)
             };
@@ -808,12 +813,18 @@ impl Accounts {
             Ok(_) => false,
             Err(e) => {
                 eprintln!("nido: el cambio automático no pudo pasar a la cuenta {to}: {e}");
-                self.inner
-                    .lock()
-                    .await
+                let mut inner = self.inner.lock().await;
+                inner
                     .timing
                     .auto_skip
                     .insert(to, Instant::now() + AUTO_RETRY);
+                // El aviso de una sesión parada no se repite: que la pasada siguiente pruebe
+                // con otra cuenta.
+                if why == Why::Seen {
+                    inner.timing.limit_seen = true;
+                    drop(inner);
+                    self.kick.notify_one();
+                }
                 false
             }
         }

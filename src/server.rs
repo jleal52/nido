@@ -2978,7 +2978,9 @@ fn spawn_background(state: Arc<AppState>) {
                 .as_ref()
                 .is_some_and(|before| limited_now.iter().any(|id| !before.contains(id)))
             {
-                state.accounts.limit_seen().await;
+                // Sin esperar aquí al cerrojo de las cuentas (una medida en curso lo tiene).
+                let st = state.clone();
+                tokio::spawn(async move { st.accounts.limit_seen().await });
             }
             limited = Some(limited_now);
             let changed = {
