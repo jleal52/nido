@@ -82,6 +82,10 @@ const EXHAUSTED_UNKNOWN_S: f64 = 3600.0;
 /// lo perdería: se pasa a ella por adelantado (ver [`auto_decision`]).
 const EXPIRING_S: f64 = 24.0 * 3600.0;
 const LEFT_MIN: f64 = 20.0;
+/// Lo mismo con la ventana de 5 h: otra cuenta cuya ventana se reinicia antes de esto (y antes
+/// que la de la activa) con al menos [`LEFT_5H_MIN`] por gastar lo perdería.
+const EXPIRING_5H_S: f64 = 3600.0;
+const LEFT_5H_MIN: f64 = 10.0;
 /// Un cambio por adelantado como mucho cada esto (desde el último cambio, a mano o solo).
 const EXPIRING_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Tras mandar (o no poder mandar) el mensaje que arranca la ventana de 5 h de una cuenta, no se
@@ -892,7 +896,7 @@ impl Accounts {
                                 "nido: la cuenta {cur} va al {pct:.0} % y no queda ninguna otra a la que pasar"
                             ),
                             // No se da: sin cuenta que caduque, no hay cambio.
-                            Why::Expiring { .. } => {}
+                            Why::Expiring { .. } | Why::Expiring5h { .. } => {}
                         }
                         inner.timing.auto_stuck = true;
                     }
@@ -923,6 +927,11 @@ impl Accounts {
                     Why::Expiring { resets_at, left } => eprintln!(
                         "nido: cambio a la cuenta {to}, que reinicia su semana a las {}, con un \
                          {left:.0} % sin gastar",
+                        clock(resets_at)
+                    ),
+                    Why::Expiring5h { resets_at, left } => eprintln!(
+                        "nido: cambio a la cuenta {to}, cuya ventana de 5 h se reinicia a las {} \
+                         con un {left:.0} % sin gastar",
                         clock(resets_at)
                     ),
                 }
@@ -1979,6 +1988,8 @@ enum Why {
     Seen,
     /// Otra cuenta reinicia su semana en `resets_at` con un `left` % sin gastar.
     Expiring { resets_at: f64, left: f64 },
+    /// Otra cuenta reinicia su ventana de 5 h en `resets_at` con un `left` % sin gastar.
+    Expiring5h { resets_at: f64, left: f64 },
 }
 
 impl Why {
@@ -1988,6 +1999,7 @@ impl Why {
             Why::Ahead { .. } => "ahead",
             Why::Seen => "seen",
             Why::Expiring { .. } => "expiring",
+            Why::Expiring5h { .. } => "expiring_5h",
         }
     }
 }
@@ -2006,9 +2018,12 @@ enum Decision {
 /// El cambio automático: pasa de la activa a otra ([`next_account`]) si una sesión se ha
 /// quedado parada por el límite, si (con un dato reciente) ha llegado al [`AUTO_PCT`] o si, a su
 /// ritmo, pasaría del 100 % antes de la próxima medida. Si no, y si `may_expire`, pasa por
-/// adelantado a otra que reinicia su semana en menos de [`EXPIRING_S`], antes que la activa, con
-/// al menos un [`LEFT_MIN`] sin gastar y uso de sobra ahora (por debajo del [`NEAR_PCT`]; lo que
-/// no gaste se pierde): la que antes reinicia, y si empatan, la de menor número.
+/// adelantado a otra que perdería lo que no gaste (la que antes reinicia, y si empatan, la de
+/// menor número):
+/// - primero, a una cuya ventana de 5 h se reinicia pronto ([`five_hour_expiring`]) y antes
+///   que la de la activa (o la activa no tiene ese dato);
+/// - si no, a una que reinicia su semana en menos de [`EXPIRING_S`], antes que la activa, con al
+///   menos un [`LEFT_MIN`] sin gastar y uso de sobra ahora (por debajo del [`NEAR_PCT`]).
 fn auto_decision(i: &AutoInput) -> Decision {
     let Some(cur) = i.accounts.iter().find(|a| a.number == i.active) else {
         return Decision::Stay;
@@ -2047,6 +2062,28 @@ fn auto_decision(i: &AutoInput) -> Decision {
     if !i.may_expire {
         return Decision::Stay;
     }
+    let cur_5h = cur
+        .usage
+        .as_ref()
+        .filter(|_| fresh)
+        .and_then(|u| five_hour_reset(u, i.now));
+    let soon = i
+        .accounts
+        .iter()
+        .filter(|c| c.number != cur.number && !c.relogin && !i.skip.contains(&c.number))
+        .filter_map(|c| {
+            let (r, left) = five_hour_expiring(c, i.now)?;
+            cur_5h
+                .is_none_or(|cr| cr > r)
+                .then_some((c.number, r, left))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    if let Some((to, resets_at, left)) = soon {
+        return Decision::Switch {
+            to,
+            why: Why::Expiring5h { resets_at, left },
+        };
+    }
     let cur_reset = week_reset(cur, i.now);
     i.accounts
         .iter()
@@ -2073,6 +2110,23 @@ fn auto_decision(i: &AutoInput) -> Decision {
         })
 }
 
+/// Una cuenta perdería lo que le queda de su ventana de 5 h: con una medida reciente, se
+/// reinicia en menos de [`EXPIRING_5H_S`], le queda al menos un [`LEFT_5H_MIN`] y su semanal (y
+/// las de sus modelos) va por debajo del [`AUTO_PCT`]. Cuándo se reinicia y cuánto le queda.
+fn five_hour_expiring(a: &Saved, now: f64) -> Option<(f64, f64)> {
+    let fresh = a.usage_at.is_some_and(|t| now - t as f64 <= FRESH_S as f64);
+    let u = a.usage.as_ref().filter(|_| fresh && !a.relogin)?;
+    let r = five_hour_reset(u, now).filter(|r| r - now < EXPIRING_5H_S)?;
+    let left = 100.0 - live_pct(u.five_hour.as_ref()?, now)?;
+    let week_ok = u
+        .seven_day
+        .iter()
+        .chain(&u.models)
+        .filter_map(|w| live_pct(w, now))
+        .all(|p| p < AUTO_PCT);
+    (left >= LEFT_5H_MIN && week_ok).then_some((r, left))
+}
+
 /// Cuándo reinicia su semana una cuenta (si se sabe y no ha pasado ya).
 fn week_reset(a: &Saved, now: f64) -> Option<f64> {
     a.usage
@@ -2092,9 +2146,10 @@ fn clock(secs: f64) -> String {
 }
 
 /// A qué cuenta pasa el cambio automático desde `from`: de las que tienen sesión guardada válida,
-/// no están en `skip` y no van ya al [`AUTO_PCT`], la que antes reinicia su semana (lo que no
-/// gaste de ella es lo primero que se pierde); sin ese dato, al final. Si empatan, la de menor
-/// número.
+/// no están en `skip` y no van ya al [`AUTO_PCT`], primero las que perderían lo que les queda de
+/// su ventana de 5 h ([`five_hour_expiring`]), la que antes la reinicia; después, la que antes
+/// reinicia su semana (lo que no gaste de ella es lo primero que se pierde); sin ese dato, al
+/// final. Si empatan, la de menor número.
 fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option<u32> {
     accounts
         .iter()
@@ -2106,12 +2161,19 @@ fn next_account(accounts: &[Saved], from: u32, skip: &[u32], now: f64) -> Option
                 .is_none_or(|p| p < AUTO_PCT)
         })
         .min_by(|a, b| {
-            let order = match (week_reset(a, now), week_reset(b, now)) {
+            let soon = |x: &Saved| five_hour_expiring(x, now).map(|(r, _)| r);
+            let first = match (soon(a), soon(b)) {
                 (Some(x), Some(y)) => x.total_cmp(&y),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             };
+            let order = first.then(match (week_reset(a, now), week_reset(b, now)) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
             order.then(a.number.cmp(&b.number))
         })
         .map(|a| a.number)
@@ -3224,6 +3286,287 @@ mod tests {
                 why: Why::Limit { pct: 99.0 }
             }
         );
+    }
+
+    /// Una cuenta medida hace 10 s, con su ventana de 5 h y su semana por separado.
+    fn acc5(
+        number: u32,
+        five: f64,
+        five_reset: &str,
+        week: f64,
+        week_reset: &str,
+        now: f64,
+    ) -> Saved {
+        let mut a = acc(number, five, week, week_reset);
+        let u = a.usage.as_mut().unwrap();
+        u.five_hour.as_mut().unwrap().resets_at = Some(five_reset.to_owned());
+        a.usage_at = Some(now as u64 - 10);
+        a
+    }
+
+    /// El caso real: la activa (4) con la ventana de 5 h al 82 % hasta las 21:49; la 2, al 65 %
+    /// y reiniciándose en 12 min (18:30), con la semana al 81 %. Ese 35 % se pierde: se pasa a la
+    /// 2. Son las 18:18.
+    fn spend_5h_case(now: f64) -> Vec<Saved> {
+        vec![
+            acc5(
+                4,
+                82.0,
+                "2027-01-15T21:49:00Z",
+                62.0,
+                "2027-01-20T09:00:00Z",
+                now,
+            ),
+            acc5(
+                2,
+                65.0,
+                "2027-01-15T18:30:00Z",
+                81.0,
+                "2027-01-18T09:00:00Z",
+                now,
+            ),
+            // Semana que reinicia antes que la de la 2, pero sin ventana de 5 h que perder.
+            acc5(
+                3,
+                10.0,
+                "2027-01-15T22:00:00Z",
+                20.0,
+                "2027-01-17T09:00:00Z",
+                now,
+            ),
+        ]
+    }
+
+    #[test]
+    fn auto_moves_early_to_an_account_whose_5h_window_is_about_to_reset() {
+        let now = crate::oauth::ts("2027-01-15T18:18:00Z").unwrap();
+        let list = spend_5h_case(now);
+        let at = |list: &[Saved], may_expire: bool| {
+            auto_decision(&AutoInput {
+                active: 4,
+                may_expire,
+                ..input(list, now)
+            })
+        };
+        let resets = crate::oauth::ts("2027-01-15T18:30:00Z").unwrap();
+        assert!(matches!(
+            at(&list, true),
+            Decision::Switch { to: 2, why: Why::Expiring5h { resets_at, left } }
+                if resets_at == resets && (left - 35.0).abs() < 1e-9
+        ));
+        assert_eq!(
+            Why::Expiring5h {
+                resets_at: 0.0,
+                left: 0.0
+            }
+            .name(),
+            "expiring_5h"
+        );
+        // Dentro de los 30 min del último cambio, no.
+        assert_eq!(at(&list, false), Decision::Stay);
+        let with = |n: usize, a: Saved| {
+            let mut l = list.clone();
+            l[n] = a;
+            l
+        };
+        // Con menos de un 10 % sin gastar, no compensa.
+        let few = with(
+            1,
+            acc5(
+                2,
+                95.0,
+                "2027-01-15T18:30:00Z",
+                81.0,
+                "2027-01-18T09:00:00Z",
+                now,
+            ),
+        );
+        assert_eq!(at(&few, true), Decision::Stay);
+        // Se reinicia dentro de más de 60 min: aún hay tiempo.
+        let later = with(
+            1,
+            acc5(
+                2,
+                65.0,
+                "2027-01-15T19:30:00Z",
+                81.0,
+                "2027-01-18T09:00:00Z",
+                now,
+            ),
+        );
+        assert_eq!(at(&later, true), Decision::Stay);
+        // La ventana de la activa se reinicia antes: lo suyo se pierde antes.
+        let first = with(
+            0,
+            acc5(
+                4,
+                82.0,
+                "2027-01-15T18:25:00Z",
+                62.0,
+                "2027-01-20T09:00:00Z",
+                now,
+            ),
+        );
+        assert_eq!(at(&first, true), Decision::Stay);
+        // La semana de la otra (o la de un modelo) ya al límite.
+        let week = with(
+            1,
+            acc5(
+                2,
+                65.0,
+                "2027-01-15T18:30:00Z",
+                99.0,
+                "2027-01-18T09:00:00Z",
+                now,
+            ),
+        );
+        assert_eq!(at(&week, true), Decision::Stay);
+        let mut model = list.clone();
+        model[1]
+            .usage
+            .as_mut()
+            .unwrap()
+            .models
+            .push(crate::oauth::Window {
+                name: Some("Fable".into()),
+                pct: Some(99.5),
+                resets_at: Some("2027-01-18T09:00:00Z".into()),
+                expected_pct: None,
+                ahead_of_pace: None,
+                will_last_to_reset: None,
+                projected_exhaustion_at: None,
+            });
+        assert_eq!(at(&model, true), Decision::Stay);
+        // Con un dato viejo de la otra, no se fía.
+        let mut stale = list.clone();
+        stale[1].usage_at = Some(now as u64 - FRESH_S - 1);
+        assert_eq!(at(&stale, true), Decision::Stay);
+        // Ni si no se puede pasar a ella.
+        let i = AutoInput {
+            active: 4,
+            may_expire: true,
+            skip: &[2],
+            ..input(&list, now)
+        };
+        assert_eq!(auto_decision(&i), Decision::Stay);
+        let mut relogin = list.clone();
+        relogin[1].relogin = true;
+        assert_eq!(at(&relogin, true), Decision::Stay);
+        // Sin dato de la activa, sí.
+        let mut unknown = list.clone();
+        unknown[0].usage_at = Some(now as u64 - FRESH_S - 1);
+        assert!(matches!(
+            at(&unknown, true),
+            Decision::Switch {
+                to: 2,
+                why: Why::Expiring5h { .. }
+            }
+        ));
+        // Antes que el cambio por la semana: si los dos valen, el de 5 h (caduca antes).
+        let mut both = list.clone();
+        both.push(acc5(
+            5,
+            10.0,
+            "2027-01-15T22:30:00Z",
+            30.0,
+            "2027-01-16T00:00:00Z",
+            now,
+        ));
+        assert!(matches!(
+            at(&both, true),
+            Decision::Switch {
+                to: 2,
+                why: Why::Expiring5h { .. }
+            }
+        ));
+        both.remove(1);
+        assert!(matches!(
+            at(&both, true),
+            Decision::Switch {
+                to: 5,
+                why: Why::Expiring { .. }
+            }
+        ));
+        // Si varias valen, la que antes se reinicia.
+        let mut two = list.clone();
+        two.push(acc5(
+            6,
+            50.0,
+            "2027-01-15T18:20:00Z",
+            10.0,
+            "2027-01-19T09:00:00Z",
+            now,
+        ));
+        assert!(matches!(
+            at(&two, true),
+            Decision::Switch {
+                to: 6,
+                why: Why::Expiring5h { .. }
+            }
+        ));
+        // La activa al límite: manda el cambio normal, que ya elige la 2.
+        let full = with(
+            0,
+            acc5(
+                4,
+                99.0,
+                "2027-01-15T21:49:00Z",
+                62.0,
+                "2027-01-20T09:00:00Z",
+                now,
+            ),
+        );
+        assert_eq!(
+            at(&full, true),
+            Decision::Switch {
+                to: 2,
+                why: Why::Limit { pct: 99.0 }
+            }
+        );
+    }
+
+    #[test]
+    fn next_account_spends_first_a_5h_window_about_to_reset() {
+        let now = crate::oauth::ts("2027-01-15T18:18:00Z").unwrap();
+        let list = spend_5h_case(now);
+        // La 3 reinicia antes su semana, pero la 2 pierde su ventana de 5 h en 12 min.
+        assert_eq!(next_account(&list, 4, &[], now), Some(2));
+        // Sin eso, por la semana.
+        let mut few = list.clone();
+        few[1] = acc5(
+            2,
+            95.0,
+            "2027-01-15T18:30:00Z",
+            81.0,
+            "2027-01-18T09:00:00Z",
+            now,
+        );
+        assert_eq!(next_account(&few, 4, &[], now), Some(3));
+        let mut later = list.clone();
+        later[1] = acc5(
+            2,
+            65.0,
+            "2027-01-15T19:30:00Z",
+            81.0,
+            "2027-01-18T09:00:00Z",
+            now,
+        );
+        assert_eq!(next_account(&later, 4, &[], now), Some(3));
+        let mut stale = list.clone();
+        stale[1].usage_at = Some(now as u64 - FRESH_S - 1);
+        assert_eq!(next_account(&stale, 4, &[], now), Some(3));
+        // Varias: la que antes la reinicia.
+        let mut two = list.clone();
+        two.push(acc5(
+            6,
+            50.0,
+            "2027-01-15T18:50:00Z",
+            10.0,
+            "2027-01-19T09:00:00Z",
+            now,
+        ));
+        assert_eq!(next_account(&two, 4, &[], now), Some(2));
+        assert_eq!(next_account(&two, 4, &[2], now), Some(6));
     }
 
     #[test]
