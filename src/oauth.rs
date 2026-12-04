@@ -22,7 +22,7 @@ const REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const BETA: &str = "oauth-2025-04-20";
-const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+pub(crate) const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
 /// El `system` que la API pide a los tokens de Claude Code.
 const CLAUDE_CODE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -389,6 +389,10 @@ pub enum PrimeError {
     RateLimited(Option<u64>),
     /// El token no vale.
     Unauthorized,
+    /// Anthropic no lo acepta (un 4xx, o no existe ninguno de los modelos): reintentar enseguida
+    /// no lo arregla.
+    Refused(String),
+    /// Red, servidor… se puede reintentar.
     Other(String),
 }
 
@@ -400,7 +404,7 @@ pub async fn prime(http: &reqwest::Client, access_token: &str) -> Result<&'stati
     prime_at(http, MESSAGES_URL, access_token, PRIME_MODELS).await
 }
 
-async fn prime_at(
+pub(crate) async fn prime_at(
     http: &reqwest::Client,
     url: &str,
     access_token: &str,
@@ -433,15 +437,18 @@ async fn prime_at(
                     continue;
                 }
                 // Solo el tipo de error: lo demás no hace falta en el registro.
-                return Err(PrimeError::Other(match err["error"]["type"].as_str() {
+                return Err(PrimeError::Refused(match err["error"]["type"].as_str() {
                     Some(t) => format!("HTTP {status}, {t}"),
                     None => format!("HTTP {status}"),
                 }));
             }
+            s @ 402..=499 => return Err(PrimeError::Refused(format!("HTTP {s}"))),
             s => return Err(PrimeError::Other(format!("HTTP {s}"))),
         }
     }
-    Err(PrimeError::Other("no existe ninguno de sus modelos".into()))
+    Err(PrimeError::Refused(
+        "no existe ninguno de sus modelos".into(),
+    ))
 }
 
 /// La API no conoce el modelo pedido: un 404, o un 400 cuyo error habla del modelo.
@@ -612,12 +619,12 @@ pub fn parse_usage(v: &Value, at: f64) -> Option<Usage> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Un `/v1/messages` de prueba: apunta lo que recibe y contesta lo que diga `answer` para
     /// cada modelo (estado, cuerpo y, si lo hay, `Retry-After`).
-    async fn fake_messages(
+    pub(crate) async fn fake_messages(
         answer: fn(&str) -> (u16, Value, Option<&'static str>),
     ) -> (
         String,
@@ -710,7 +717,7 @@ mod tests {
         let (url, _) =
             fake_messages(|_| (404, not_found("not_found_error", "model: x"), None)).await;
         let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
-        assert!(matches!(r, Err(PrimeError::Other(_))));
+        assert!(matches!(r, Err(PrimeError::Refused(_))));
     }
 
     #[tokio::test]
@@ -725,12 +732,19 @@ mod tests {
         })
         .await;
         match prime_at(&client(), &url, "tok-secreto", PRIME_MODELS).await {
-            Err(PrimeError::Other(e)) => {
+            Err(PrimeError::Refused(e)) => {
                 assert_eq!(e, "HTTP 400, invalid_request_error");
             }
             _ => panic!("tenía que fallar"),
         }
         assert_eq!(seen.lock().unwrap().len(), 1);
+        // Un 403 tampoco se arregla reintentando; un 500 sí puede.
+        let (url, _) = fake_messages(|_| (403, serde_json::json!({}), None)).await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Err(PrimeError::Refused(e)) if e == "HTTP 403"));
+        let (url, _) = fake_messages(|_| (500, serde_json::json!({}), None)).await;
+        let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
+        assert!(matches!(r, Err(PrimeError::Other(e)) if e == "HTTP 500"));
         // Demasiadas peticiones, con su espera.
         let (url, seen) = fake_messages(|_| (429, serde_json::json!({}), Some("30"))).await;
         let r = prime_at(&client(), &url, "tok", PRIME_MODELS).await;
