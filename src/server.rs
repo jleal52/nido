@@ -864,6 +864,8 @@ impl AppState {
             .collect();
         let models = self.models();
         let mut alive_ids = Vec::new();
+        // Las que acaban de parar con la cuenta por defecto: ¿fue por el límite?
+        let mut limit_checks: Vec<ClaudeLink> = Vec::new();
         for s in sessions {
             let alive = launch::is_alive(&self.paths, &s.id);
             if alive {
@@ -920,6 +922,13 @@ impl AppState {
                 .flatten();
             let mut finished = s.finished;
             if prev.as_deref() == Some("busy") && status.as_deref() != Some("busy") {
+                // Ha parado: si fue por el límite de uso de la cuenta por defecto, se avisa a
+                // las cuentas (con el cambio automático, pasa ya a otra). Solo al parar: así no
+                // cuentan las que ya estaban paradas, ni las que siguen con el aviso tras un
+                // cambio.
+                if let Some(l) = link.as_ref().filter(|l| l.account.is_none()) {
+                    limit_checks.push(l.clone());
+                }
                 finished = now_ms();
                 let _ = reg.update(&s.id, |x| x.finished = finished);
                 let kind = if status.as_deref() == Some("waiting") {
@@ -996,6 +1005,27 @@ impl AppState {
             changed
         });
         drop(reg);
+        if !limit_checks.is_empty() && self.accounts.view().auto_switch {
+            let accounts = self.accounts.clone();
+            let home = self.paths.home.clone();
+            tokio::spawn(async move {
+                let limited = tokio::task::spawn_blocking(move || {
+                    limit_checks.iter().any(|l| {
+                        let config = l
+                            .config_dir
+                            .clone()
+                            .unwrap_or_else(|| claude::default_config_dir(&home));
+                        crate::transcript::find(&config, &l.session_id)
+                            .is_some_and(|p| crate::transcript::stopped_by_limit(&p))
+                    })
+                })
+                .await
+                .unwrap_or(false);
+                if limited {
+                    accounts.limit_seen().await;
+                }
+            });
+        }
         self.adopt_daemons(alive_ids);
         self.refresh_models(targets).await;
     }
@@ -2893,15 +2923,20 @@ pub fn background_json(bg: &prompt::Background) -> serde_json::Value {
 }
 
 /// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
-/// en segundo plano (aunque él esté esperando, siguen trabajando).
+/// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
+/// el límite de uso (ver `Accounts::limit_seen`).
 fn spawn_background(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Las que tenían el aviso del límite en pantalla la vez anterior (`None` la primera: lo
+        // que ya estaba al arrancar nido no es nuevo).
+        let mut limited: Option<std::collections::HashSet<String>> = None;
         loop {
             tick.tick().await;
             let sessions = state.views.borrow().sessions.clone();
             let mut seen = std::collections::HashMap::new();
+            let mut limited_now = std::collections::HashSet::new();
             for s in sessions {
                 if !s.alive || !s.claude.as_ref().is_some_and(|c| c.running) {
                     continue;
@@ -2923,7 +2958,20 @@ fn spawn_background(state: Arc<AppState>) {
                 if let Some(bg) = prompt::background(&text) {
                     seen.insert(s.id.clone(), background_json(&bg));
                 }
+                if s.claude.as_ref().is_some_and(|c| c.account.is_none())
+                    && prompt::limit_on_screen(&text)
+                {
+                    limited_now.insert(s.id.clone());
+                }
             }
+            // Un aviso del límite que no estaba: la cuenta por defecto se ha quedado sin uso.
+            if limited
+                .as_ref()
+                .is_some_and(|before| limited_now.iter().any(|id| !before.contains(id)))
+            {
+                state.accounts.limit_seen().await;
+            }
+            limited = Some(limited_now);
             let changed = {
                 let mut cur = state.background.lock().expect("segundo plano");
                 // Sin cambios de qué hay (el «desde» se mueve un poco en cada lectura): no se avisa.

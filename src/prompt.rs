@@ -2115,6 +2115,12 @@ pub fn waiting_for_limit(screen: &str) -> bool {
     strip_sgr(screen).contains("esc to cancel the wait")
 }
 
+/// Claude se ha quedado parado por el límite de uso: su menú («What do you want to do?») o la
+/// espera a que se renueve.
+pub fn limit_on_screen(screen: &str) -> bool {
+    parse(screen).is_some_and(|m| m.kind == Kind::Limit) || waiting_for_limit(screen)
+}
+
 /// El aviso de `--dangerously-load-development-channels`, leído fila a fila: los channels que
 /// lista y si el cursor está en «1. I am using this for local development» (la opción que nido
 /// acepta). Cada fila tiene que ser exactamente la del aviso y en su orden: el rótulo, la fila de
@@ -2335,9 +2341,7 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stopped: bool,
 ) -> Result<bool, String> {
     let text = scr.read().await?;
-    let menu = parse(&text);
-    let on_screen =
-        menu.as_ref().is_some_and(|m| m.kind == Kind::Limit) || waiting_for_limit(&text);
+    let on_screen = limit_on_screen(&text);
     if !stopped && !on_screen {
         return Ok(false);
     }
@@ -3571,6 +3575,11 @@ Compound command contains cd with write operation - manual approval required to 
         assert_eq!(m.title.as_deref(), Some("What do you want to do?"));
         assert!(waiting_for_limit(
             "Claude Code will continue automatically at 5pm. Keep this session open; it may still pause for permission prompts. Press esc to cancel the wait."
+        ));
+        assert!(limit_on_screen(s));
+        assert!(limit_on_screen("Press esc to cancel the wait."));
+        assert!(!limit_on_screen(
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
         ));
     }
 
