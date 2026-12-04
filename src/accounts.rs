@@ -283,6 +283,9 @@ struct Timing {
     /// El cambio (`switched_ms`) tras el que ya se retomaron las sesiones por un aviso de la
     /// cuenta de antes: una vez por cambio.
     resumed_for: Option<u64>,
+    /// Cuándo se retomaron por última vez las sesiones paradas tras un cambio (ms desde 1970):
+    /// un aviso posterior ya es de la cuenta nueva, aunque caiga en los [`SWITCH_SETTLE_MS`].
+    resumed_ms: Option<u64>,
     /// Cuentas que se quedaron sin uso según una sesión, hasta cuándo (segundos desde 1970).
     exhausted: HashMap<u32, f64>,
     /// El último cambio automático, para enseñarlo.
@@ -402,11 +405,18 @@ impl Accounts {
         self.note_limit(at, oauth::now_ms()).await;
     }
 
+    /// Las sesiones paradas por el límite ya se han retomado tras un cambio de cuenta: lo que
+    /// avisen desde ahora es de la cuenta nueva (ver [`Self::note_limit`]).
+    pub async fn resumed(&self) {
+        self.inner.lock().await.timing.resumed_ms = Some(oauth::now_ms());
+    }
+
     /// Con el cambio automático encendido, un aviso de límite reciente (de menos de
     /// [`NOTICE_MAX_AGE_MS`]; sin hora no se sabe) da la activa por agotada, sin esperar a medirla,
     /// y se pasa a la siguiente. Si es de antes del último cambio (o de los
-    /// [`SWITCH_SETTLE_MS`] siguientes), es de la cuenta de antes: solo se retoman las sesiones
-    /// paradas (`auto_switched`), una vez por cambio.
+    /// [`SWITCH_SETTLE_MS`] siguientes, salvo que sea de después de retomar las sesiones), es de
+    /// la cuenta de antes: solo se retoman las sesiones paradas (`auto_switched`), una vez por
+    /// cambio.
     async fn note_limit(&self, at: u64, now: u64) {
         let mut inner = self.inner.lock().await;
         if !inner.file.auto_switch || at == 0 || now.saturating_sub(at) > NOTICE_MAX_AGE_MS {
@@ -414,6 +424,7 @@ impl Accounts {
         }
         if let Some(sw) = inner.timing.switched_ms
             && at <= sw + SWITCH_SETTLE_MS
+            && !inner.timing.resumed_ms.is_some_and(|r| r >= sw && at > r)
         {
             if inner.timing.resumed_for == Some(sw) {
                 return;
@@ -2484,6 +2495,30 @@ mod tests {
         // Otro cambio: se puede retomar otra vez.
         acc.inner.lock().await.timing.switched_ms = Some(now - 5_000);
         acc.note_limit(now - 6_000, now).await;
+        assert!(notified(acc.auto_switched()).await);
+        // Ya retomadas, un aviso posterior es de la cuenta nueva, aunque caiga en los 10 s.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.resumed_ms = Some(now - 3_000);
+        }
+        acc.note_limit(now - 4_000, now).await;
+        assert_eq!(
+            seen().await,
+            None,
+            "anterior a retomar: de la cuenta de antes"
+        );
+        acc.note_limit(now - 2_000, now).await;
+        assert_eq!(seen().await, Some(now - 2_000));
+        assert!(notified(&acc.kick).await);
+        // Lo retomado tras un cambio anterior no cuenta para el siguiente.
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.timing.limit_seen = None;
+            inner.timing.switched_ms = Some(now - 1_000);
+        }
+        acc.note_limit(now - 500, now).await;
+        assert_eq!(seen().await, None);
         assert!(notified(acc.auto_switched()).await);
     }
 

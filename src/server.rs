@@ -3944,6 +3944,9 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
             Err(e) => eprintln!("nido: {} no se pudo retomar tras el límite: {e}", s.name),
         }
     }
+    if !resumed.is_empty() {
+        st.accounts.resumed().await;
+    }
     resumed
 }
 
