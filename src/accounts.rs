@@ -87,6 +87,9 @@ const EXPIRING_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Tras mandar (o no poder mandar) el mensaje que arranca la ventana de 5 h de una cuenta, no se
 /// vuelve a probar con ella hasta pasado esto.
 const PRIME_RETRY: Duration = Duration::from_secs(600);
+/// Con la ventana de 5 h arrancada según las cabeceras del arranque, no se vuelve a probar hasta
+/// esto después de su reinicio (segundos).
+const PRIME_AFTER_RESET_S: f64 = 60.0;
 /// Si arrancó se ve en la primera medida normal de la cuenta desde esto después del mensaje (s).
 const PRIME_CHECK_AFTER_S: u64 = 60;
 /// Una comprobación del arranque sin medida posterior se olvida pasado esto (segundos).
@@ -294,6 +297,9 @@ struct Timing {
     prime_next: HashMap<u32, Instant>,
     /// Cuentas con el mensaje de arranque mandado y sin comprobar aún, desde cuándo (segundos).
     prime_check: HashMap<u32, u64>,
+    /// Cuentas con la ventana de 5 h arrancada según las cabeceras de la respuesta a su
+    /// arranque: cuándo se reinicia (segundos desde 1970), aunque la API de uso aún no la enseñe.
+    primed: HashMap<u32, f64>,
     /// El último fallo al arrancarla, para no repetirlo en el registro.
     prime_failing: HashMap<u32, String>,
     /// Arranques seguidos que no han contado (o que Anthropic ha rechazado), por cuenta.
@@ -567,6 +573,11 @@ impl Accounts {
                 .filter(|n| {
                     !inner.timing.prime_check.contains_key(n)
                         && inner.timing.prime_next.get(n).is_none_or(|t| *t <= at)
+                        && inner
+                            .timing
+                            .primed
+                            .get(n)
+                            .is_none_or(|r| *r + PRIME_AFTER_RESET_S <= now as f64)
                 })
                 .collect()
         };
@@ -641,10 +652,32 @@ impl Accounts {
                 oauth::prime_at(&self.http, &self.prime_url, &token, oauth::PRIME_MODELS).await;
             let mut inner = self.inner.lock().await;
             let (msg, wait) = match sent {
-                Ok(_) => {
+                Ok(primed) => {
+                    eprintln!("{}", prime_said(number, &primed));
                     inner.timing.prime_failing.remove(&number);
-                    inner.timing.prime_check.insert(number, now_s());
-                    prime_later(&mut inner, number, PRIME_RETRY);
+                    let now = now_s();
+                    match primed.five_hour_reset.filter(|r| *r > now as f64) {
+                        // Las cabeceras ya dicen que ha arrancado: hasta su reinicio, nada más.
+                        Some(r) => {
+                            eprintln!(
+                                "nido: ventana de 5 h de la cuenta {number} arrancada (se reinicia a las {})",
+                                clock(r)
+                            );
+                            inner.timing.prime_fails.remove(&number);
+                            inner.timing.prime_check.remove(&number);
+                            inner.timing.primed.insert(number, r);
+                            prime_later(
+                                &mut inner,
+                                number,
+                                Duration::from_secs_f64(r + PRIME_AFTER_RESET_S - now as f64),
+                            );
+                        }
+                        // Lo dice la medida siguiente (`check_primes`).
+                        None => {
+                            inner.timing.prime_check.insert(number, now);
+                            prime_later(&mut inner, number, PRIME_RETRY);
+                        }
+                    }
                     return true;
                 }
                 Err(PrimeError::Unauthorized) if !active && !retried => {
@@ -1517,6 +1550,7 @@ impl Accounts {
         let t = &mut inner.timing;
         t.prime_next.remove(&number);
         t.prime_check.remove(&number);
+        t.primed.remove(&number);
         t.prime_failing.remove(&number);
         t.prime_fails.remove(&number);
         let _ = std::fs::remove_file(self.creds_path(number));
@@ -1696,7 +1730,12 @@ fn every_for(inner: &Inner, number: u32, active: bool, now: f64, at: Instant) ->
         .find(|a| a.number == number)
         .and_then(|a| a.usage.as_ref());
     let every = if !active {
-        others_every(usage, now, prime_watch(&inner.file, number, now as u64))
+        others_every(
+            usage,
+            now,
+            prime_watch(&inner.file, number, now as u64),
+            inner.timing.primed.get(&number).copied(),
+        )
     } else if inner.file.auto_switch
         && next_account(
             &inner.file.accounts,
@@ -1814,9 +1853,10 @@ fn reset_auto(inner: &mut Inner, on: bool) {
 /// Cuándo medir otra vez una cuenta que no es la activa: cada [`OTHERS_EVERY`]. Si se arrancan
 /// las ventanas de 5 h (`watch`) y la suya se reinicia antes, justo después (un minuto), para
 /// ver el reinicio enseguida y arrancarla.
-fn others_every(usage: Option<&Usage>, now: f64, watch: bool) -> Duration {
+fn others_every(usage: Option<&Usage>, now: f64, watch: bool, primed: Option<f64>) -> Duration {
     match usage
         .and_then(|u| five_hour_reset(u, now))
+        .or(primed.filter(|r| *r > now))
         .filter(|_| watch)
     {
         Some(r) => Duration::from_secs_f64(
@@ -1824,6 +1864,24 @@ fn others_every(usage: Option<&Usage>, now: f64, watch: bool) -> Duration {
         ),
         None => OTHERS_EVERY,
     }
+}
+
+/// La línea del registro de un arranque de la ventana de 5 h: el modelo y las cabeceras de
+/// límite de la respuesta (solo esas: ver [`oauth::LIMIT_HEADERS`]).
+fn prime_said(number: u32, p: &oauth::Primed) -> String {
+    let limits = if p.limits.is_empty() {
+        "sin cabeceras de límite".to_owned()
+    } else {
+        p.limits
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "nido: arranque de la ventana de 5 h de la cuenta {number} ({}): {limits}",
+        p.model
+    )
 }
 
 /// Cuándo se reinicia la ventana de 5 h, si está en marcha.
@@ -2710,27 +2768,41 @@ mod tests {
         // Se reinicia dentro de 5 min: se mide un minuto después.
         let soon = u("2027-01-15T08:05:00Z");
         assert_eq!(
-            others_every(Some(&soon), now, true),
+            others_every(Some(&soon), now, true, None),
             Duration::from_secs(360)
         );
         // Sin arrancar ventanas, como siempre.
-        assert_eq!(others_every(Some(&soon), now, false), OTHERS_EVERY);
+        assert_eq!(others_every(Some(&soon), now, false, None), OTHERS_EVERY);
         // Más tarde que la medida de siempre, o ya reiniciada: como siempre.
         let later = u("2027-01-15T10:00:00Z");
-        assert_eq!(others_every(Some(&later), now, true), OTHERS_EVERY);
+        assert_eq!(others_every(Some(&later), now, true, None), OTHERS_EVERY);
         let gone = u("2027-01-15T07:00:00Z");
-        assert_eq!(others_every(Some(&gone), now, true), OTHERS_EVERY);
-        assert_eq!(others_every(None, now, true), OTHERS_EVERY);
+        assert_eq!(others_every(Some(&gone), now, true, None), OTHERS_EVERY);
+        assert_eq!(others_every(None, now, true, None), OTHERS_EVERY);
         // Justo encima: no menos de 30 s.
         let now_ish = u("2027-01-15T07:59:30Z");
         assert_eq!(
-            others_every(Some(&now_ish), now - 60.0, true),
+            others_every(Some(&now_ish), now - 60.0, true, None),
             Duration::from_secs(90)
         );
         let edge = u("2027-01-15T08:00:01Z");
         assert_eq!(
-            others_every(Some(&edge), now + 0.5, true).as_secs_f64(),
+            others_every(Some(&edge), now + 0.5, true, None).as_secs_f64(),
             60.5
+        );
+        // Sin ventana en la medida, pero arrancada según las cabeceras de su arranque: igual.
+        assert_eq!(
+            others_every(None, now, true, Some(now + 300.0)),
+            Duration::from_secs(360)
+        );
+        assert_eq!(
+            others_every(Some(&later), now, true, Some(now + 300.0)),
+            OTHERS_EVERY,
+            "manda la medida"
+        );
+        assert_eq!(
+            others_every(None, now, true, Some(now - 10.0)),
+            OTHERS_EVERY
         );
     }
 
@@ -2909,6 +2981,92 @@ mod tests {
         assert!(!acc.prime_with(2, false, Some(&claude)).await);
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(acc.inner.lock().await.timing.prime_next[&2] > Instant::now());
+    }
+
+    /// Si la respuesta al arranque trae el reinicio de 5 h, ha arrancado: sin esperar a la
+    /// medida, y sin volver a probar hasta pasado ese reinicio. Sin él, lo dice la medida.
+    #[tokio::test]
+    async fn a_prime_whose_headers_bring_the_reset_counts_as_started() {
+        let (url, _) = crate::oauth::tests::fake_messages_with(|_| {
+            let reset = (oauth::now_ms() / 1000 + 3 * 3600).to_string();
+            (
+                200,
+                serde_json::json!({}),
+                vec![
+                    ("anthropic-ratelimit-unified-5h-reset".into(), reset),
+                    (
+                        "anthropic-ratelimit-unified-5h-status".into(),
+                        "allowed".into(),
+                    ),
+                    ("set-cookie".into(), "sesion=secreta".into()),
+                ],
+            )
+        })
+        .await;
+        let (_dir, mut acc) = temp_accounts();
+        Arc::get_mut(&mut acc).unwrap().prime_url = url;
+        let far = oauth::now_ms() + 86_400_000;
+        {
+            let mut inner = acc.inner.lock().await;
+            inner.file.auto_switch = true;
+            inner.file.accounts = vec![self::acc(1, 0.0, 0.0, "2027-01-20T00:00:00Z")];
+            inner.timing.prime_fails.insert(1, 2);
+        }
+        let claude = serde_json::json!({"accessToken": "t", "expiresAt": far});
+        assert!(acc.prime_with(1, true, Some(&claude)).await);
+        {
+            let inner = acc.inner.lock().await;
+            assert!(!inner.timing.prime_check.contains_key(&1));
+            assert!(!inner.timing.prime_fails.contains_key(&1));
+            let reset = inner.timing.primed[&1];
+            assert!((reset - (now_s() + 3 * 3600) as f64).abs() < 5.0);
+            assert!(
+                inner.timing.prime_next[&1] > Instant::now() + Duration::from_secs(3 * 3600 + 30)
+            );
+        }
+        // Sin cabeceras: lo comprueba la medida siguiente, como siempre.
+        let (url, _) =
+            crate::oauth::tests::fake_messages(|_| (200, serde_json::json!({}), None)).await;
+        Arc::get_mut(&mut acc).unwrap().prime_url = url;
+        acc.inner.lock().await.timing.prime_next.clear();
+        acc.inner.lock().await.timing.primed.clear();
+        assert!(acc.prime_with(1, true, Some(&claude)).await);
+        let inner = acc.inner.lock().await;
+        assert!(inner.timing.prime_check.contains_key(&1));
+        assert!(!inner.timing.primed.contains_key(&1));
+        assert!(inner.timing.prime_next[&1] <= Instant::now() + PRIME_RETRY);
+    }
+
+    #[test]
+    fn the_prime_log_line_has_only_the_limit_headers() {
+        let p = oauth::Primed {
+            model: "claude-haiku-5-5",
+            limits: vec![
+                (
+                    "anthropic-ratelimit-unified-5h-reset".into(),
+                    "1800003600".into(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-status".into(),
+                    "allowed".into(),
+                ),
+            ],
+            five_hour_reset: Some(1_800_003_600.0),
+        };
+        assert_eq!(
+            prime_said(4, &p),
+            "nido: arranque de la ventana de 5 h de la cuenta 4 (claude-haiku-5-5): \
+             anthropic-ratelimit-unified-5h-reset=1800003600, anthropic-ratelimit-unified-status=allowed"
+        );
+        let none = oauth::Primed {
+            limits: vec![],
+            five_hour_reset: None,
+            ..p
+        };
+        assert_eq!(
+            prime_said(12, &none),
+            "nido: arranque de la ventana de 5 h de la cuenta 12 (claude-haiku-5-5): sin cabeceras de límite"
+        );
     }
 
     #[tokio::test]
