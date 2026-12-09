@@ -3399,8 +3399,10 @@ fn spawn_background(state: Arc<AppState>) {
                 }
                 // Si se ha parado a medias por eso (sin pregunta: Claude no la hace hasta que se
                 // le manda algo), se le dice que siga. Solo se mira la transcripción con el aviso
-                // rojo en pantalla.
-                let stop = if !asking && prompt::other_account_notice(&text) {
+                // rojo en pantalla. Las de utebo/ia no son de ninguna cuenta de Claude: no se
+                // retoman por esto (como tampoco tras el límite, ver `claude_account`).
+                let stop = if s.provider.is_none() && !asking && prompt::other_account_notice(&text)
+                {
                     other_account_stop_of(&state, &s.id).await
                 } else {
                     None
