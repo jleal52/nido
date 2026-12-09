@@ -302,6 +302,118 @@ impl Subscriptions {
     }
 }
 
+// ---------- Qué ha cambiado ----------
+
+/// Lo que se ve de una sesión de aquí en cada vuelta: de la lista de sesiones (`views`) y del
+/// registro (`finished`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snap {
+    pub id: String,
+    pub name: String,
+    pub alive: bool,
+    /// Su Claude está en marcha.
+    pub running: bool,
+    /// El estado que da su Claude: `busy`, `idle`, `waiting` (espera una respuesta)…
+    pub status: Option<String>,
+    /// Cuándo acabó de trabajar por última vez (ms; lo sella el escaneo en cada «busy → otro»):
+    /// si avanza, acabó un turno, aunque entre dos vueltas haya vuelto a trabajar.
+    pub finished: u64,
+}
+
+impl Snap {
+    /// Espera una respuesta, un permiso o que se apruebe un plan.
+    pub fn waiting(&self) -> bool {
+        self.alive && self.running && self.status.as_deref() == Some("waiting")
+    }
+}
+
+/// Un cambio de una sesión, antes de mirar su transcripción y su pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Started,
+    Stopped,
+    /// Acabó de trabajar; con `waiting`, se quedó esperando una respuesta.
+    TurnEnd {
+        waiting: bool,
+    },
+    /// Se quedó esperando una respuesta sin venir de trabajar.
+    Asked,
+}
+
+/// Qué ha cambiado de `prev` a `now`. `asked`: ya se avisó de la espera de ahora (una pregunta,
+/// un aviso). La primera vez que se ve una sesión es la línea base: nada. Al pararse, solo
+/// `Stopped` (lo que hiciera su Claude al irse no es un fin de turno); al arrancar, solo
+/// `Started`. Un fin de turno, solo con su Claude en marcha.
+pub fn changes(prev: Option<&Snap>, now: &Snap, asked: bool) -> Vec<Change> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    match (prev.alive, now.alive) {
+        (true, false) => return vec![Change::Stopped],
+        (false, true) => return vec![Change::Started],
+        (false, false) => return Vec::new(),
+        (true, true) => {}
+    }
+    if !now.running {
+        return Vec::new();
+    }
+    if now.finished > prev.finished {
+        vec![Change::TurnEnd {
+            waiting: now.waiting(),
+        }]
+    } else if now.waiting() && !asked {
+        vec![Change::Asked]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Lo que se ve en la pantalla cuando una sesión espera: una pregunta o el menú del límite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Question,
+    Limit,
+    /// No se pudo leer, o no se reconoce el menú.
+    Unknown,
+}
+
+/// De qué avisar (de más a menos concreto, ver `Subscriptions::take`) por un cambio, una vez
+/// mirado si la transcripción dice que se paró por el límite o por otra cuenta (`limited`: uno
+/// nuevo, que no se había avisado) y qué hay en la pantalla si espera. El límite, a quien no lo
+/// pidió pero sí el fin del turno, le llega como fin del turno: también acabó de trabajar.
+pub fn choices(change: Change, limited: bool, screen: Screen) -> Vec<Event> {
+    match change {
+        Change::Started => vec![Event::Started],
+        Change::Stopped => vec![Event::Stopped],
+        Change::TurnEnd { .. } if limited => vec![Event::Limit, Event::TurnDone],
+        Change::TurnEnd { waiting: true } if screen == Screen::Limit => {
+            vec![Event::Limit, Event::TurnDone]
+        }
+        Change::TurnEnd { waiting: true } => vec![Event::Question],
+        Change::TurnEnd { waiting: false } => vec![Event::TurnDone],
+        // El menú del límite sin venir de trabajar: ya se avisó al pararse (o no era nuevo).
+        Change::Asked if screen == Screen::Limit => Vec::new(),
+        Change::Asked => vec![Event::Question],
+    }
+}
+
+/// Las primeras `max` letras de `text` (de otra sesión): sin caracteres de control (salvo los
+/// saltos de línea), sin espacios de más a los lados y con «…» si se cortó.
+pub fn excerpt(text: &str, max: usize) -> String {
+    let clean: String = text
+        .trim()
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    let mut out: String = clean.chars().take(max).collect();
+    if clean.chars().count() > max {
+        out = out.trim_end().to_owned();
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +607,134 @@ mod tests {
         );
         assert!(s.take("x", &[Event::Question]).is_empty());
         assert!(s.take("otra", &[Event::Started]).is_empty());
+    }
+
+    fn snap(alive: bool, status: Option<&str>, finished: u64) -> Snap {
+        Snap {
+            id: "x".into(),
+            name: "equis".into(),
+            alive,
+            running: alive && status.is_some(),
+            status: status.map(str::to_owned),
+            finished,
+        }
+    }
+
+    #[test]
+    fn the_first_look_is_the_baseline() {
+        for now in [
+            snap(true, Some("waiting"), 5),
+            snap(true, Some("idle"), 5),
+            snap(false, None, 0),
+        ] {
+            assert!(changes(None, &now, false).is_empty(), "{now:?}");
+        }
+    }
+
+    #[test]
+    fn start_and_stop() {
+        let off = snap(false, None, 1);
+        let on = snap(true, Some("idle"), 1);
+        assert_eq!(changes(Some(&off), &on, false), [Change::Started]);
+        assert_eq!(changes(Some(&on), &off, false), [Change::Stopped]);
+        assert!(changes(Some(&off), &off, false).is_empty());
+        // Parada mientras trabajaba (el escaneo sella `finished` al irse su Claude): solo eso.
+        let busy = snap(true, Some("busy"), 1);
+        assert_eq!(
+            changes(Some(&busy), &snap(false, None, 9), false),
+            [Change::Stopped]
+        );
+        // Su Claude se fue y la sesión sigue (una shell): no es un fin de turno.
+        let gone = Snap {
+            running: false,
+            status: None,
+            ..snap(true, None, 9)
+        };
+        assert!(changes(Some(&busy), &gone, false).is_empty());
+        // Arranca con una pregunta en pantalla: solo el arranque (la pregunta, a la vuelta
+        // siguiente).
+        let asking = snap(true, Some("waiting"), 1);
+        assert_eq!(changes(Some(&off), &asking, false), [Change::Started]);
+        assert_eq!(changes(Some(&asking), &asking, false), [Change::Asked]);
+    }
+
+    #[test]
+    fn a_turn_ends_once_per_finish() {
+        let busy = snap(true, Some("busy"), 1);
+        let idle = snap(true, Some("idle"), 2);
+        assert_eq!(
+            changes(Some(&busy), &idle, false),
+            [Change::TurnEnd { waiting: false }]
+        );
+        // Sin trabajar entre medias, no se repite.
+        assert!(changes(Some(&idle), &idle, false).is_empty());
+        assert!(changes(Some(&idle), &snap(true, Some("busy"), 2), false).is_empty());
+        // Acabó y volvió a trabajar entre dos vueltas: `finished` lo dice.
+        assert_eq!(
+            changes(Some(&busy), &snap(true, Some("busy"), 3), false),
+            [Change::TurnEnd { waiting: false }]
+        );
+        // Acabó preguntando.
+        let asking = snap(true, Some("waiting"), 3);
+        assert_eq!(
+            changes(Some(&busy), &asking, false),
+            [Change::TurnEnd { waiting: true }]
+        );
+    }
+
+    #[test]
+    fn a_question_once_while_it_waits() {
+        let idle = snap(true, Some("idle"), 1);
+        let asking = snap(true, Some("waiting"), 1);
+        assert_eq!(changes(Some(&idle), &asking, false), [Change::Asked]);
+        // Ya avisada: mientras siga esperando, nada (aunque la pantalla no se pueda leer).
+        assert!(changes(Some(&asking), &asking, true).is_empty());
+        assert!(changes(Some(&idle), &asking, true).is_empty());
+    }
+
+    #[test]
+    fn what_to_tell() {
+        let end = Change::TurnEnd { waiting: false };
+        let ask = Change::TurnEnd { waiting: true };
+        assert_eq!(choices(end, false, Screen::Unknown), [Event::TurnDone]);
+        assert_eq!(
+            choices(end, true, Screen::Unknown),
+            [Event::Limit, Event::TurnDone]
+        );
+        assert_eq!(choices(ask, false, Screen::Question), [Event::Question]);
+        assert_eq!(choices(ask, false, Screen::Unknown), [Event::Question]);
+        // El menú del límite no es una pregunta.
+        assert_eq!(
+            choices(ask, false, Screen::Limit),
+            [Event::Limit, Event::TurnDone]
+        );
+        assert_eq!(
+            choices(ask, true, Screen::Question),
+            [Event::Limit, Event::TurnDone]
+        );
+        assert!(choices(Change::Asked, false, Screen::Limit).is_empty());
+        assert_eq!(
+            choices(Change::Asked, false, Screen::Unknown),
+            [Event::Question]
+        );
+        assert_eq!(
+            choices(Change::Started, true, Screen::Limit),
+            [Event::Started]
+        );
+        assert_eq!(
+            choices(Change::Stopped, false, Screen::Unknown),
+            [Event::Stopped]
+        );
+    }
+
+    #[test]
+    fn excerpts_are_cut_by_characters() {
+        assert_eq!(excerpt("  hola\tque\u{7}tal \n", 300), "hola quetal");
+        let long = "ñ".repeat(301);
+        let cut = excerpt(&long, 300);
+        assert_eq!(cut.chars().count(), 301);
+        assert!(cut.ends_with("ñ…"));
+        assert_eq!(excerpt("a\nb", 300), "a\nb");
+        assert_eq!(excerpt("uno dos", 4), "uno…");
     }
 }
