@@ -88,10 +88,11 @@ impl Paths {
     }
 
     /// ¿Va como privilegiada la sesión `s`? Su marca, salvo la de «consultas» de la voz, que va
-    /// aislada y nunca lo es. Lo único que lo decide: al arrancarla, al llamar ella (las
-    /// herramientas del MCP) y en lo que ven la web y la app.
+    /// aislada y nunca lo es, y las de utebo/ia (`provider`: otro modelo, que no maneja las
+    /// demás sesiones). Lo único que lo decide: al arrancarla, al llamar ella (las herramientas
+    /// del MCP) y en lo que ven la web y la app.
     pub fn privileged(&self, s: &Session) -> bool {
-        s.privileged && !self.is_consultas(&s.cwd)
+        s.privileged && s.provider.is_none() && !self.is_consultas(&s.cwd)
     }
 
     /// ¿Es `cwd` la carpeta de «consultas»? Por la ruta, no por el nombre de la sesión: una que
@@ -1587,6 +1588,15 @@ mod tests {
         let cfg = holder_config(&p, &c, 80, 24).unwrap();
         assert!(!cfg.argv.iter().any(|a| a == skip), "{:?}", cfg.argv);
         assert!(!privileged_env(&cfg));
+
+        // Una de utebo/ia, tampoco (aunque tuviera la marca).
+        let mut u = claude_session(false);
+        u.privileged = true;
+        assert!(p.privileged(&u));
+        u.provider = Some(crate::utebo::Provider::Utebo {
+            model: "glm".into(),
+        });
+        assert!(!p.privileged(&u));
     }
 
     #[test]

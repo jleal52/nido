@@ -529,6 +529,10 @@ const TABLE: &[(&str, &str)] = &[
         "the voice's queries session cannot be privileged",
     ),
     (
+        "una sesión de utebo/ia no puede ser privilegiada",
+        "a utebo/ia session cannot be privileged",
+    ),
+    (
         "está trabajando: reiniciarla cortaría su turno",
         "it is working: restarting it would cut its turn short",
     ),
@@ -1879,6 +1883,10 @@ mod tests {
         assert_eq!(
             english("la sesión de consultas de la voz no puede ser privilegiada"),
             "the voice's queries session cannot be privileged"
+        );
+        assert_eq!(
+            english("una sesión de utebo/ia no puede ser privilegiada"),
+            "a utebo/ia session cannot be privileged"
         );
         assert_eq!(
             english(crate::server::PRIVILEGE_WORKING),

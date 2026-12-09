@@ -5759,6 +5759,10 @@ pub const PRIVILEGE_WORKING: &str = "está trabajando: reiniciarla cortaría su 
 /// marca.
 pub const PRIVILEGE_STARTED: &str = "la sesión acaba de arrancar: vuelve a intentarlo";
 
+/// Lo que dice `api_privilege` al marcar una sesión de utebo/ia: otro modelo no maneja las demás
+/// sesiones (ver `Paths::privileged`).
+pub const UTEBO_NOT_PRIVILEGED: &str = "una sesión de utebo/ia no puede ser privilegiada";
+
 /// Lo que dice `api_privilege` a una petición que viene de una sesión (y `nido privilege` desde
 /// dentro de una).
 pub const PRIVILEGE_ONLY_USER: &str = "la marca de privilegiada solo la cambia el usuario, desde \
@@ -5832,6 +5836,9 @@ async fn api_privilege(
             StatusCode::BAD_REQUEST,
             "la sesión de consultas de la voz no puede ser privilegiada",
         );
+    }
+    if req.on && s.provider.is_some() {
+        return error(StatusCode::BAD_REQUEST, UTEBO_NOT_PRIVILEGED);
     }
     let alive = launch::is_alive(&st.paths, &s.id);
     let working = alive && crate::mcp_api::working(&st, &s.id).await;
