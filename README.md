@@ -174,6 +174,11 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
 - `read`: what a session has said since it was last read, its state and its pending question.
 - `open`, `answer` and `close`: open a new Claude session (a child) in a folder on any computer
   in the group, answer its questions and permission requests, and close it.
+- `rename`: change a session's nido name (the one shown by `sessions`, the web app and the mobile
+  app), like `PATCH /api/v1/sessions/{id}`. Without `session`, it renames the calling session;
+  otherwise, one it opened with `open`, on any computer in the group (a privileged session, any
+  one but the other privileged ones). The name follows the usual rules: unique on its computer,
+  and it can't be `nido`.
 - `start` and `stop`: start a stopped Claude session on any computer in the group, picking up its
   conversation, and stop one (its conversation is kept). `stop` refuses a session that is working,
   has a pending question or has subagents or commands running in the background, unless asked with
@@ -262,9 +267,9 @@ What nido changes in your Claude setup:
   phone app see, without asking: a change can be undone by hand, but there is no history, and a
   tricked session could empty descriptions and notes, rename or archive. They don't touch any
   session. `board_delete` (deleting from the board, cascading; a deletion can't be undone, and there
-  is no trash) is not on the list, and neither are `open`, `answer`, `close`, `start` and `stop`,
-  which act on other sessions: they go through Claude's usual permission prompt (in auto mode, its
-  classifier decides).
+  is no trash) is not on the list, and neither are `open`, `answer`, `close`, `rename`, `start` and
+  `stop`, which act on other sessions: they go through Claude's usual permission prompt (in auto
+  mode, its classifier decides).
 - They also get `--disallowedTools "Read(//<state>/secrets/**)" "Edit(//<state>/secrets/**)"`,
   with the absolute path of nido's secrets folder (and its real path too, if there is a link on
   the way). Claude applies the `Read` rule to its Read tool and to `cat`, `head`, `<`… in Bash,
@@ -349,7 +354,8 @@ Security:
 - The conversation doesn't see a secret as long as Claude doesn't read it, and nido makes Claude
   refuse to read it (see above). But a program that opens the file on its own can read it: this
   guards against accidents, not against a session that wants to read the secret.
-- A session can only answer and close the sessions it opened with `open`.
+- A session can only answer and close the sessions it opened with `open`, and rename itself or
+  those.
 - Each computer runs at most 10 sessions opened with `open` from the same computer (itself
   included), and keeps at most 50 of them registered.
 - Trusting a folder is always up to you: `answer` refuses Claude's "trust this folder" question,

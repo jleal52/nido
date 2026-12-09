@@ -459,6 +459,33 @@ fn privileged_only(caller: &Caller, act: Act) -> Result<(), Fail> {
     ))
 }
 
+/// ¿Puede `caller` renombrar la sesión de aquí `target`? A sí misma, siempre (también una
+/// privilegiada); a otra, con las reglas de `may_act`: sobre una privilegiada, nadie (ni quien la
+/// abrió); las que abrió con `open`, sí; y una privilegiada, cualquiera. Una de otro equipo con
+/// el mismo id no es ella.
+pub fn may_rename(me: &Machine, caller: &Caller, target: &Session) -> Result<(), Fail> {
+    if caller.local && caller.id == target.id {
+        return Ok(());
+    }
+    if target.privileged {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            if caller.privileged {
+                "una sesión privilegiada no puede actuar sobre otra privilegiada"
+            } else {
+                "esa sesión es privilegiada: solo el usuario puede actuar sobre ella"
+            },
+        ));
+    }
+    if caller.owns(me, target.opened_by.as_deref()) || caller.privileged {
+        return Ok(());
+    }
+    Err(fail(
+        StatusCode::FORBIDDEN,
+        "solo puedes renombrarte a ti misma o a las sesiones que abriste",
+    ))
+}
+
 /// Un texto que viene de otra sesión, para el registro: sin caracteres de control y corto.
 fn loggable(s: &str) -> String {
     const MAX: usize = 80;
@@ -1253,6 +1280,15 @@ struct SessionArg {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RenameArgs {
+    /// Sin ella (o vacía), la que llama.
+    #[serde(default)]
+    session: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StopArgs {
     session: String,
     #[serde(default)]
@@ -1524,9 +1560,9 @@ pub async fn api_mcp(
 /// `project`, `objective`, `join`, `leave` y `board_delete`. Esas van siempre al nido de quien
 /// las usa. Y, para su nido, `status` (lo que miran sus esperas) y `alerts` (las de aquí sin
 /// leer, para `nido alerts`).
-pub const PEER_TOOLS: [&str; 14] = [
-    "sessions", "send", "read", "open", "answer", "close", "start", "stop", "status", "alerts",
-    "plan_get", "screen", "type", "keys",
+pub const PEER_TOOLS: [&str; 15] = [
+    "sessions", "send", "read", "open", "answer", "close", "rename", "start", "stop", "status",
+    "alerts", "plan_get", "screen", "type", "keys",
 ];
 
 /// Una herramienta (menos `alert`), para quien llame: de aquí o de otro equipo.
@@ -1542,6 +1578,7 @@ async fn run_tool(st: &AppState, me: &Machine, caller: &Caller, tool: &str, args
         "open" => tool_open(st, me, caller, args).await,
         "answer" => tool_answer(st, me, caller, args).await,
         "close" => tool_close(st, me, caller, args).await,
+        "rename" => tool_rename(st, me, caller, args).await,
         "start" => tool_start(st, me, caller, args).await,
         "stop" => tool_stop(st, me, caller, args).await,
         "status" => tool_status(st, me, caller, args).await,
@@ -3151,6 +3188,78 @@ async fn tool_close(st: &AppState, me: &Machine, caller: &Caller, args: Value) -
     Ok(server::warned(json!({ "ok": true }), &warnings))
 }
 
+/// `rename`: cambia el nombre de nido de una sesión (el de `sessions`, la web y la app), como
+/// `PATCH /api/v1/sessions/{id}` (`server::update_session`, que publica la vista de las
+/// sesiones). Sin `session`, o con la suya, la que llama; las de otro equipo, en su equipo, que
+/// mira si puede (`may_rename`). Devuelve `{session, name}`.
+async fn tool_rename(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Reply {
+    let a: RenameArgs = args_of(args)?;
+    // Vacía, como no dada: el MCP deja pasar los opcionales vacíos.
+    let session = a
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let at = match session {
+        Some(s) => place(me, caller, s)?,
+        None if caller.local => Where::Here(&caller.id),
+        None => return Err(bad_request("falta session".into())),
+    };
+    let id = match at {
+        Where::Here(id) => id,
+        Where::There { machine, id } => {
+            let args = json!({ "session": id, "name": a.name });
+            return forward(st, me, caller, &machine, "rename", args)
+                .await
+                .map_err(|f| {
+                    if predates_rename(&f) {
+                        fail(
+                            StatusCode::NOT_IMPLEMENTED,
+                            "ese equipo no sabe renombrar sesiones (su nido es anterior)",
+                        )
+                    } else {
+                        f
+                    }
+                });
+        }
+    };
+    // La que llama puede no ser de Claude; las demás, como en las otras herramientas.
+    let s = if caller.local && id == caller.id {
+        st.registry
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no existe esa sesión"))?
+    } else {
+        session_here(st, id).await?
+    };
+    let name = a.name.trim().to_owned();
+    let what = format!("renombra a «{}»", loggable(&name));
+    let r = async {
+        may_rename(me, caller, &s)?;
+        let req = server::UpdateRequest {
+            name: Some(name),
+            ..Default::default()
+        };
+        Ok::<_, Fail>(server::update_session(st, &s.id, req).await?)
+    }
+    .await;
+    // Lo que hace sobre otra, al registro, como `answer` o `keys`.
+    if !(caller.local && s.id == caller.id) {
+        log_act(caller, &s, &what, &r);
+    }
+    let renamed = r?;
+    Ok(json!({ "session": me.shown(&renamed.id), "name": renamed.name }))
+}
+
+/// El otro equipo no sabe de `rename`: su nido es de antes. Lo dice `peer_call` (no está en sus
+/// `PEER_TOOLS`) o, si no, `run_tool` (no la conoce).
+fn predates_rename(f: &Fail) -> bool {
+    f.1 == "«rename» no se puede pedir desde otro equipo"
+        || f.1 == "no hay ninguna herramienta \"rename\""
+}
+
 /// `start`: arranca una sesión de Claude parada de cualquier equipo del grupo, retomando su
 /// conversación (como «Arrancar» en la web; recibe los mensajes que tuviera en cola). Espera a
 /// que esté en marcha y devuelve su estado. Pasa por el permiso de Claude.
@@ -4402,6 +4511,211 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// `rename`: a sí misma (también una privilegiada), las que abrió y, una privilegiada,
+    /// cualquiera; nunca otra privilegiada.
+    #[test]
+    fn who_may_rename_whom() {
+        let m = me(Some("k123"));
+        let director_s = target("directora", None, true);
+        let director = Caller::session(&m, &test_paths(), &director_s);
+        let mother_s = target("padre", None, false);
+        let mother = Caller::local(&m, &mother_s.id, "padre");
+        let child = target(
+            "hija",
+            Some(format!("k123/{}", mother_s.id).as_str()),
+            false,
+        );
+        let other = target("otra", None, false);
+        let peer = target("par", None, true);
+        let err = |r: Result<(), Fail>| {
+            let e = r.unwrap_err();
+            (e.0, e.1)
+        };
+        // A sí misma, sí (también la privilegiada).
+        assert!(may_rename(&m, &mother, &mother_s).is_ok());
+        assert!(may_rename(&m, &director, &director_s).is_ok());
+        // Las que abrió, sí; las demás, no.
+        assert!(may_rename(&m, &mother, &child).is_ok());
+        assert_eq!(
+            err(may_rename(&m, &mother, &other)),
+            (
+                StatusCode::FORBIDDEN,
+                "solo puedes renombrarte a ti misma o a las sesiones que abriste".into()
+            )
+        );
+        // La privilegiada, cualquiera que no lo sea (también una sin Claude).
+        assert!(may_rename(&m, &director, &child).is_ok());
+        assert!(may_rename(&m, &director, &other).is_ok());
+        let mut shell = other.clone();
+        shell.claude = None;
+        assert!(may_rename(&m, &director, &shell).is_ok());
+        // Sobre una privilegiada, nadie más: ni otra privilegiada ni quien la abrió.
+        assert_eq!(
+            err(may_rename(&m, &director, &peer)),
+            (
+                StatusCode::FORBIDDEN,
+                "una sesión privilegiada no puede actuar sobre otra privilegiada".into()
+            )
+        );
+        let mut marked = child.clone();
+        marked.privileged = true;
+        assert_eq!(
+            err(may_rename(&m, &mother, &marked)),
+            (
+                StatusCode::FORBIDDEN,
+                "esa sesión es privilegiada: solo el usuario puede actuar sobre ella".into()
+            )
+        );
+        // De otro equipo: la que tiene el mismo id que una de aquí no es ella; la que la abrió
+        // (por su dirección) sí; y la privilegiada (lo dice su equipo), cualquiera.
+        let same_id =
+            Caller::remote(&m, &mac(), Some(json!({"id": other.id, "name": "otra"}))).unwrap();
+        assert_eq!(
+            err(may_rename(&m, &same_id, &other)).0,
+            StatusCode::FORBIDDEN
+        );
+        let remote_mother = remote("padre1");
+        let remote_child = target("hija", Some("mac-id/padre1"), false);
+        assert!(may_rename(&m, &remote_mother, &remote_child).is_ok());
+        assert_eq!(
+            err(may_rename(&m, &remote_mother, &child)).0,
+            StatusCode::FORBIDDEN
+        );
+        let remote_director = Caller::remote(
+            &m,
+            &mac(),
+            Some(json!({"id": "dir1", "name": "x", "privileged": true})),
+        )
+        .unwrap();
+        assert!(may_rename(&m, &remote_director, &other).is_ok());
+        assert_eq!(
+            err(may_rename(&m, &remote_director, &peer)).0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// `rename` de punta a punta en un nido de prueba: sin `session` o con la suya, la que llama;
+    /// la que abrió; otra, no; la privilegiada, sí; y el nombre, con las reglas del registro
+    /// (repetido, «nido» o no válido, no).
+    #[tokio::test]
+    async fn the_rename_tool() {
+        let _limit = crate::watchdog::limit(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, mother_s) = with_plan_session(tmp.path()).await;
+        let me = Machine::of(&st);
+        let (child, other, director_s) = {
+            let mut reg = st.registry.lock().await;
+            let child = reg
+                .add(target(
+                    "hija",
+                    Some(me.address(&mother_s.id).as_str()),
+                    false,
+                ))
+                .unwrap();
+            let other = reg.add(target("otra", None, false)).unwrap();
+            let director = reg.add(target("directora", None, true)).unwrap();
+            (child, other, director)
+        };
+        let mother = Caller::local(&me, &mother_s.id, &mother_s.name);
+        let director = Caller {
+            privileged: true,
+            ..Caller::local(&me, &director_s.id, &director_s.name)
+        };
+        let rename = |caller: &Caller, args: Value| {
+            let caller = caller.clone();
+            let (st, me) = (st.clone(), Machine::of(&st));
+            async move { run_tool(&st, &me, &caller, "rename", args).await }
+        };
+        let name_of = |id: String| {
+            let st = st.clone();
+            async move { st.registry.lock().await.get(&id).unwrap().name.clone() }
+        };
+
+        // Sin `session` (o vacía), la que llama; con la suya, también. Y se publica la vista de
+        // las sesiones (como al renombrar desde la web).
+        let drain = || tokio::time::timeout(Duration::from_millis(50), st.refresh.notified());
+        let _ = drain().await;
+        let r = rename(&mother, json!({"name": "madre"})).await.unwrap();
+        assert!(drain().await.is_ok(), "renombrada: la lista se entera");
+        assert_eq!(
+            r,
+            json!({"session": me.shown(&mother_s.id), "name": "madre"})
+        );
+        rename(&mother, json!({"session": "", "name": "madre2"}))
+            .await
+            .unwrap();
+        assert_eq!(name_of(mother_s.id.clone()).await, "madre2");
+        rename(
+            &mother,
+            json!({"session": me.shown(&mother_s.id), "name": " madre3 "}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(name_of(mother_s.id.clone()).await, "madre3");
+        // La que abrió, sí; otra, no (y no cambia).
+        rename(&mother, json!({"session": child.id, "name": "hija2"}))
+            .await
+            .unwrap();
+        assert_eq!(name_of(child.id.clone()).await, "hija2");
+        let e = rename(&mother, json!({"session": other.id, "name": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                "solo puedes renombrarte a ti misma o a las sesiones que abriste"
+            )
+        );
+        assert_eq!(name_of(other.id.clone()).await, "otra");
+        // La privilegiada, cualquiera; la que no lo es, a ella no.
+        rename(&director, json!({"session": other.id, "name": "otra2"}))
+            .await
+            .unwrap();
+        assert_eq!(name_of(other.id.clone()).await, "otra2");
+        let e = rename(&mother, json!({"session": director_s.id, "name": "y"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::FORBIDDEN);
+        // El nombre: repetido, reservado o no válido, no (con el error del registro).
+        let e = rename(&mother, json!({"name": "otra2"})).await.unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                "ya hay una sesión llamada \"otra2\""
+            )
+        );
+        let e = rename(&mother, json!({"name": "nido"})).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            e.1,
+            crate::registry::RegistryError::Reserved("nido".into()).to_string()
+        );
+        let e = rename(&mother, json!({"name": "con espacio"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert!(e.1.starts_with("nombre no válido"), "{}", e.1);
+        assert_eq!(name_of(mother_s.id.clone()).await, "madre3");
+        // Una que no existe, y sin nombre.
+        let e = rename(&mother, json!({"session": "nada", "name": "z"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        let e = rename(&mother, json!({})).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        // Desde otro equipo, sin `session` no hay a quién: la suya no es de aquí.
+        let e = run_tool(&st, &me, &remote("padre1"), "rename", json!({"name": "z"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (StatusCode::BAD_REQUEST, "falta session")
+        );
+        assert!(PEER_TOOLS.contains(&"rename"));
     }
 
     #[test]

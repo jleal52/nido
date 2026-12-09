@@ -172,6 +172,11 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   pendiente.
 - `open`, `answer` y `close`: abrir una sesión de Claude nueva (una hija) en una carpeta de
   cualquier equipo del grupo, contestar sus preguntas y peticiones de permiso, y cerrarla.
+- `rename`: cambiar el nombre de nido de una sesión (el que se ve en `sessions`, la web y la app),
+  como `PATCH /api/v1/sessions/{id}`. Sin `session`, renombra a la que llama; si no, a una que
+  abrió con `open`, en cualquier equipo del grupo (una privilegiada, cualquiera menos las otras
+  privilegiadas). El nombre sigue las reglas de siempre: único en su equipo, y no puede ser
+  `nido`.
 - `start` y `stop`: arrancar una sesión de Claude parada de cualquier equipo del grupo, retomando
   su conversación, y parar una (su conversación se guarda). `stop` no para una sesión que está
   trabajando, tiene una pregunta pendiente o tiene subagentes u órdenes en segundo plano, salvo con
@@ -254,8 +259,9 @@ Lo que nido cambia en tu configuración de Claude:
   la web y la app, sin preguntar: un cambio se puede deshacer a mano, pero no hay historial, y una
   sesión engañada podría vaciar descripciones y notas, renombrar o archivar. No tocan ninguna
   sesión. `board_delete` (borrar del tablero, en cascada; no tiene vuelta atrás y no hay papelera)
-  no está en la lista, y `open`, `answer`, `close`, `start` y `stop` tampoco, porque actúan sobre
-  otras sesiones: pasan por el permiso de siempre de Claude (en modo auto, decide su clasificador).
+  no está en la lista, y `open`, `answer`, `close`, `rename`, `start` y `stop` tampoco, porque
+  actúan sobre otras sesiones: pasan por el permiso de siempre de Claude (en modo auto, decide su
+  clasificador).
 - También llevan `--disallowedTools "Read(//<state>/secrets/**)" "Edit(//<state>/secrets/**)"`,
   con la ruta absoluta de la carpeta de secretos de nido (y también la de verdad, si hay un enlace
   por medio). Claude aplica la regla de `Read` a su herramienta Read y a `cat`, `head`, `<`… en
@@ -329,7 +335,8 @@ Seguridad:
 - La conversación no ve un secreto mientras Claude no lo lea, y nido hace que Claude se niegue a
   leerlo (ver arriba). Pero un programa que abra el fichero por su cuenta sí puede leerlo: esto
   protege contra descuidos, no contra una sesión que quiera leer el secreto.
-- Una sesión solo puede contestar y cerrar las sesiones que abrió con `open`.
+- Una sesión solo puede contestar y cerrar las sesiones que abrió con `open`, y renombrarse a sí
+  misma o a esas.
 - Cada equipo tiene en marcha como mucho 10 sesiones abiertas con `open` desde un mismo equipo
   (él incluido), y apuntadas como mucho 50.
 - Confiar en una carpeta lo decides siempre tú: `answer` no contesta la pregunta de Claude de si

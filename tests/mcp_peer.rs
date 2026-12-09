@@ -357,6 +357,50 @@ async fn peer_calls_end_to_end() {
         "{args}"
     );
 
+    // `rename` desde el Mac: la que abrió, sí; otra, no; sin `session`, no hay a quién (la suya
+    // no es de aquí). Una privilegiada del Mac (lo dice su equipo), cualquiera.
+    let r = ok(ask(
+        &state,
+        &mac,
+        "rename",
+        p(json!({"session": a, "name": "del-mac"})),
+    )
+    .await);
+    assert_eq!(
+        r,
+        json!({"session": format!("Prueba/{a}"), "name": "del-mac"})
+    );
+    assert_eq!(state.registry.lock().await.get(&a).unwrap().name, "del-mac");
+    let e = failed(
+        ask(
+            &state,
+            &mac,
+            "rename",
+            p(json!({"session": other, "name": "x"})),
+        )
+        .await,
+    );
+    assert_eq!(
+        e,
+        (
+            403,
+            "solo puedes renombrarte a ti misma o a las sesiones que abriste".into()
+        )
+    );
+    assert_eq!(
+        nido::i18n::english("solo puedes renombrarte a ti misma o a las sesiones que abriste"),
+        "you can only rename yourself or sessions you opened"
+    );
+    let e = failed(ask(&state, &mac, "rename", p(json!({"name": "x"}))).await);
+    assert_eq!(e, (400, "falta session".into()));
+    let mut privileged = p(json!({"session": other, "name": "otra-renombrada"}));
+    privileged["caller"]["privileged"] = true.into();
+    ok(ask(&state, &mac, "rename", privileged).await);
+    assert_eq!(
+        state.registry.lock().await.get(&other).unwrap().name,
+        "otra-renombrada"
+    );
+
     // Topes de `open` desde un mismo equipo: 10 en marcha y 50 apuntadas. En otra carpeta, para
     // no pisar los argumentos de la primera.
     let limited = tmp.path().join("topes");

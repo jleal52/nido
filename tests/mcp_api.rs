@@ -671,6 +671,76 @@ async fn mcp_api_end_to_end() {
     assert_eq!(second["name"], "work-2");
     let second_id = second["id"].as_str().unwrap().to_owned();
 
+    // `rename`: la que llama (sin `session`, aunque no sea de Claude) y las que abrió; las demás,
+    // no. Con las reglas del registro (nombre único, no «nido»), y lo ven `sessions` y la web.
+    let (code, r) = tool(addr, me, "rename", json!({"name": "madre"})).await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(
+        r,
+        json!({"session": format!("Prueba/{caller}"), "name": "madre"})
+    );
+    assert_eq!(
+        state.registry.lock().await.get(&caller).unwrap().name,
+        "madre"
+    );
+    let (code, r) = tool(
+        addr,
+        me,
+        "rename",
+        json!({"session": format!("Prueba/{second_id}"), "name": "segunda"}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(
+        r,
+        json!({"session": format!("Prueba/{second_id}"), "name": "segunda"})
+    );
+    let named = |list: &Value, id: &str| {
+        let list = list.as_array().unwrap();
+        let s = list.iter().find(|s| s["id"] == id).unwrap();
+        s["name"].as_str().unwrap().to_owned()
+    };
+    let (_, list) = tool(addr, me, "sessions", json!({})).await;
+    assert_eq!(named(&list["sessions"], &second_id), "segunda", "{list}");
+    let (_, list) = get(addr, "/api/v1/sessions").await;
+    assert_eq!(named(&list, &second_id), "segunda", "{list}");
+    assert_eq!(named(&list, &caller), "madre", "{list}");
+    let ajena = state
+        .registry
+        .lock()
+        .await
+        .add(session("ajena", tmp.path(), Some(link.clone())))
+        .unwrap()
+        .id;
+    let (code, e) = tool(
+        addr,
+        me,
+        "rename",
+        json!({"session": format!("Prueba/{ajena}"), "name": "mia"}),
+    )
+    .await;
+    assert_eq!(code, 403, "{e}");
+    assert_eq!(
+        e["error"],
+        "you can only rename yourself or sessions you opened"
+    );
+    for (name, error) in [
+        ("segunda", "there is already a session called \"segunda\""),
+        (
+            "nido",
+            "the name \"nido\" is reserved: nido uses it for its notices",
+        ),
+    ] {
+        let (code, e) = tool(addr, me, "rename", json!({"name": name})).await;
+        assert_eq!(code, 400, "{e}");
+        assert_eq!(e["error"], error);
+    }
+    assert_eq!(
+        state.registry.lock().await.get(&caller).unwrap().name,
+        "madre"
+    );
+    state.registry.lock().await.remove(&ajena).unwrap();
+
     // `close`: se para y desaparece.
     for id in [&new_id, &second_id] {
         let (code, r) = tool(

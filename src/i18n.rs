@@ -492,6 +492,10 @@ const TABLE: &[(&str, &str)] = &[
         "solo puedes cerrar las sesiones que abriste",
         "you can only close sessions you opened",
     ),
+    (
+        "solo puedes renombrarte a ti misma o a las sesiones que abriste",
+        "you can only rename yourself or sessions you opened",
+    ),
     // La sesión privilegiada.
     (
         "solo una sesión privilegiada puede usar «{}»",
@@ -1424,6 +1428,10 @@ const TABLE: &[(&str, &str)] = &[
     (
         "ese equipo no tiene planes (su nido es anterior)",
         "that machine has no plans (its nido is older)",
+    ),
+    (
+        "ese equipo no sabe renombrar sesiones (su nido es anterior)",
+        "that machine cannot rename sessions (its nido is older)",
     ),
     // board_tools.rs: las herramientas del tablero
     (

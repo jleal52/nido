@@ -4864,12 +4864,12 @@ pub(crate) async fn find_session(st: &AppState, key: &str) -> Result<Session, Re
     })
 }
 
-#[derive(Deserialize)]
-struct UpdateRequest {
-    name: Option<String>,
-    autostart: Option<bool>,
+#[derive(Deserialize, Default)]
+pub(crate) struct UpdateRequest {
+    pub name: Option<String>,
+    pub autostart: Option<bool>,
     /// Carpeta lógica; cadena vacía para sacarla de su carpeta.
-    folder: Option<String>,
+    pub folder: Option<String>,
 }
 
 async fn api_update(
@@ -4881,7 +4881,22 @@ async fn api_update(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let res = st.registry.lock().await.update(&s.id, |x| {
+    match update_session(&st, &s.id, req).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => registry_error(e),
+    }
+}
+
+/// Cambia el nombre, el arranque automático o la carpeta de la sesión `id` (lo que venga en
+/// `req`) y publica la vista de las sesiones. Lo que vale lo dice el registro (`Registry::update`):
+/// un nombre válido, que no sea «nido» y que no tenga otra sesión. Lo usan `PATCH
+/// /api/v1/sessions/{id}` y la herramienta `rename`.
+pub(crate) async fn update_session(
+    st: &AppState,
+    id: &str,
+    req: UpdateRequest,
+) -> Result<Session, RegistryError> {
+    let res = st.registry.lock().await.update(id, |x| {
         if let Some(n) = req.name {
             x.name = n;
         }
@@ -4894,10 +4909,7 @@ async fn api_update(
         }
     });
     st.refresh.notify_one();
-    match res {
-        Ok(s) => Json(s).into_response(),
-        Err(e) => registry_error(e),
-    }
+    res
 }
 
 #[derive(Deserialize)]

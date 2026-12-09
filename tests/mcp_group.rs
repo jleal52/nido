@@ -738,6 +738,64 @@ async fn the_mcp_reaches_every_machine_of_the_group() {
         (409, Some("no question is pending"))
     );
 
+    // `rename` en el Mac: la que abrió, sí (con su dirección como se escribe aquí); otra, el 403
+    // de allí. Un nido de antes, que no la conoce, lo dice.
+    let (code, r) = tool(
+        addr,
+        &padre,
+        "rename",
+        json!({"session": format!("Mac/{hija}"), "name": "hija-de-aqui"}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(
+        r,
+        json!({"session": format!("Mac/{hija}"), "name": "hija-de-aqui", "machine": "Mac",
+            "machine_id": "mac-id"})
+    );
+    assert_eq!(
+        mac.registry.lock().await.get(&hija).unwrap().name,
+        "hija-de-aqui"
+    );
+    let (code, e) = tool(
+        addr,
+        &padre,
+        "rename",
+        json!({"session": at_mac, "name": "x"}),
+    )
+    .await;
+    assert_eq!(code, 403, "{e}");
+    assert_eq!(
+        e["error"],
+        "you can only rename yourself or sessions you opened"
+    );
+    for old in [
+        "«rename» no se puede pedir desde otro equipo",
+        "no hay ninguna herramienta \"rename\"",
+    ] {
+        let script = Arc::new(Mutex::new(vec![Err((400, old.to_owned()))]));
+        from_here.set("mac-id", Peer::Queue(script));
+        let (code, e) = tool(
+            addr,
+            &padre,
+            "rename",
+            json!({"session": format!("Mac/{hija}"), "name": "x"}),
+        )
+        .await;
+        assert_eq!(
+            (code, e["error"].as_str()),
+            (
+                501,
+                Some("that machine cannot rename sessions (its nido is older)")
+            ),
+            "{old}"
+        );
+    }
+    from_here.set(
+        "mac-id",
+        Peer::Real(mac.clone(), member("aqui-id", &here, "Prueba")),
+    );
+
     // Una espera en el Mac que acaba en una pregunta.
     let menu = tmp.path().join("menu");
     std::fs::create_dir_all(&menu).unwrap();
