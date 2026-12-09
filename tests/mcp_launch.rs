@@ -148,7 +148,7 @@ fn guard(paths: &Paths) -> Vec<String> {
 
 /// Las de nido: el channel y solo las herramientas que miran y hablan, mandan cosas al usuario o
 /// llevan el plan de la sesión y el tablero de la cuenta, sin pedir permiso.
-const FLAGS: [&str; 19] = [
+const FLAGS: [&str; 22] = [
     "--dangerously-load-development-channels",
     "server:nido",
     "--allowedTools",
@@ -168,6 +168,9 @@ const FLAGS: [&str; 19] = [
     "mcp__nido__objective",
     "mcp__nido__join",
     "mcp__nido__leave",
+    "mcp__nido__subscribe",
+    "mcp__nido__unsubscribe",
+    "mcp__nido__subscriptions",
 ];
 
 fn nido_mcp(home: &Path, on: bool) -> String {
