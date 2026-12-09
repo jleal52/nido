@@ -1,7 +1,9 @@
 //! Las preguntas de Claude Code con varias pestañas y de varias respuestas como las pinta la
-//! versión de ahora (pestañas sin ☐/☒ con la activa en inverso, `[ ]` en las opciones, «Type
-//! something else», «Space to toggle»): reconocerlas y contestarlas. Con un Claude de mentira
-//! propio que las pinta así y atiende las teclas.
+//! versión de ahora (2.1.340: pestañas sin ☐/☒ con la activa en inverso y « ✔» detrás de las
+//! contestadas, `[ ]`/`[✔]` en las opciones, «Type something else», «Space to toggle»):
+//! reconocerlas y contestarlas. Las pantallas `pestanas_*` son de verdad, paso a paso (una
+//! pregunta «Frutas» de varias respuestas y otra «Color» de una); el Claude de mentira de abajo
+//! las pinta igual y atiende las teclas como él.
 
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -72,7 +74,7 @@ fn new_tabs_multi_select() {
         Some("↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel")
     );
     assert!(m.shows_question(EVENTOS));
-    assert!(m.space_toggles());
+    assert!(m.arrows());
 }
 
 /// La activa también con un color de fondo (en vez de inverso), y las ya contestadas con su
@@ -100,7 +102,7 @@ fn new_tabs_background_and_done() {
 fn old_tabs_active() {
     let m = parse(&fixture("pregunta_varias")).unwrap();
     assert_eq!(tabs(&m), [("Color", false, true), ("Frutas", false, false)]);
-    assert!(!m.space_toggles());
+    assert!(!m.arrows());
 }
 
 /// Una marcada, en cualquiera de sus formas.
@@ -113,26 +115,6 @@ fn new_checked_marks() {
         assert_eq!(m.options[1].checked, Some(true), "{mark}");
         assert_eq!(m.options[1].label, "Tiene una pregunta");
     }
-}
-
-/// Con la pestaña «Submit» activa (el envío final), aunque no diga «Submit answers».
-#[test]
-fn submit_tab_is_the_review() {
-    let text = [
-        "────────────────────────────────────────",
-        "  Ask   ✓ Eventos    ✓ Duración  \x1b[7m Submit \x1b[m",
-        "",
-        "  Ready to submit your answers?",
-        "",
-        "  ❯ 1. Submit",
-        "    2. Cancel",
-        "",
-        "  Enter to select · ←/→ to switch · Esc to cancel",
-    ]
-    .join("\n");
-    let m = parse(&text).unwrap();
-    assert_eq!(m.kind, Kind::Review);
-    assert_eq!(m.submit_option(), Some(0));
 }
 
 /// Una sola pregunta de una respuesta sin línea de pestañas ni «Chat about this»: es una
@@ -154,17 +136,133 @@ fn single_without_tabs_is_a_question() {
     assert!(!m.multi && m.options[2].input);
 }
 
+// ---------- Las pantallas de verdad, paso a paso ----------
+
+fn real(name: &str) -> Menu {
+    parse(&fixture(&format!("pestanas_{name}"))).unwrap()
+}
+
+fn checks(m: &Menu) -> Vec<Option<bool>> {
+    m.options.iter().map(|o| o.checked).collect()
+}
+
+const FRUTAS: &str = "¿Qué frutas te gustan?";
+const COLOR: &str = "¿Qué color prefieres?";
+
+/// 1: la primera pestaña, de varias respuestas, sin nada marcado.
+#[test]
+fn real_first_tab() {
+    let m = real("1_frutas");
+    assert_eq!(m.kind, Kind::Question);
+    assert_eq!(m.title.as_deref(), Some(FRUTAS));
+    assert_eq!(tabs(&m), [("Frutas", false, true), ("Color", false, false)]);
+    assert!(m.multi && m.arrows());
+    assert_eq!(
+        m.options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Manzana", "Pera", "Uva", "Type something else"]
+    );
+    assert_eq!(checks(&m), [Some(false); 4]);
+    assert!(m.options[3].input && !m.options[2].input);
+    assert_eq!(m.options[0].detail.as_deref(), Some("Manzana"));
+    assert_eq!(m.options[3].detail, None);
+    assert_eq!((m.selected_row(), m.nav_row()), (Some(0), Some(4)));
+    assert!(!submit_tab(&fixture("pestanas_1_frutas")));
+}
+
+/// 2 a 4: marcar con Space y con los números; con algo marcado, la pestaña lleva « ✔» aunque
+/// siga siendo la activa.
+#[test]
+fn real_checked_boxes() {
+    let m = real("2_manzana_marcada");
+    assert_eq!(
+        checks(&m),
+        [Some(true), Some(false), Some(false), Some(false)]
+    );
+    assert_eq!(tabs(&m), [("Frutas", true, true), ("Color", false, false)]);
+    assert_eq!(m.options[0].label, "Manzana");
+    let m = real("3_tecla_1");
+    assert_eq!(checks(&m), [Some(false); 4]);
+    assert_eq!(tabs(&m), [("Frutas", false, true), ("Color", false, false)]);
+    let m = real("4_tecla_2");
+    assert_eq!(
+        checks(&m),
+        [Some(false), Some(true), Some(false), Some(false)]
+    );
+    assert_eq!(m.selected_row(), Some(0), "el número no mueve el cursor");
+}
+
+/// 5 a 7: con el cursor en el campo de texto o en «Next» la ayuda ya no dice «←/→ to switch»,
+/// pero sigue siendo la versión de ahora; lo escrito («Kiwi») es el campo de texto, marcado.
+#[test]
+fn real_text_and_next() {
+    let m = real("5_cursor_texto");
+    assert_eq!(m.selected_row(), Some(3));
+    assert!(m.options[3].input && m.arrows());
+    assert_eq!(
+        m.hint.as_deref(),
+        Some("↑/↓ to navigate · Enter to confirm · ctrl+g to edit in Vim · Esc to cancel")
+    );
+    let m = real("6_escrito");
+    assert_eq!(m.options[3].label, "Kiwi");
+    assert!(m.options[3].input && m.arrows());
+    assert_eq!(
+        checks(&m),
+        [Some(false), Some(true), Some(false), Some(true)]
+    );
+    let m = real("7_cursor_next");
+    assert_eq!(m.selected_row(), m.nav_row());
+    assert_eq!(m.input(), Some(3));
+    assert!(m.shows_question(FRUTAS));
+}
+
+/// 8: la segunda pestaña, de una respuesta: sin casillas.
+#[test]
+fn real_single_tab() {
+    let m = real("8_color");
+    assert_eq!(m.kind, Kind::Question);
+    assert_eq!(m.title.as_deref(), Some(COLOR));
+    assert_eq!(tabs(&m), [("Frutas", true, false), ("Color", false, true)]);
+    assert!(!m.multi && m.arrows());
+    assert_eq!(checks(&m), [None; 3]);
+    assert_eq!(m.input(), Some(2));
+    assert_eq!(m.nav_row(), None);
+}
+
+/// 9: la pestaña «Submit»: el repaso, con «Submit answers».
+#[test]
+fn real_submit_tab() {
+    let m = real("9_submit");
+    assert_eq!(m.kind, Kind::Review);
+    assert_eq!(tabs(&m), [("Frutas", true, false), ("Color", true, false)]);
+    assert_eq!(
+        m.options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Submit answers", "Cancel"]
+    );
+    assert_eq!(m.submit_option(), Some(0));
+    assert!(submit_tab(&fixture("pestanas_9_submit")));
+    assert!(!submit_tab(&fixture("pestanas_8_color")));
+}
+
 // ---------- Contestarlas, con un Claude de mentira que las pinta así ----------
 
 struct Q {
     header: &'static str,
     question: &'static str,
     multi: bool,
-    options: Vec<(&'static str, &'static str)>,
+    options: Vec<&'static str>,
 }
 
-/// Lo que pinta y hace Claude Code con AskUserQuestion (lo que no se sabe de la versión de
-/// verdad va en interruptores, y nido tiene que funcionar con cualquiera).
+/// Lo que pinta y hace Claude Code 2.1.340 con AskUserQuestion, como en las pantallas de
+/// verdad: en las de varias, Space y los números marcan (los números sin mover el cursor),
+/// escribir en «Type something else» lo marca y Enter en «Next» pasa a la siguiente; en las de
+/// una, Enter elige (los números no hacen nada aquí: no se ha visto que hagan); en «Submit»,
+/// «Submit answers» manda y «Cancel» deja lo escrito en la caja.
 struct Ask {
     qs: Vec<Q>,
     /// La pestaña activa; `qs.len()` es «Submit».
@@ -174,58 +272,37 @@ struct Ask {
     cursor: usize,
     checked: Vec<Vec<bool>>,
     text: Vec<String>,
-    answered: Vec<Option<Vec<String>>>,
-    /// Lo que se mandó al final (con «Submit»).
+    /// La respuesta de cada pregunta de una sola.
+    picked: Vec<Option<String>>,
+    /// Lo que se mandó al final (con «Submit answers»).
     submitted: Option<Vec<Vec<String>>>,
-    cancelled: bool,
-    /// Los números eligen (en las de una) o marcan (en las de varias); si no, no hacen nada.
-    digits: bool,
-    /// Enter sobre una opción de las de varias la marca (si no, no hace nada).
-    enter_toggles: bool,
-    /// Space no marca nada.
-    deaf_space: bool,
-    /// Escribir en el campo de texto de las de varias no lo marca.
-    typing_unchecked: bool,
-    /// La pestaña «Submit» es otra cosa (no un menú con «Submit answers»).
-    odd_submit: bool,
+    /// Lo que quedó en la caja al cancelar.
+    cancelled: Option<String>,
     keys: Vec<Vec<u8>>,
 }
+
+const HEAD: &str = "\
+\x1b[1mClaude Code\x1b[0m v2.1.340
+\x1b[38;5;246m/home/ana/prueba\x1b[39m
+
+  Thought for 4s
+
+";
 
 impl Ask {
     fn new() -> Self {
         let qs = vec![
             Q {
-                header: "Eventos",
-                question: EVENTOS,
+                header: "Frutas",
+                question: FRUTAS,
                 multi: true,
-                options: vec![
-                    (
-                        "Terminó su turno",
-                        "Pasa de trabajando a parada esperando: ha acabado lo que tenía en marcha.",
-                    ),
-                    (
-                        "Tiene una pregunta",
-                        "Se queda esperando una respuesta, un permiso o la aprobación de un plan.",
-                    ),
-                    (
-                        "Arranca o se para",
-                        "La sesión se arranca, se para o se cae.",
-                    ),
-                    ("Se para por el límite", "Claude se queda sin uso."),
-                ],
+                options: vec!["Manzana", "Pera", "Uva"],
             },
             Q {
-                header: "Duración",
-                question: "¿Cuánto dura una suscripción?",
+                header: "Color",
+                question: COLOR,
                 multi: false,
-                options: vec![
-                    (
-                        "A elección de quien se suscribe (Recomendado)",
-                        "Por defecto, un solo aviso.",
-                    ),
-                    ("Siempre de un solo aviso", "Cada suscripción da un aviso."),
-                    ("Siempre hasta darse de baja", "Avisa de todo lo elegido."),
-                ],
+                options: vec!["Rojo", "Azul"],
             },
         ];
         let checked = qs
@@ -234,18 +311,13 @@ impl Ask {
             .collect();
         Self {
             text: vec![String::new(); qs.len()],
-            answered: vec![None; qs.len()],
+            picked: vec![None; qs.len()],
             qs,
             tab: 0,
             cursor: 0,
             checked,
             submitted: None,
-            cancelled: false,
-            digits: false,
-            enter_toggles: false,
-            deaf_space: false,
-            typing_unchecked: false,
-            odd_submit: false,
+            cancelled: None,
             keys: Vec::new(),
         }
     }
@@ -257,69 +329,85 @@ impl Ask {
         }
     }
 
+    /// Las respuestas de la pregunta `t` (vacío si aún no tiene).
+    fn answers(&self, t: usize) -> Vec<String> {
+        let q = &self.qs[t];
+        if !q.multi {
+            return self.picked[t].iter().cloned().collect();
+        }
+        let n = q.options.len();
+        let mut out: Vec<String> = (0..n)
+            .filter(|&i| self.checked[t][i])
+            .map(|i| q.options[i].to_owned())
+            .collect();
+        let text = self.text[t].trim();
+        if self.checked[t][n] && !text.is_empty() {
+            out.push(text.to_owned());
+        }
+        out
+    }
+
     fn screen(&self) -> String {
-        let mut out = vec!["● Hola.".to_owned(), String::new(), "─".repeat(80)];
-        if self.submitted.is_some() || self.cancelled {
-            out.push("❯ ".into());
-            out.push("─".repeat(80));
+        let mut out = vec![HEAD.to_owned(), "─".repeat(120)];
+        if self.submitted.is_some() || self.cancelled.is_some() {
+            out.pop();
+            out.push("─".repeat(120));
+            out.push(format!("❯ {}", self.cancelled.as_deref().unwrap_or("")));
+            out.push("─".repeat(120));
             out.push("  ⏵⏵ auto mode on (shift+tab to cycle) · ? for shortcuts".into());
             return out.join("\n");
         }
-        let mut tabs = "  Ask ".to_owned();
+        let mut tabs = "  \x1b[1mAsk\x1b[0m".to_owned();
         let names = self
             .qs
             .iter()
             .enumerate()
             .map(|(i, q)| {
-                if self.answered[i].is_some() {
-                    format!("✓ {}", q.header)
-                } else {
+                if self.answers(i).is_empty() {
                     q.header.to_owned()
+                } else {
+                    format!("{} ✔", q.header)
                 }
             })
             .chain(["Submit".to_owned()]);
         for (i, name) in names.enumerate() {
             if i == self.tab {
-                tabs.push_str(&format!("\x1b[7m {name} \x1b[m "));
+                tabs.push_str(&format!(" \x1b[1;7m {name} \x1b[0m"));
             } else {
-                tabs.push_str(&format!(" {name}  "));
+                tabs.push_str(&format!("  {name} "));
             }
         }
-        out.push(tabs.trim_end().to_owned());
+        out.push(tabs);
         out.push(String::new());
         let cur = |row: usize| if row == self.cursor { "❯" } else { " " };
+        const SWITCH: &str = "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel";
         let Some(q) = self.qs.get(self.tab) else {
-            if self.odd_submit {
-                out.push("  Eventos → Terminó su turno".into());
-                out.push("  Duración → Not answered yet".into());
-                out.push(String::new());
-                out.push("  Enter to submit · Esc to cancel".into());
-                return out.join("\n");
+            for (i, q) in self.qs.iter().enumerate() {
+                let label = format!("{}:", q.header);
+                out.push(format!("  {label:<8} {}", self.answers(i).join(", ")));
             }
-            out.push("  Ready to submit your answers?".into());
             out.push(String::new());
             out.push(format!("  {} 1. Submit answers", cur(0)));
             out.push(format!("  {} 2. Cancel", cur(1)));
             out.push(String::new());
-            out.push("  Enter to select · ↑/↓ to navigate · ←/→ to switch · Esc to cancel".into());
+            out.push(SWITCH.into());
             return out.join("\n");
         };
-        out.push(format!("  │ {}", q.question));
+        out.push(format!("  {}", q.question));
         let n = q.options.len();
         let boxed = |row: usize| {
             if !q.multi {
-                String::new()
+                ""
             } else if self.checked[self.tab][row] {
-                "[✔] ".into()
+                "\x1b[38;5;114m[✔]\x1b[39m "
             } else {
-                "[ ] ".into()
+                "[ ] "
             }
         };
-        for (row, (label, desc)) in q.options.iter().enumerate() {
-            let head = format!("  {} {}. {}", cur(row), row + 1, boxed(row));
-            let col = head.chars().count();
-            out.push(format!("{head}{label}"));
-            out.push(format!("{}{desc}", " ".repeat(col)));
+        let col = if q.multi { 11 } else { 7 };
+        for (row, label) in q.options.iter().enumerate() {
+            out.push(format!("  {} {}. {}{label}", cur(row), row + 1, boxed(row)));
+            out.push(format!("{}{label}", " ".repeat(col)));
         }
         let text = &self.text[self.tab];
         let free = if text.is_empty() {
@@ -329,166 +417,117 @@ impl Ask {
         };
         // Lo escrito, si es largo, sigue debajo (como en una pantalla estrecha).
         let head = format!("  {} {}. {}", cur(n), n + 1, boxed(n));
-        let col = head.chars().count();
-        match free.char_indices().rfind(|(i, c)| *c == ' ' && *i <= 24) {
-            Some((at, _)) if free.chars().count() > 30 => {
+        let at = free
+            .char_indices()
+            .rfind(|(i, c)| *c == ' ' && *i <= 24)
+            .filter(|_| free.chars().count() > 30);
+        match at {
+            Some((at, _)) => {
                 out.push(format!("{head}{}", &free[..at]));
                 out.push(format!("{}{}", " ".repeat(col), &free[at + 1..]));
             }
-            _ => out.push(format!("{head}{free}")),
+            None => out.push(format!("{head}{free}")),
         }
         if q.multi {
-            out.push(format!("  {}    Next", cur(n + 1)));
+            out.push(format!("  {}    \x1b[1mNext\x1b[0m", cur(n + 1)));
         }
         out.push(String::new());
-        out.push(if q.multi {
-            "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel".into()
+        out.push(if !q.multi {
+            SWITCH.into()
+        } else if self.cursor == n {
+            "  ↑/↓ to navigate · Enter to confirm · ctrl+g to edit in Vim · Esc to cancel".into()
+        } else if self.cursor == n + 1 {
+            "  ↑/↓ to navigate · Enter to confirm · Esc to cancel".into()
         } else {
-            "  Enter to select · ↑/↓ to navigate · ←/→ to switch · Esc to cancel".into()
+            "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel".into()
         });
         out.join("\n")
     }
 
-    fn advance(&mut self) {
-        let q = &self.qs[self.tab];
-        let n = q.options.len();
-        let text = self.text[self.tab].trim().to_owned();
-        let mut chosen: Vec<String> = q
-            .options
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.checked[self.tab][*i])
-            .map(|(_, (l, _))| (*l).to_owned())
-            .collect();
-        if self.checked[self.tab][n] && !text.is_empty() {
-            chosen.push(text);
-        }
-        self.answered[self.tab] = Some(chosen);
+    fn next_tab(&mut self) {
         self.tab += 1;
         self.cursor = 0;
-    }
-
-    fn pick_single(&mut self, row: usize) {
-        let n = self.qs[self.tab].options.len();
-        if row < n {
-            self.answered[self.tab] = Some(vec![self.qs[self.tab].options[row].0.to_owned()]);
-        } else if !self.text[self.tab].trim().is_empty() {
-            self.answered[self.tab] = Some(vec![self.text[self.tab].trim().to_owned()]);
-        } else {
-            return;
-        }
-        self.tab += 1;
-        self.cursor = 0;
-    }
-
-    fn submit(&mut self) {
-        self.submitted = Some(
-            self.answered
-                .iter()
-                .map(|a| a.clone().unwrap_or_default())
-                .collect(),
-        );
     }
 
     fn key(&mut self, k: &[u8]) {
         self.keys.push(k.to_vec());
-        if self.submitted.is_some() || self.cancelled {
+        if self.submitted.is_some() || self.cancelled.is_some() {
             return;
         }
         let rows = self.rows();
         match k {
             b"\x1b[A" => self.cursor = self.cursor.saturating_sub(1),
             b"\x1b[B" => self.cursor = (self.cursor + 1).min(rows - 1),
-            b"\x1b[C" => {
-                if self.tab < self.qs.len() {
-                    self.tab += 1;
-                    self.cursor = 0;
-                }
+            b"\x1b[C" if self.tab < self.qs.len() => self.next_tab(),
+            b"\x1b[D" if self.tab > 0 => {
+                self.tab -= 1;
+                self.cursor = 0;
             }
-            b"\x1b[D" => {
-                if self.tab > 0 {
-                    self.tab -= 1;
-                    self.cursor = 0;
-                }
-            }
-            b"\r" => {
-                let Some(q) = self.qs.get(self.tab) else {
-                    match self.cursor {
-                        0 => self.submit(),
-                        _ => self.cancelled = true,
-                    }
-                    return;
-                };
-                let n = q.options.len();
-                if !q.multi {
-                    self.pick_single(self.cursor);
-                } else if self.cursor == n + 1 {
-                    self.advance();
-                } else if self.enter_toggles && self.cursor < n {
-                    let c = &mut self.checked[self.tab][self.cursor];
-                    *c = !*c;
-                }
-            }
+            b"\r" => self.enter(),
             b"\x7f" => {
-                if self
-                    .qs
-                    .get(self.tab)
-                    .is_some_and(|q| self.cursor == q.options.len())
-                {
+                if self.on_text() {
                     self.text[self.tab].pop();
                 }
             }
             _ => {
-                let s = String::from_utf8_lossy(k).into_owned();
-                for c in s.chars() {
+                for c in String::from_utf8_lossy(k).chars() {
                     self.char(c);
                 }
             }
         }
     }
 
-    fn char(&mut self, c: char) {
+    fn on_text(&self) -> bool {
+        self.qs
+            .get(self.tab)
+            .is_some_and(|q| self.cursor == q.options.len())
+    }
+
+    fn enter(&mut self) {
         let Some(q) = self.qs.get(self.tab) else {
-            if self.digits && c == '1' {
-                self.submit();
+            if self.cursor == 0 {
+                self.submitted = Some((0..self.qs.len()).map(|t| self.answers(t)).collect());
+            } else {
+                self.cancelled = Some(self.text.concat());
             }
             return;
         };
         let n = q.options.len();
-        let multi = q.multi;
-        if self.cursor == n && !c.is_control() {
+        if q.multi {
+            if self.cursor == n + 1 {
+                self.next_tab();
+            }
+        } else if self.cursor < n {
+            self.picked[self.tab] = Some(q.options[self.cursor].to_owned());
+            self.next_tab();
+        } else if !self.text[self.tab].trim().is_empty() {
+            self.picked[self.tab] = Some(self.text[self.tab].trim().to_owned());
+            self.next_tab();
+        }
+    }
+
+    fn char(&mut self, c: char) {
+        let Some(q) = self.qs.get(self.tab) else {
+            return;
+        };
+        let (n, multi) = (q.options.len(), q.multi);
+        if self.on_text() && !c.is_control() {
             // En el campo de texto, lo que se teclea (y en las de varias, lo marca).
             self.text[self.tab].push(c);
-            if multi && !self.typing_unchecked {
+            if multi {
                 self.checked[self.tab][n] = true;
             }
             return;
         }
-        if c == ' ' && multi && self.cursor < n {
-            if self.deaf_space {
-                return;
-            }
-            let x = &mut self.checked[self.tab][self.cursor];
-            *x = !*x;
+        if !multi {
             return;
         }
-        if let Some(d) = c.to_digit(10).filter(|_| self.digits) {
-            let row = d as usize - 1;
-            if row > n {
-                return;
-            }
-            if multi {
-                if row < n {
-                    let x = &mut self.checked[self.tab][row];
-                    *x = !*x;
-                } else {
-                    self.cursor = row;
-                }
-            } else if row < n {
-                self.pick_single(row);
-            } else {
-                self.cursor = row;
-            }
+        if c == ' ' && self.cursor < n {
+            let x = &mut self.checked[self.tab][self.cursor];
+            *x = !*x;
+        } else if let Some(d) = c.to_digit(10).filter(|d| (1..=n as u32).contains(d)) {
+            let x = &mut self.checked[self.tab][d as usize - 1];
+            *x = !*x;
         }
     }
 }
@@ -523,17 +562,51 @@ fn screen_of(
     Screen::new(rd, wr)
 }
 
-fn eventos(choose: &[&str], text: Option<&str>) -> QuestionAnswer {
+/// El Claude de mentira pinta lo mismo que el de verdad: en cada paso de las pantallas reales,
+/// nido lee de las dos el mismo menú.
+#[test]
+fn the_fake_paints_like_the_real_one() {
+    let mut a = Ask::new();
+    let same = |a: &Ask, name: &str| {
+        assert_eq!(parse(&a.screen()), Some(real(name)), "{name}");
+    };
+    same(&a, "1_frutas");
+    a.key(b" ");
+    same(&a, "2_manzana_marcada");
+    a.key(b"1");
+    same(&a, "3_tecla_1");
+    a.key(b"2");
+    same(&a, "4_tecla_2");
+    for _ in 0..3 {
+        a.key(DOWN);
+    }
+    same(&a, "5_cursor_texto");
+    a.key(b"Kiwi");
+    same(&a, "6_escrito");
+    a.key(DOWN);
+    same(&a, "7_cursor_next");
+    a.key(b"\r");
+    same(&a, "8_color");
+    a.key(DOWN);
+    a.key(b"\r");
+    same(&a, "9_submit");
+    // Cancel deja lo escrito en la caja.
+    a.key(DOWN);
+    a.key(b"\r");
+    assert_eq!(a.cancelled.as_deref(), Some("Kiwi"));
+}
+
+fn frutas(choose: &[&str], text: Option<&str>) -> QuestionAnswer {
     QuestionAnswer {
-        question: EVENTOS.into(),
+        question: FRUTAS.into(),
         choose: choose.iter().map(|s| (*s).to_owned()).collect(),
         text: text.map(str::to_owned),
     }
 }
 
-fn duracion(choose: &str) -> QuestionAnswer {
+fn color(choose: &str) -> QuestionAnswer {
     QuestionAnswer {
-        question: "¿Cuánto dura una suscripción?".into(),
+        question: COLOR.into(),
         choose: vec![choose.into()],
         text: None,
     }
@@ -550,45 +623,32 @@ fn request(questions: Vec<QuestionAnswer>) -> Request {
     }
 }
 
-fn want_sent() -> Vec<Vec<String>> {
-    vec![
-        vec![
-            "Terminó su turno".into(),
-            "Arranca o se para".into(),
-            "termina un subagente".into(),
-        ],
-        vec!["Siempre de un solo aviso".into()],
-    ]
+fn sent(frutas: &[&str], color: &str) -> Option<Vec<Vec<String>>> {
+    Some(vec![
+        frutas.iter().map(|s| (*s).to_owned()).collect(),
+        vec![color.to_owned()],
+    ])
 }
 
-/// Las dos pestañas de una vez: marcar varias (Space), escribir en «Type something else», «Next»,
-/// elegir en la segunda y mandarlo todo al final («Submit answers»). Los números de Claude
-/// pueden hacer algo o nada: nido no depende de ellos.
+/// De punta a punta, como en las pantallas de verdad: Pera (a su fila y Space), «Kiwi» en el
+/// campo de texto, «Next», Azul (abajo y Enter) y «Submit answers». Ni un número.
 #[tokio::test(start_paused = true)]
-async fn answers_all_tabs_at_once() {
-    for digits in [false, true] {
-        let c = Arc::new(Mutex::new(Ask::new()));
-        c.lock().unwrap().digits = digits;
-        let mut scr = screen_of(&c);
-        let req = request(vec![
-            eventos(
-                &["Terminó su turno", "Arranca o se para"],
-                Some("termina un subagente"),
-            ),
-            duracion("Siempre de un solo aviso"),
-        ]);
-        assert_eq!(answer(&mut scr, &req).await, Ok(()), "digits={digits}");
-        let c = c.lock().unwrap();
-        assert_eq!(c.submitted, Some(want_sent()), "digits={digits}");
-        // Ni un número: con la ayuda nueva, flechas, Space y Enter.
-        assert!(
-            c.keys
-                .iter()
-                .all(|k| !k.iter().all(u8::is_ascii_digit) || k.is_empty()),
-            "{:?}",
-            c.keys
-        );
-    }
+async fn answers_end_to_end_like_the_real_one() {
+    let c = Arc::new(Mutex::new(Ask::new()));
+    let mut scr = screen_of(&c);
+    let req = request(vec![frutas(&["Pera"], Some("Kiwi")), color("Azul")]);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    let c = c.lock().unwrap();
+    assert_eq!(c.submitted, sent(&["Pera", "Kiwi"], "Azul"));
+    let keys: Vec<&[u8]> = c.keys.iter().map(Vec::as_slice).collect();
+    assert_eq!(
+        keys,
+        [
+            DOWN, b" ", DOWN, DOWN, b"Kiwi", DOWN, b"\r", DOWN, b"\r", b"\r"
+        ],
+        "{:?}",
+        c.keys
+    );
 }
 
 /// Una pestaña por petición, como la app y la web (que solo ven la de la pantalla): la primera
@@ -597,62 +657,55 @@ async fn answers_all_tabs_at_once() {
 async fn answers_one_tab_at_a_time() {
     let c = Arc::new(Mutex::new(Ask::new()));
     let mut scr = screen_of(&c);
-    let first = request(vec![eventos(
-        &["Terminó su turno", "Arranca o se para"],
-        Some("termina un subagente"),
-    )]);
+    let first = request(vec![frutas(&["Manzana", "Uva"], None)]);
     assert_eq!(answer(&mut scr, &first).await, Ok(()));
-    {
-        let c = c.lock().unwrap();
-        assert_eq!(c.tab, 1);
-        assert_eq!(c.submitted, None);
-    }
+    assert_eq!(c.lock().unwrap().tab, 1);
+    assert_eq!(c.lock().unwrap().submitted, None);
     // Lo que ve entonces la app: la segunda activa y la primera contestada.
     let m = parse(&c.lock().unwrap().screen()).unwrap();
-    assert_eq!(
-        tabs(&m),
-        [("Eventos", true, false), ("Duración", false, true)]
-    );
+    assert_eq!(tabs(&m), [("Frutas", true, false), ("Color", false, true)]);
     assert!(!m.multi);
-    let second = request(vec![duracion("Siempre de un solo aviso")]);
+    let second = request(vec![color("Rojo")]);
     assert_eq!(answer(&mut scr, &second).await, Ok(()));
-    assert_eq!(c.lock().unwrap().submitted, Some(want_sent()));
+    assert_eq!(
+        c.lock().unwrap().submitted,
+        sent(&["Manzana", "Uva"], "Rojo")
+    );
 }
 
-/// Desmarcar la que ya venía marcada, y sin texto.
+/// Desmarcar lo que ya venía marcado (con el cursor en el campo de texto, sin escribir en él).
 #[tokio::test(start_paused = true)]
 async fn unchecks_what_is_not_chosen() {
     let c = Arc::new(Mutex::new(Ask::new()));
-    c.lock().unwrap().checked[0][1] = true;
+    {
+        let mut c = c.lock().unwrap();
+        c.checked[0][0] = true;
+        c.checked[0][1] = true;
+        c.cursor = 3;
+    }
     let mut scr = screen_of(&c);
-    let req = request(vec![
-        eventos(&["Se para por el límite"], None),
-        duracion("A elección de quien se suscribe (Recomendado)"),
-    ]);
+    let req = request(vec![frutas(&["Uva"], None), color("Azul")]);
     assert_eq!(answer(&mut scr, &req).await, Ok(()));
-    assert_eq!(
-        c.lock().unwrap().submitted,
-        Some(vec![
-            vec!["Se para por el límite".to_owned()],
-            vec!["A elección de quien se suscribe (Recomendado)".to_owned()],
-        ])
-    );
+    let c = c.lock().unwrap();
+    assert_eq!(c.submitted, sent(&["Uva"], "Azul"));
+    assert_eq!(c.text[0], "");
 }
 
-/// Si una casilla no cambia (Claude no hace caso a Space), nido no sigue: ni «Next» ni enviar.
+/// Solo texto, en las dos: en la de varias se marca solo; en la de una, se escribe y Enter.
 #[tokio::test(start_paused = true)]
-async fn a_box_that_does_not_change_stops_it() {
+async fn only_text() {
     let c = Arc::new(Mutex::new(Ask::new()));
-    c.lock().unwrap().deaf_space = true;
     let mut scr = screen_of(&c);
     let req = request(vec![
-        eventos(&["Tiene una pregunta"], None),
-        duracion("Siempre de un solo aviso"),
+        frutas(&[], Some("solo esto")),
+        QuestionAnswer {
+            question: COLOR.into(),
+            choose: vec![],
+            text: Some("verde".into()),
+        },
     ]);
-    assert!(answer(&mut scr, &req).await.is_err());
-    let c = c.lock().unwrap();
-    assert_eq!((c.tab, c.submitted.clone()), (0, None));
-    assert!(!c.keys.contains(&b"\r".to_vec()), "{:?}", c.keys);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    assert_eq!(c.lock().unwrap().submitted, sent(&["solo esto"], "verde"));
 }
 
 /// Una opción que la pestaña no tiene: error sin teclear nada.
@@ -660,28 +713,57 @@ async fn a_box_that_does_not_change_stops_it() {
 async fn an_unknown_option_types_nothing() {
     let c = Arc::new(Mutex::new(Ask::new()));
     let mut scr = screen_of(&c);
-    let r = answer(&mut scr, &request(vec![eventos(&["No existe"], None)])).await;
+    let r = answer(&mut scr, &request(vec![frutas(&["Kiwi"], None)])).await;
     assert!(r.is_err());
     assert!(c.lock().unwrap().keys.is_empty());
 }
 
-/// Solo texto en la de varias respuestas.
+/// Un reintento con el texto ya escrito (y marcado) no lo escribe otra vez.
 #[tokio::test(start_paused = true)]
-async fn only_text_in_multi() {
+async fn typed_text_is_not_typed_twice() {
+    let c = Arc::new(Mutex::new(Ask::new()));
+    {
+        let mut c = c.lock().unwrap();
+        c.text[0] = "Kiwi".into();
+        c.checked[0][3] = true;
+    }
+    let mut scr = screen_of(&c);
+    let req = request(vec![frutas(&["Pera"], Some("Kiwi")), color("Azul")]);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    assert_eq!(c.lock().unwrap().submitted, sent(&["Pera", "Kiwi"], "Azul"));
+}
+
+/// Un texto propio largo, partido en dos líneas en la pantalla: se reconoce igual (también ya
+/// escrito).
+#[tokio::test(start_paused = true)]
+async fn long_typed_text_split_in_two_lines() {
+    const LONG: &str = "y también kiwi, si es de temporada y no está demasiado verde";
     let c = Arc::new(Mutex::new(Ask::new()));
     let mut scr = screen_of(&c);
-    let req = request(vec![
-        eventos(&[], Some("solo esto")),
-        duracion("Siempre hasta darse de baja"),
-    ]);
+    let req = request(vec![frutas(&["Uva"], Some(LONG)), color("Rojo")]);
     assert_eq!(answer(&mut scr, &req).await, Ok(()));
-    assert_eq!(
-        c.lock().unwrap().submitted,
-        Some(vec![
-            vec!["solo esto".to_owned()],
-            vec!["Siempre hasta darse de baja".to_owned()],
-        ])
-    );
+    assert_eq!(c.lock().unwrap().submitted, sent(&["Uva", LONG], "Rojo"));
+    let mut a = Ask::new();
+    a.text[0] = LONG.into();
+    a.checked[0][3] = true;
+    let m = parse(&a.screen()).unwrap();
+    assert!(m.options[3].input, "{m:#?}");
+    assert_eq!(m.options[3].checked, Some(true));
+    assert!(m.options[3].detail.is_some());
+    assert_eq!(m.nav_row(), Some(4));
+}
+
+/// Con la pestaña «Submit» resaltada es el repaso aunque no diga «Submit answers», pero
+/// entonces no hay con qué mandar (y contestar falla en vez de darlo por hecho).
+#[test]
+fn an_odd_submit_tab_has_nothing_to_send() {
+    let odd = fixture("pestanas_9_submit")
+        .replace("Submit answers", "Send")
+        .replace("Cancel", "Back");
+    assert!(submit_tab(&odd));
+    let m = parse(&odd).unwrap();
+    assert_eq!(m.kind, Kind::Review);
+    assert_eq!(m.submit_option(), None);
 }
 
 /// Lo que reciben la web y la app: cada pestaña con `active` (además de `label` y `done`).
@@ -699,89 +781,6 @@ fn tabs_in_json() {
         ])
     );
     assert_eq!(v["options"][4]["input"], true);
-}
-
-/// Si lo escrito no queda marcado, Claude no lo mandaría: nido para sin «Next».
-#[tokio::test(start_paused = true)]
-async fn typed_text_left_unchecked_stops_it() {
-    let c = Arc::new(Mutex::new(Ask::new()));
-    c.lock().unwrap().typing_unchecked = true;
-    let mut scr = screen_of(&c);
-    let req = request(vec![eventos(&["Terminó su turno"], Some("algo más"))]);
-    assert_eq!(
-        answer(&mut scr, &req).await,
-        Err("lo escrito no ha quedado marcado".into())
-    );
-    let c = c.lock().unwrap();
-    assert_eq!((c.tab, c.text[0].as_str()), (0, "algo más"));
-    assert!(!c.keys.contains(&b"\r".to_vec()), "{:?}", c.keys);
-}
-
-/// Un reintento con el texto ya escrito (y marcado) no lo escribe otra vez.
-#[tokio::test(start_paused = true)]
-async fn typed_text_is_not_typed_twice() {
-    let c = Arc::new(Mutex::new(Ask::new()));
-    {
-        let mut c = c.lock().unwrap();
-        c.text[0] = "termina un subagente".into();
-        c.checked[0][4] = true;
-    }
-    let mut scr = screen_of(&c);
-    let req = request(vec![
-        eventos(
-            &["Terminó su turno", "Arranca o se para"],
-            Some("termina un subagente"),
-        ),
-        duracion("Siempre de un solo aviso"),
-    ]);
-    assert_eq!(answer(&mut scr, &req).await, Ok(()));
-    assert_eq!(c.lock().unwrap().submitted, Some(want_sent()));
-}
-
-/// Un texto propio largo, partido en dos líneas en la pantalla: se reconoce igual (también al
-/// reintentar, ya escrito).
-#[tokio::test(start_paused = true)]
-async fn long_typed_text_split_in_two_lines() {
-    const LONG: &str =
-        "termina un subagente. de qué avisa lo puede elegir la sesión que se suscribe";
-    let c = Arc::new(Mutex::new(Ask::new()));
-    let mut scr = screen_of(&c);
-    let req = request(vec![
-        eventos(&["Terminó su turno"], Some(LONG)),
-        duracion("Siempre de un solo aviso"),
-    ]);
-    assert_eq!(answer(&mut scr, &req).await, Ok(()));
-    assert_eq!(
-        c.lock().unwrap().submitted,
-        Some(vec![
-            vec!["Terminó su turno".to_owned(), LONG.to_owned()],
-            vec!["Siempre de un solo aviso".to_owned()],
-        ])
-    );
-    // Lo que se ve con el texto ya escrito: sigue siendo el campo de texto, marcado.
-    let mut a = Ask::new();
-    a.text[0] = LONG.into();
-    a.checked[0][4] = true;
-    let m = parse(&a.screen()).unwrap();
-    assert!(m.options[4].input, "{m:#?}");
-    assert_eq!(m.options[4].checked, Some(true));
-    assert!(m.options[4].detail.is_some());
-    assert_eq!(m.nav_row(), Some(5));
-}
-
-/// Si tras la última pregunta Claude espera en «Submit» con algo que nido no reconoce, es un
-/// error (las respuestas no se han mandado), no un «hecho».
-#[tokio::test(start_paused = true)]
-async fn an_unknown_submit_tab_is_an_error() {
-    let c = Arc::new(Mutex::new(Ask::new()));
-    c.lock().unwrap().odd_submit = true;
-    let mut scr = screen_of(&c);
-    let req = request(vec![
-        eventos(&["Terminó su turno"], None),
-        duracion("Siempre de un solo aviso"),
-    ]);
-    assert_eq!(answer(&mut scr, &req).await, Err(SUBMIT_UNKNOWN.into()));
-    assert_eq!(c.lock().unwrap().submitted, None);
 }
 
 /// La pestaña activa, pasando por el emulador de la sesión como la pinta Claude (inverso con

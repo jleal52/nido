@@ -94,6 +94,9 @@ pub struct Menu {
     /// Por dónde pasa el cursor, en orden: las opciones y la fila «Next»/«Submit».
     #[serde(skip)]
     rows: Vec<Row>,
+    /// Pintado por la versión de ahora (ver [`Menu::arrows`]).
+    #[serde(skip)]
+    new_style: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,18 +169,12 @@ impl Menu {
         self.options.iter().position(|o| o.input)
     }
 
-    /// En las de varias respuestas de la versión de ahora, las casillas se marcan con Space (lo
-    /// dice la ayuda); en las de antes, con su número.
-    fn space_toggles(&self) -> bool {
-        self.hint
-            .as_deref()
-            .is_some_and(|h| h.contains("Space to toggle"))
-    }
-
-    /// Las teclas de la versión de ahora (la ayuda dice «←/→ to switch»): se elige con las
-    /// flechas y Enter, sin contar con los números.
+    /// La versión de ahora de Claude Code (las pestañas sin ☐/☒, o la ayuda con «←/→ to
+    /// switch»): se elige con las flechas y Enter, y las casillas se marcan con Space, sin contar
+    /// con los números. La ayuda cambia con el cursor (en el campo de texto o en «Next» dice
+    /// «Enter to confirm»), así que manda la línea de pestañas.
     fn arrows(&self) -> bool {
-        self.space_toggles()
+        self.new_style
             || self
                 .hint
                 .as_deref()
@@ -628,10 +625,11 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
     title.reverse();
     // Con la pestaña «Submit» resaltada, el repaso del final.
     let mut on_submit = false;
+    let mut new_style = false;
     let from = first.saturating_sub(12);
     for (at, l) in lines.iter().enumerate().take(first).skip(from).rev() {
         if let Some((t, submit)) = read_tabs(l, raw.get(at).copied().unwrap_or(l)) {
-            (tabs, on_submit) = (t, submit);
+            (tabs, on_submit, new_style) = (t, submit, !is_tabs(l));
             break;
         }
         if is_rule(l) {
@@ -659,7 +657,7 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
             // En las de varias de la versión de ahora (sin «Chat about this»), el campo es la
             // de justo encima de «Next» (con lo escrito ya no dice «Type something»).
             None if boxes
-                && hint.as_deref().is_some_and(|h| h.contains("to switch"))
+                && (new_style || hint.as_deref().is_some_and(|h| h.contains("to switch")))
                 && !options.iter().any(|o| o.input) =>
             {
                 let nav = rows.iter().position(|r| matches!(r, Row::Nav { .. }));
@@ -713,6 +711,7 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
         hint,
         context,
         rows,
+        new_style,
     };
     // Un menú de verdad tiene el cursor en alguna fila (una lista numerada de Claude, no).
     menu.selected_row().is_some().then_some(menu)
@@ -1099,6 +1098,7 @@ fn unnumbered(lines: &[&str]) -> Option<Menu> {
         tabs: Vec::new(),
         multi: false,
         rows: (0..options.len()).map(Row::Opt).collect(),
+        new_style: false,
         options,
         hint: Some(lines[hint_at].trim().to_owned()),
         context: None,
@@ -3327,12 +3327,19 @@ async fn multi_answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             continue;
         }
         let label = o.label.clone();
-        if m.space_toggles() {
+        if m.arrows() {
             let row = m.row_of(i).ok_or("opción sin fila")?;
             scr.go(&m, row).await?;
             scr.keys(b" ").await?;
         } else {
-            let n = o.n.ok_or("opción sin número")?;
+            // Con el cursor en el campo de texto, el número se escribiría en él: antes, a la fila.
+            if m.selected_row()
+                .is_some_and(|r| m.input().and_then(|j| m.row_of(j)) == Some(r))
+            {
+                let row = m.row_of(i).ok_or("opción sin fila")?;
+                m = scr.go(&m, row).await?;
+            }
+            let n = m.options[i].n.ok_or("opción sin número")?;
             scr.keys(n.to_string().as_bytes()).await?;
         }
         let (ok, now) = scr
