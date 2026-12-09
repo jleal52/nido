@@ -1486,6 +1486,7 @@ pub fn screen_kind(text: &str, utebo: bool) -> (Screen, Option<crate::mcp_api::Q
 
 /// ¿Sigue esperando la sesión de aquí `id`, según un escaneo de ahora? Para no avisar de una
 /// pregunta que ya no está (la que contesta nido puede haberse ido antes de mirar la pantalla).
+/// Solo dice que no si su Claude está en marcha con otro estado: sin saberlo, como antes (sí).
 async fn still_waiting(st: &AppState, id: &str) -> bool {
     st.scan().await;
     st.views
@@ -1494,7 +1495,9 @@ async fn still_waiting(st: &AppState, id: &str) -> bool {
         .iter()
         .find(|v| v.id == id)
         .and_then(|v| v.claude.as_ref())
-        .is_some_and(|c| c.running && c.status.as_deref() == Some("waiting"))
+        .filter(|c| c.running)
+        .and_then(|c| c.status.as_deref())
+        .is_none_or(|s| s == "waiting")
 }
 
 /// Los subagentes que han acabado en las sesiones observadas con `subagent_done`. Las demás
