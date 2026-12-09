@@ -21,6 +21,9 @@ use crate::subscriptions::Snap;
 /// Sin cambiar de cuenta ni reiniciarse su ventana, se despierta si lo más gastado baja al menos
 /// esto (puntos) desde lo que se midió al apuntarla.
 pub const DROP_PCT: f64 = 10.0;
+/// Lo que se espera a que `resume_limited` retome una sesión parada por el límite tras un cambio
+/// de cuenta antes de despertarla igual (la cuenta cambió fuera de nido, o no pudo).
+pub const HANDOFF_MS: u64 = 2 * 60 * 1000;
 /// Lo más largo que se guarda de la nota de la sesión (caracteres).
 pub const NOTE_MAX: usize = 1000;
 
@@ -46,6 +49,11 @@ pub struct Wait {
     /// apuntarla: el turno en el que llamó a `wait_quota` acaba después, y no cuenta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_at: Option<u64>,
+    /// Desde cuándo (ms) se le deja a `resume_limited`: tras un cambio de cuenta se había parado
+    /// por el límite, y la retoma él (y entonces la olvida). Si no lo hace en
+    /// [`HANDOFF_MS`], se la despierta igual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<u64>,
 }
 
 impl Wait {
@@ -62,6 +70,7 @@ impl Wait {
             used: q.and_then(|q| q.used),
             resets_at: q.and_then(|q| q.used.and(q.resets_at)),
             idle_at: None,
+            handed: None,
         }
     }
 
@@ -146,7 +155,10 @@ pub struct Activity {
 
 /// Qué empezó el turno de esta línea de la transcripción, si empezó uno.
 fn origin(v: &serde_json::Value) -> Option<Origin> {
-    if v["isSidechain"].as_bool() == Some(true) {
+    // De un subagente, o el resumen que pone Claude Code al compactar la conversación (no lo
+    // escribió nadie).
+    let yes = |k: &str| v[k].as_bool() == Some(true);
+    if yes("isSidechain") || yes("isCompactSummary") || yes("isVisibleInTranscriptOnly") {
         return None;
     }
     let by_kind = |k: &str| match k {
@@ -531,8 +543,10 @@ pub async fn step(st: &AppState, snaps: &[Snap], ids: &HashSet<String>, q: Optio
             st.quota_waits
                 .update(&w.session, |w| w.turn_seen(s.finished));
         }
+        let now = crate::oauth::now_ms();
         let due = st.quota_waits.update(&w.session, |w| {
-            let due = w.check(q) && w.stopped() && !busy;
+            let handed_off = w.handed.is_some_and(|h| now < h + HANDOFF_MS);
+            let due = w.check(q) && w.stopped() && !busy && !handed_off;
             // Por un cambio de cuenta: de eso se encarga también `resume_limited`.
             (
                 due,
@@ -548,14 +562,18 @@ pub async fn step(st: &AppState, snaps: &[Snap], ids: &HashSet<String>, q: Optio
 /// La despierta, de uno en uno con lo demás que se le escribe (`resume_limited`). Si ya no está
 /// (la retomó `resume_limited`), nada; si no se puede ahora, la espera vuelve. Tras un cambio de
 /// cuenta (`switched`), una parada por el límite (según su transcripción) es de
-/// `resume_limited`, que la retoma con la cuenta nueva: se olvida sin escribirle nada (así no le
-/// llegan dos «continúa»).
+/// `resume_limited`, que la retoma con la cuenta nueva y entonces olvida la espera: se le deja
+/// (`handed`) sin escribirle nada, así no le llegan dos «continúa». Si no la retoma en
+/// [`HANDOFF_MS`] (la cuenta cambió fuera de nido, o no pudo), se la despierta.
 async fn wake(st: &AppState, s: &Snap, q: &Quota, switched: bool) {
     let _one = st.turn(&s.id).await;
     let Some(w) = st.quota_waits.take(&s.id) else {
         return;
     };
-    if switched && let Some(p) = crate::subscriptions::transcript_cached(st, &s.id).await {
+    if switched
+        && w.handed.is_none()
+        && let Some(p) = crate::subscriptions::transcript_cached(st, &s.id).await
+    {
         let limited = tokio::task::spawn_blocking(move || crate::transcript::stopped_by_limit(&p))
             .await
             .unwrap_or(false);
@@ -564,6 +582,10 @@ async fn wake(st: &AppState, s: &Snap, q: &Quota, switched: bool) {
                 "nido: {} se paró por el límite: la retoma el cambio de cuenta (wait_quota)",
                 s.name
             );
+            st.quota_waits.restore(Wait {
+                handed: Some(crate::oauth::now_ms()),
+                ..w
+            });
             return;
         }
     }
@@ -877,6 +899,12 @@ mod tests {
                 "prompt": "<channel source=\"nido\">x</channel>", "commandMode": "prompt"}}),
         );
         let old_plain = user("08:10", serde_json::json!({}));
+        let compact = user(
+            "08:10",
+            serde_json::json!({"isCompactSummary": true, "isVisibleInTranscriptOnly": true,
+                "message": {"content": "This session is being continued from a previous \
+                conversation that ran out of context."}}),
+        );
         let before = user("07:50", serde_json::json!({"origin": {"kind": "human"}}));
         let side = user(
             "08:10",
@@ -899,6 +927,11 @@ mod tests {
         assert_eq!(a(&[&typed]), human);
         assert_eq!(a(&[&queued_human]), human);
         assert_eq!(a(&[&old_plain]), human, "sin origen (Claude Code de antes)");
+        assert_eq!(
+            a(&[&compact]),
+            Activity::default(),
+            "el resumen de una compactación"
+        );
         assert_eq!(
             a(&[&channel]),
             Activity {

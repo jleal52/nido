@@ -211,7 +211,7 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   la sesión se borra, si le escribes tú directamente o si acaba un turno de su propio trabajo (acabó
   una tarea en segundo plano) con cupo y sin pararse por el límite; un mensaje de otra sesión, un
   aviso de nido o contestar una pregunta no cuentan. Tras un cambio de cuenta, una sesión parada
-  por el límite la retoma el propio cambio, no esto. Una por sesión, en
+  por el límite la retoma el propio cambio, no esto (si no la retoma en 2 min, sí). Una por sesión, en
   `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración de Claude.
 
 Lo que nido cambia en tu configuración de Claude:

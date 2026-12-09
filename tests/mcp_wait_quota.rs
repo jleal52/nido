@@ -321,8 +321,10 @@ async fn wait_quota_wakes_a_session_once() {
     .await;
     assert_eq!(st.quota_waits.get(&otra), None);
 
-    // Tras un cambio de cuenta, una parada por el límite la retoma `resume_limited`: se olvida
-    // sin escribirle (no le llegan dos «continúa»). Sin cambio de cuenta, se la despierta.
+    // Tras un cambio de cuenta, una parada por el límite la retoma `resume_limited`: se le deja
+    // sin escribirle (no le llegan dos «continúa»), y la olvida al retomarla. Si no la retoma
+    // (la cuenta cambió fuera de nido, o no pudo), pasado `HANDOFF_MS` se la despierta. Sin
+    // cambio de cuenta, se la despierta.
     std::fs::write(
         &transcript,
         format!(
@@ -338,17 +340,36 @@ async fn wait_quota_wakes_a_session_once() {
         .put(Wait::new(&otra, None, since, Some(&full)));
     let other = quota(2, Some(true), now_s, Some(10.0), now_s + 18000);
     quota_wait::step(&st, &parada, &all, Some(&other)).await;
-    assert_eq!(st.quota_waits.get(&otra), None);
+    let handed = st.quota_waits.get(&otra).and_then(|w| w.handed);
+    assert!(handed.is_some(), "se le deja a resume_limited");
     assert!(notices(&st, &otra).is_empty());
+    quota_wait::step(&st, &parada, &all, Some(&other)).await;
+    assert_eq!(st.quota_waits.get(&otra).and_then(|w| w.handed), handed);
+    assert!(
+        notices(&st, &otra).is_empty(),
+        "mientras, no se la despierta"
+    );
+    // La retoma `resume_limited`: la olvida.
+    st.quota_waits.forget(&otra);
+    quota_wait::step(&st, &parada, &all, Some(&other)).await;
+    assert!(notices(&st, &otra).is_empty());
+    // No la retoma nadie: pasado el plazo, se la despierta aunque se parase por el límite.
+    st.quota_waits.put(Wait {
+        handed: Some(nido::oauth::now_ms() - quota_wait::HANDOFF_MS - 1),
+        ..Wait::new(&otra, None, since, Some(&full))
+    });
+    quota_wait::step(&st, &parada, &all, Some(&other)).await;
+    assert_eq!(st.quota_waits.get(&otra), None);
+    assert_eq!(notices(&st, &otra).len(), 1);
     st.quota_waits
         .put(Wait::new(&otra, None, since, Some(&full)));
     quota_wait::step(&st, &parada, &all, Some(&room)).await;
     assert_eq!(st.quota_waits.get(&otra), None);
     let got = st.inbox.pending(&otra);
-    assert_eq!(got.len(), 1);
-    let n = got[0].notice.clone().unwrap();
-    assert_eq!(n.session, format!("{}/{otra}", got[0].machine));
-    assert!(!got[0].machine.is_empty());
+    assert_eq!(got.len(), 2, "la de pasado el plazo y esta");
+    let n = got[1].notice.clone().unwrap();
+    assert_eq!(n.session, format!("{}/{otra}", got[1].machine));
+    assert!(!got[1].machine.is_empty());
 
     // Una sesión borrada: se olvida la suya.
     st.quota_waits.put(Wait::new("borrada", None, since, None));

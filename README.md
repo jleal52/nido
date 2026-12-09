@@ -219,7 +219,7 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   finishes a turn of its own work (a background task finished) while the account has usage and
   without stopping at the limit; a message from another session, a nido notice or answering a
   question don't count. After an account switch, a session stopped at the limit is resumed by the
-  switch itself, not by this. One per session, in `<data>/quota_waits.json`; it doesn't apply to
+  switch itself, not by this (if it isn't within 2 minutes, this wakes it). One per session, in `<data>/quota_waits.json`; it doesn't apply to
   sessions with another Claude configuration.
 
 What nido changes in your Claude setup:

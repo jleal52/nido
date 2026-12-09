@@ -70,6 +70,8 @@ y `claude.rs`.
     (`event="quota_available"`, con la nota); viva sin channel, «continúa» escrito solo con la caja
     vacía, sin menú y Claude sin trabajar (si no, se prueba en la vuelta siguiente). Un solo
     aviso. Si `resume_limited` ya la ha retomado, se olvida; tras un cambio de cuenta, si se paró
-    por el límite, se le deja a `resume_limited` (no le llegan dos «continúa»).
+    por el límite, se le deja a `resume_limited` (no le llegan dos «continúa»), que la olvida al
+    retomarla; si no la retoma en 2 min (la cuenta cambió fuera de nido, o falló), se la despierta.
+    El tope de avisos de la bandeja no tira nunca uno de `quota_available`.
 12. **Herramienta** `wait_quota` (MCP, sin permiso, en las instrucciones); a las sesiones con otra
     configuración de Claude (o con las cuentas apagadas) les dice que no aplica.
