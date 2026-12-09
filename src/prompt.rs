@@ -3328,13 +3328,9 @@ async fn multi_answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     // …luego el texto (a su fila con las flechas: el número solo la marcaría)…
     if let Some(text) = text {
-        let i = m.input().ok_or("esta pregunta no admite texto")?;
-        let row = m.row_of(i).ok_or("opción sin fila")?;
-        scr.go(&m, row).await?;
-        scr.type_text(text).await?;
         // Lo escrito sale en su fila (en una pantalla estrecha, partido o cortado: el principio).
         let head: String = norm(text).chars().take(16).collect();
-        let shows = |x: &Menu| {
+        let typed = |x: &Menu| {
             x.input().and_then(|j| x.options.get(j)).is_some_and(|o| {
                 norm(&format!(
                     "{} {}",
@@ -3344,11 +3340,22 @@ async fn multi_answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 .contains(&head)
             })
         };
-        let (ok, now) = scr.until(|x| x.is_some_and(shows)).await?;
-        if !ok {
-            return Err("no se ve en pantalla lo escrito".into());
+        // Si ya está (un reintento), no se escribe otra vez detrás.
+        if !typed(&m) {
+            let i = m.input().ok_or("esta pregunta no admite texto")?;
+            let row = m.row_of(i).ok_or("opción sin fila")?;
+            scr.go(&m, row).await?;
+            scr.type_text(text).await?;
+            let (ok, now) = scr.until(|x| x.is_some_and(typed)).await?;
+            if !ok {
+                return Err("no se ve en pantalla lo escrito".into());
+            }
+            m = now.ok_or("el menú ha desaparecido")?;
         }
-        m = now.ok_or("el menú ha desaparecido")?;
+        // Con su casilla sin marcar, Claude no lo mandaría (y Space aquí sería un espacio más).
+        if m.input().and_then(|j| m.options[j].checked) == Some(false) {
+            return Err("lo escrito no ha quedado marcado".into());
+        }
     }
     // …y «Next»/«Submit» (o, si no está la fila, a la pestaña siguiente con →).
     match m.nav_row() {

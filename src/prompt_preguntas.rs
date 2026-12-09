@@ -184,6 +184,8 @@ struct Ask {
     enter_toggles: bool,
     /// Space no marca nada.
     deaf_space: bool,
+    /// Escribir en el campo de texto de las de varias no lo marca.
+    typing_unchecked: bool,
     keys: Vec<Vec<u8>>,
 }
 
@@ -240,6 +242,7 @@ impl Ask {
             digits: false,
             enter_toggles: false,
             deaf_space: false,
+            typing_unchecked: false,
             keys: Vec::new(),
         }
     }
@@ -437,7 +440,7 @@ impl Ask {
         if self.cursor == n && !c.is_control() {
             // En el campo de texto, lo que se teclea (y en las de varias, lo marca).
             self.text[self.tab].push(c);
-            if multi {
+            if multi && !self.typing_unchecked {
                 self.checked[self.tab][n] = true;
             }
             return;
@@ -677,4 +680,41 @@ fn tabs_in_json() {
         ])
     );
     assert_eq!(v["options"][4]["input"], true);
+}
+
+/// Si lo escrito no queda marcado, Claude no lo mandaría: nido para sin «Next».
+#[tokio::test(start_paused = true)]
+async fn typed_text_left_unchecked_stops_it() {
+    let c = Arc::new(Mutex::new(Ask::new()));
+    c.lock().unwrap().typing_unchecked = true;
+    let mut scr = screen_of(&c);
+    let req = request(vec![eventos(&["Terminó su turno"], Some("algo más"))]);
+    assert_eq!(
+        answer(&mut scr, &req).await,
+        Err("lo escrito no ha quedado marcado".into())
+    );
+    let c = c.lock().unwrap();
+    assert_eq!((c.tab, c.text[0].as_str()), (0, "algo más"));
+    assert!(!c.keys.contains(&b"\r".to_vec()), "{:?}", c.keys);
+}
+
+/// Un reintento con el texto ya escrito (y marcado) no lo escribe otra vez.
+#[tokio::test(start_paused = true)]
+async fn typed_text_is_not_typed_twice() {
+    let c = Arc::new(Mutex::new(Ask::new()));
+    {
+        let mut c = c.lock().unwrap();
+        c.text[0] = "termina un subagente".into();
+        c.checked[0][4] = true;
+    }
+    let mut scr = screen_of(&c);
+    let req = request(vec![
+        eventos(
+            &["Terminó su turno", "Arranca o se para"],
+            Some("termina un subagente"),
+        ),
+        duracion("Siempre de un solo aviso"),
+    ]);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    assert_eq!(c.lock().unwrap().submitted, Some(want_sent()));
 }
