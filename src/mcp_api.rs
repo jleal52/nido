@@ -2077,19 +2077,25 @@ async fn status_of(st: &AppState, v: &SessionView) -> (Status, Option<Menu>) {
     if !v.alive {
         return (Status::Stopped, None);
     }
-    // El aviso del clasificador del modo auto de una de utebo/ia no es una pregunta: nido lo
-    // quita (ver `prompt::classifier_notice`).
-    let menu = screen_of(st, &v.id).await.as_deref().and_then(|t| {
-        if v.provider.is_some() && prompt::classifier_notice(t) {
-            None
-        } else {
-            prompt::parse(t)
-        }
-    });
+    let menu = screen_of(st, &v.id)
+        .await
+        .as_deref()
+        .and_then(|t| question(v.provider.is_some(), t));
     let c = v.claude.as_ref();
     let running = c.is_some_and(|c| c.running);
     let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));
     (status(true, running, busy, menu.is_some()), menu)
+}
+
+/// La pregunta pendiente en la pantalla `screen` de una sesión (`utebo`: de utebo/ia). El aviso
+/// del clasificador del modo auto de una de utebo/ia no es una pregunta: nido lo quita (ver
+/// `prompt::classifier_notice`). Lo mismo para `sessions`, `read`, `screen` y `answer`.
+fn question(utebo: bool, screen: &str) -> Option<Menu> {
+    if utebo && prompt::classifier_notice(screen) {
+        None
+    } else {
+        prompt::parse(screen)
+    }
 }
 
 /// ¿Está trabajando ahora la sesión de aquí `id`? (Para avisar antes de reiniciarla.)
@@ -2799,7 +2805,7 @@ async fn answer_here(
     if prompt::other_account(&screen).is_some() {
         return Err(fail(StatusCode::FORBIDDEN, prompt::OTHER_ACCOUNT_ANSWER));
     }
-    let Some(menu) = prompt::parse(&screen) else {
+    let Some(menu) = question(s.provider.is_some(), &screen) else {
         return Err(fail(
             StatusCode::CONFLICT,
             "no hay ninguna pregunta pendiente",
@@ -2975,7 +2981,7 @@ async fn screen_out(
         }
         None => None,
     };
-    let menu = prompt::parse(&text);
+    let menu = question(v.provider.is_some(), &text);
     let c = v.claude.as_ref();
     let running = c.is_some_and(|c| c.running);
     let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));
@@ -3471,6 +3477,24 @@ fn alive_state(state: Result<Status, Fail>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// El aviso del clasificador del modo auto (con sus opciones numeradas) no es una pregunta
+    /// en una sesión de utebo/ia; en las demás, se ve como cualquier menú.
+    #[test]
+    fn the_classifier_notice_is_no_question_in_utebo_sessions() {
+        let notice = " Auto mode\n\n We're changing auto mode to no longer charge for classifier \
+                      requests in Claude Code.\n However, this session isn't eligible, so auto \
+                      mode will keep sending classifier requests.\n\n ❯ 1. Continue\n   2. \
+                      Cancel\n\n Enter to continue · Esc to cancel\n";
+        assert!(prompt::classifier_notice(notice));
+        assert!(question(false, notice).is_some());
+        assert!(question(true, notice).is_none());
+        // Un permiso de verdad, en las dos.
+        let path = format!("{}/tests/pantallas/permiso.txt", env!("CARGO_MANIFEST_DIR"));
+        let permiso = std::fs::read_to_string(path).unwrap();
+        assert!(question(false, &permiso).is_some());
+        assert!(question(true, &permiso).is_some());
+    }
 
     #[test]
     fn since_is_when_it_started_or_when_it_stopped() {

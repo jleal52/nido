@@ -3812,16 +3812,23 @@ pub fn trust_anywhere(screen: &str) -> bool {
 
 /// ¿Se pueden mandar teclas o texto de una privilegiada a esta pantalla? Nunca con la pregunta
 /// de confiar en la carpeta ([`trust_anywhere`]), ni con el aviso de los channels del arranque
-/// (lo acepta nido). Si no, con la caja de escribir de Claude o un menú suyo a la vista; o si ya
+/// (lo acepta nido), ni con la pregunta de la cuenta o el aviso del clasificador (los contesta
+/// nido). Si no, con la caja de escribir de Claude o un menú suyo a la vista; o si ya
 /// se vio la caja con este guardián (`seen_box`, que se pone aquí al verla): desde entonces es
 /// Claude, y sus diálogos que no se reconocen como menú (`/config`, `/mcp`…) también valen.
-/// `Esc` (`esc`) vale siempre que no esté la pregunta de la carpeta: es lo que cierra esos
-/// diálogos.
+/// `Esc` (`esc`) vale siempre que no esté nada de lo anterior: es lo que cierra esos diálogos.
 pub fn ready_for_keys(screen: &str, esc: bool, seen_box: &mut bool) -> Result<(), &'static str> {
     if trust_anywhere(screen) {
         return Err(TRUST_KEYS);
     }
     if channels_warning(screen).is_some() {
+        return Err(NOT_READY);
+    }
+    // Tampoco con lo que contesta nido: la pregunta de qué cuenta es la conversación (ver
+    // [`accept_other_account`]; un `Esc` en ella sale de Claude) ni el aviso del clasificador del
+    // modo auto (ver [`dismiss_classifier_notice`]: sale en las de utebo/ia, pero aquí no se sabe
+    // de qué sesión es la pantalla, y se mira en todas).
+    if other_account(screen).is_some() || classifier_notice(screen) {
         return Err(NOT_READY);
     }
     let plain = strip_sgr(screen);
@@ -7943,6 +7950,25 @@ mod classifier_tests {
             " Something else happened.\n\n Enter to continue · Esc to cancel\n"
         ));
         assert!(!classifier_notice(""));
+    }
+
+    /// Ni las teclas ni el texto de una privilegiada van a lo que contesta nido: el aviso del
+    /// clasificador ni la pregunta de la cuenta (con ninguna combinación de `Esc` y caja vista).
+    #[test]
+    fn keys_never_go_to_what_nido_answers() {
+        let screens = [
+            NOTICE.to_owned(),
+            super::fake::account_screen(false, 0, 80),
+            super::fake::account_screen(false, 3, 80),
+            super::fake::account_screen(true, 0, 80),
+        ];
+        for s in &screens {
+            assert!(classifier_notice(s) || other_account(s).is_some(), "{s}");
+            for (esc, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut seen = seen;
+                assert_eq!(ready_for_keys(s, esc, &mut seen), Err(NOT_READY), "{s}");
+            }
+        }
     }
 
     /// Una sesión de mentira que enseña el aviso `left` veces: cada Enter quita uno.
