@@ -502,6 +502,57 @@ fn log_act<T>(caller: &Caller, target: &Session, what: &str, r: &Result<T, Fail>
 /// manda enseguida (ver `Answers::due`).
 pub const ANSWERED_TTL: Duration = Duration::from_secs(30);
 
+// ---------- Lo que se recuerda de `screen`, `type` y `keys` ----------
+
+/// Cada cuánto, como mucho, va al registro que una sesión lee la pantalla de otra (`screen` se
+/// llama muchas veces seguidas: las lecturas no se apuntan todas).
+pub const SCREEN_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// Lo que recuerda nido para las herramientas de una privilegiada: con qué guardián de cada
+/// sesión se vio ya la caja de Claude (desde entonces, `keys` y `type` solo miran la pregunta de
+/// la carpeta: ver `prompt::ready_for_keys`), y cuándo se apuntó la última lectura de su pantalla.
+#[derive(Default)]
+pub struct Acts(std::sync::Mutex<ActsMap>);
+
+#[derive(Default)]
+struct ActsMap {
+    /// Sesión → pid del guardián con el que se vio la caja.
+    boxes: HashMap<String, i32>,
+    /// Sesión → cuándo se apuntó la última lectura de su pantalla.
+    screens: HashMap<String, Instant>,
+}
+
+impl Acts {
+    fn map(&self) -> std::sync::MutexGuard<'_, ActsMap> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// ¿Se vio ya la caja de Claude de `id` con su guardián de ahora (`holder`)?
+    pub fn box_seen(&self, id: &str, holder: Option<i32>) -> bool {
+        holder.is_some() && self.map().boxes.get(id).copied() == holder
+    }
+
+    /// Se vio la caja de Claude de `id` con el guardián `holder`.
+    pub fn saw_box(&self, id: &str, holder: Option<i32>) {
+        if let Some(pid) = holder {
+            self.map().boxes.insert(id.to_owned(), pid);
+        }
+    }
+
+    /// ¿Toca apuntar en el registro una lectura de la pantalla de `id`? Una cada
+    /// [`SCREEN_LOG_EVERY`] como mucho (y la apunta).
+    pub fn screen_log_due(&self, id: &str, now: Instant) -> bool {
+        let mut m = self.map();
+        match m.screens.get(id) {
+            Some(&at) if now.saturating_duration_since(at) < SCREEN_LOG_EVERY => false,
+            _ => {
+                m.screens.insert(id.to_owned(), now);
+                true
+            }
+        }
+    }
+}
+
 /// Quién contestó, con `answer`, la pregunta de cada sesión de aquí, si fue una privilegiada:
 /// para que la web y la app digan «Contestada por «…»». Va en el campo `by` de la primera
 /// pantalla que manda el WebSocket `live` después de contestarla (aunque sea la misma: se manda
@@ -2862,7 +2913,10 @@ async fn tool_screen(st: &AppState, me: &Machine, caller: &Caller, args: Value) 
         None => "lee la pantalla".to_owned(),
     };
     let r = screen_out(st, me, caller, &s, lines).await;
-    log_act(caller, &s, &what, &r);
+    // Los «no», siempre; las lecturas, una por minuto y sesión como mucho.
+    if r.is_err() || st.acts.screen_log_due(&s.id, Instant::now()) {
+        log_act(caller, &s, &what, &r);
+    }
     to_json(&r?)
 }
 
@@ -2898,9 +2952,12 @@ async fn screen_out(
     let c = v.claude.as_ref();
     let running = c.is_some_and(|c| c.running);
     let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));
-    // Como lo mira `type` o `keys`: en toda la pantalla.
-    let note =
-        prompt::trust_anywhere(&text).then(|| i18n::tr(&trust_note(&s.cwd, s.opened_by.is_some())));
+    // Como lo mira `type` o `keys`: en toda la pantalla. Sin menú, puede ser texto citado.
+    let note = match (prompt::trust_anywhere(&text), menu.is_some()) {
+        (false, _) => None,
+        (true, true) => Some(i18n::tr(&trust_note(&s.cwd, s.opened_by.is_some()))),
+        (true, false) => Some(i18n::tr(TRUST_QUOTED)),
+    };
     let mut out = ScreenOut {
         state: status(true, running, busy, menu.is_some()),
         screen: plain,
@@ -2913,6 +2970,11 @@ async fn screen_out(
     fit_screen(&mut out, MAX_READ);
     Ok(out)
 }
+
+/// La nota de `screen` si en la pantalla están las frases de la pregunta de la carpeta pero no
+/// se ve su menú.
+pub const TRUST_QUOTED: &str = "la pantalla parece preguntar si confiar en la carpeta (puede ser \
+    texto citado): mientras se vea, ni `type` ni `keys`";
 
 /// Un «no» de `prompt::ready_for_keys` (o de `prompt::press`): la pregunta de la carpeta, 403;
 /// lo demás, 409.
@@ -2955,7 +3017,13 @@ async fn tool_type(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
         may_act(me, caller, &s, Act::Type)?;
         let _one = st.turn(&s.id).await;
         let mut scr = screen_here(st, &s.id).await?;
-        prompt::wait_ready(&mut scr).await.map_err(not_ready)?;
+        let holder = launch::holder_pid(&st.paths, &s.id);
+        let mut seen = st.acts.box_seen(&s.id, holder);
+        let ready = prompt::wait_ready(&mut scr, false, &mut seen).await;
+        if seen {
+            st.acts.saw_box(&s.id, holder);
+        }
+        ready.map_err(not_ready)?;
         prompt::send_message(&mut scr, text)
             .await
             .map_err(|e| fail(StatusCode::CONFLICT, e))
@@ -2987,7 +3055,13 @@ async fn tool_keys(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
         may_act(me, caller, &s, Act::Keys)?;
         let _one = st.turn(&s.id).await;
         let mut scr = screen_here(st, &s.id).await?;
-        prompt::press(&mut scr, &steps).await.map_err(not_ready)
+        let holder = launch::holder_pid(&st.paths, &s.id);
+        let mut seen = st.acts.box_seen(&s.id, holder);
+        let r = prompt::press(&mut scr, &steps, &mut seen).await;
+        if seen {
+            st.acts.saw_box(&s.id, holder);
+        }
+        r.map_err(not_ready)
     }
     .await;
     log_act(caller, &s, &what, &r);
@@ -4225,6 +4299,26 @@ mod tests {
                 (StatusCode::BAD_REQUEST, "solo sobre sesiones de Claude")
             );
         }
+    }
+
+    #[test]
+    fn what_is_remembered_of_the_privileged_tools() {
+        let a = Acts::default();
+        // La caja, por guardián: con otro (otro arranque), se vuelve a mirar.
+        assert!(!a.box_seen("s1", Some(10)));
+        a.saw_box("s1", Some(10));
+        assert!(a.box_seen("s1", Some(10)));
+        assert!(!a.box_seen("s1", Some(11)));
+        assert!(!a.box_seen("s1", None));
+        assert!(!a.box_seen("s2", Some(10)));
+        a.saw_box("s2", None);
+        assert!(!a.box_seen("s2", None));
+        // Las lecturas de la pantalla, una por minuto y sesión al registro.
+        let t = Instant::now();
+        assert!(a.screen_log_due("s1", t));
+        assert!(!a.screen_log_due("s1", t + Duration::from_secs(59)));
+        assert!(a.screen_log_due("s2", t + Duration::from_secs(1)));
+        assert!(a.screen_log_due("s1", t + SCREEN_LOG_EVERY));
     }
 
     #[test]

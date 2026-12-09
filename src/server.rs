@@ -45,6 +45,8 @@ pub struct AppState {
     pub(crate) mcp_cursors: crate::mcp_api::Cursors,
     /// Quién contesta con `answer` la pregunta de cada sesión (el `by` de `live`).
     pub(crate) answers: crate::mcp_api::Answers,
+    /// Lo que recuerdan `screen`, `type` y `keys` (ver `mcp_api::Acts`).
+    pub(crate) acts: crate::mcp_api::Acts,
     /// Los mensajes que esperan a cada sesión (la herramienta `send`) y qué sesiones tienen
     /// channel.
     pub inbox: crate::inbox::Inbox,
@@ -803,6 +805,7 @@ impl AppState {
             turns: Default::default(),
             mcp_cursors: Default::default(),
             answers: Default::default(),
+            acts: Default::default(),
             inbox,
             background: Default::default(),
             finished_pushed: Default::default(),
@@ -4951,8 +4954,8 @@ pub(crate) async fn restart_session(
 }
 
 /// `restart_session` y, con `privileged`, la marca de privilegiada: se escribe con la de antes ya
-/// parada (antes, la que sigue en marcha la tendría sin su modo), y se deja como estaba si no
-/// llega a arrancar con ella.
+/// parada (antes, la que sigue en marcha la tendría sin su modo). Si era ponerla y no llega a
+/// arrancar con ella, se quita; quitarla se queda hecho.
 async fn restart_with(
     st: &AppState,
     id: &str,
@@ -4996,9 +4999,11 @@ async fn restart_with(
             format!("{e} (la sesión se ha quedado parada)"),
         ));
     }
-    // No arrancó con la marca nueva: como estaba (parada, con la de antes).
+    // No arrancó con la marca nueva: si era ponerla, como estaba (parada, sin ella). Quitarla se
+    // queda hecho aunque no arranque: es el lado seguro.
     let undo = || async {
-        if privileged.is_some()
+        if privileged == Some(true)
+            && !was
             && let Err(e) = set_mark(was).await
         {
             eprintln!("nido: no se pudo devolver la marca de privilegiada de {id}: {e}");
@@ -5048,10 +5053,14 @@ async fn restart_with(
 /// `force`; la consola, con `--force`.
 pub const PRIVILEGE_WORKING: &str = "está trabajando: reiniciarla cortaría su turno";
 
+/// Lo que dice `api_privilege` si la sesión, parada al pedirlo, arrancó antes de poder cambiar la
+/// marca.
+pub const PRIVILEGE_STARTED: &str = "la sesión acaba de arrancar: vuelve a intentarlo";
+
 /// Lo que dice `api_privilege` a una petición que viene de una sesión (y `nido privilege` desde
 /// dentro de una).
-pub const PRIVILEGE_ONLY_USER: &str =
-    "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido";
+pub const PRIVILEGE_ONLY_USER: &str = "la marca de privilegiada solo la cambia el usuario, desde \
+    fuera de una sesión de nido: la web, la app o una terminal que no sea de nido";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5142,6 +5151,12 @@ async fn api_privilege(
         )
             .into_response(),
         PrivilegeStep::Mark => {
+            // Con el candado de arrancar, y mirando otra vez que siga parada: si arrancó entre
+            // medias, iría sin el modo de su marca.
+            let _one = st.launch_lock(&s.id).await;
+            if launch::is_alive(&st.paths, &s.id) {
+                return error(StatusCode::CONFLICT, PRIVILEGE_STARTED);
+            }
             let r = st
                 .registry
                 .lock()

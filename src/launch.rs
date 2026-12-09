@@ -725,12 +725,14 @@ pub fn set_mcp(paths: &Paths, on: bool) -> io::Result<()> {
 }
 
 /// Lo que ningún Claude que lance nido puede leer ni tocar: la carpeta de los secretos (ver
-/// `secrets.rs`), el token de la consola y el registro de sesiones (con ellos podría hablar con
-/// nido como el usuario, o cambiarse la marca de privilegiada).
+/// `secrets.rs`), el token de la consola, el registro de sesiones (con ellos podría hablar con
+/// nido como el usuario, o cambiarse la marca de privilegiada) y los tokens de los teléfonos.
 pub fn guard_rules(paths: &Paths) -> Vec<String> {
     let mut rules = claude::secrets_rules(&paths.state.join("secrets"));
     rules.extend(claude::file_rules(&paths.token()));
     rules.extend(claude::file_rules(&paths.registry()));
+    // Los tokens de los dispositivos (los avisos al móvil).
+    rules.extend(claude::file_rules(&paths.data.join("phones.json")));
     rules
 }
 

@@ -3309,15 +3309,26 @@ pub fn trust_anywhere(screen: &str) -> bool {
 }
 
 /// ¿Se pueden mandar teclas o texto de una privilegiada a esta pantalla? Nunca con la pregunta
-/// de confiar en la carpeta ([`trust_anywhere`]); y solo si se ve la caja de escribir de Claude
-/// o un menú suyo (si no, puede ser otra cosa: la shell, un programa que arranca…).
-pub fn ready_for_keys(screen: &str) -> Result<(), &'static str> {
+/// de confiar en la carpeta ([`trust_anywhere`]), ni con el aviso de los channels del arranque
+/// (lo acepta nido). Si no, con la caja de escribir de Claude o un menú suyo a la vista; o si ya
+/// se vio la caja con este guardián (`seen_box`, que se pone aquí al verla): desde entonces es
+/// Claude, y sus diálogos que no se reconocen como menú (`/config`, `/mcp`…) también valen.
+/// `Esc` (`esc`) vale siempre que no esté la pregunta de la carpeta: es lo que cierra esos
+/// diálogos.
+pub fn ready_for_keys(screen: &str, esc: bool, seen_box: &mut bool) -> Result<(), &'static str> {
     if trust_anywhere(screen) {
         return Err(TRUST_KEYS);
     }
+    if channels_warning(screen).is_some() {
+        return Err(NOT_READY);
+    }
     let plain = strip_sgr(screen);
     let lines: Vec<&str> = plain.lines().collect();
-    if prompt_box(&lines).is_some() || parse(screen).is_some() {
+    if prompt_box(&lines).is_some() {
+        *seen_box = true;
+        return Ok(());
+    }
+    if esc || *seen_box || parse(screen).is_some() {
         Ok(())
     } else {
         Err(NOT_READY)
@@ -3333,10 +3344,12 @@ const READY_TRIES: usize = 3;
 /// ([`READY_TRIES`]) si no se le ve listo.
 pub async fn wait_ready<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
+    esc: bool,
+    seen_box: &mut bool,
 ) -> Result<(), String> {
     let mut tries = 1;
     loop {
-        match ready_for_keys(&scr.read().await?) {
+        match ready_for_keys(&scr.read().await?, esc, seen_box) {
             Err(NOT_READY) if tries < READY_TRIES => {
                 tries += 1;
                 tokio::time::sleep(KEY_PAUSE).await;
@@ -3347,13 +3360,15 @@ pub async fn wait_ready<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// Manda los pasos de `keys` (de [`key_steps`]), cada uno en su trama y con su pausa. Antes de
-/// cada uno mira que se pueda ([`wait_ready`]).
+/// cada uno mira que se pueda ([`wait_ready`]; `seen_box`, si ya se vio la caja de Claude con
+/// este guardián: se pone al verla).
 pub async fn press<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     steps: &[Vec<u8>],
+    seen_box: &mut bool,
 ) -> Result<(), String> {
     for bytes in steps {
-        wait_ready(scr).await?;
+        wait_ready(scr, bytes.as_slice() == b"\x1b", seen_box).await?;
         scr.keys(bytes).await?;
         tokio::time::sleep(KEY_PAUSE).await;
     }
@@ -3380,18 +3395,43 @@ mod tests {
             "si esto cambia, la prueba ya no mira lo que debe"
         );
         assert!(trust_anywhere(&under));
-        assert_eq!(ready_for_keys(&under), Err(TRUST_KEYS));
-        assert_eq!(ready_for_keys(&trust), Err(TRUST_KEYS));
-        // La caja de Claude o un menú suyo, sí; otra cosa (la shell), no.
+        // Ni con `Esc`, ni habiendo visto ya la caja.
+        for (esc, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+            for s in [&under, &trust] {
+                let mut seen = seen;
+                assert_eq!(ready_for_keys(s, esc, &mut seen), Err(TRUST_KEYS));
+            }
+        }
+    }
+
+    /// Cuándo valen las teclas de una privilegiada (sin la pregunta de la carpeta).
+    #[test]
+    fn when_keys_may_go() {
+        let ready = |s: &str, esc: bool, seen: bool| {
+            let mut seen = seen;
+            (ready_for_keys(s, esc, &mut seen), seen)
+        };
+        // La caja de Claude, sí (y queda apuntado que se vio).
         let caja = "Claude\n\n────────────────\n❯ \n────────────────\n";
-        assert_eq!(ready_for_keys(caja), Ok(()));
+        assert_eq!(ready(caja, false, false), (Ok(()), true));
+        // Un menú suyo, sí.
         let path = format!("{}/tests/pantallas/permiso.txt", env!("CARGO_MANIFEST_DIR"));
-        assert_eq!(
-            ready_for_keys(&std::fs::read_to_string(path).unwrap()),
-            Ok(())
-        );
-        assert_eq!(ready_for_keys("usuario@equipo:~$ "), Err(NOT_READY));
-        assert_eq!(ready_for_keys("❯ claude\n"), Err(NOT_READY));
+        let permiso = std::fs::read_to_string(path).unwrap();
+        assert_eq!(ready(&permiso, false, false), (Ok(()), false));
+        // Otra cosa (la shell, un diálogo que no es menú), solo si ya se vio la caja; `Esc`,
+        // siempre.
+        let dialogo = "Ajustes\n  Tema: oscuro\n  Esc para cerrar\n";
+        for s in ["usuario@equipo:~$ ", "❯ claude\n", dialogo] {
+            assert_eq!(ready(s, false, false), (Err(NOT_READY), false), "{s}");
+            assert_eq!(ready(s, false, true), (Ok(()), true), "{s}");
+            assert_eq!(ready(s, true, false), (Ok(()), false), "{s}");
+        }
+        // El aviso de los channels del arranque, nunca (ni `Esc`): lo acepta nido.
+        let aviso = include_str!("../tests/pantallas/aviso_channels.txt");
+        assert!(channels_warning(aviso).is_some());
+        for (esc, seen) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(ready(aviso, esc, seen).0, Err(NOT_READY));
+        }
     }
 
     #[test]

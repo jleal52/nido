@@ -154,7 +154,8 @@ fn executable(path: &Path, body: &str) {
 /// Un Claude de mentira con su caja de escribir: antes, 60 líneas que suben al historial; luego
 /// la pantalla con la caja, que repinta con lo escrito (sin el pegado entre corchetes, y solo
 /// cuando el pegado ha llegado entero, como Claude). Apunta en `got` cada byte que le llega y,
-/// con Enter, lo escrito en `typed` (una línea por Enter).
+/// con Enter, lo escrito en `typed` (una línea por Enter). Con `/config`, un diálogo sin la
+/// caja (que no es un menú) hasta que llega Esc.
 const BOX_PROGRAM: &str = r#"#!/bin/sh
 stty -icanon -echo -icrnl min 1 time 0
 i=1; while [ $i -le 60 ]; do echo "línea $i"; i=$((i+1)); done
@@ -162,12 +163,21 @@ clean() { printf '%s' "$1" | tr -d '\033' | sed 's/\[20[01]~//g'; }
 draw() { printf '\033[2J\033[HClaude de mentira\n\n────────────────\n❯ %s\n────────────────\n' "$1"; }
 draw ''
 cr=$(printf '\r')
+esc=$(printf '\033')
 t=''
 while c=$(dd bs=1 count=1 2>/dev/null); [ -n "$c" ]; do
   printf '%s' "$c" >> got
   if [ "$c" = "$cr" ]; then
-    clean "$t" >> typed; echo >> typed
+    l=$(clean "$t")
+    printf '%s\n' "$l" >> typed
     t=''
+    if [ "$l" = "/config" ]; then
+      printf '\033[2J\033[HAjustes\n  Tema: oscuro\n  Esc para cerrar\n'
+      while c=$(dd bs=1 count=1 2>/dev/null); [ -n "$c" ]; do
+        printf '%s' "$c" >> got
+        [ "$c" = "$esc" ] && break
+      done
+    fi
   else
     t="$t$c"
   fi
@@ -449,6 +459,38 @@ async fn privileged_session_end_to_end() {
     let r = tool(addr, d, "type", json!({"session": hija, "text": "  "})).await;
     assert_eq!(error_of(&r), (400, "the text is missing"));
 
+    // Un diálogo de Claude que no es un menú (`/config`): ya vista la caja con este guardián,
+    // las teclas siguen valiendo (en otra llamada, también).
+    let (code, r) = tool(
+        addr,
+        d,
+        "keys",
+        json!({"session": hija, "keys": [{"text": "/config"}, {"key": "Enter"}]}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    screen_until(addr, d, &hija, |r| {
+        r["screen"].as_str().unwrap().starts_with("Ajustes")
+    })
+    .await;
+    let (code, r) = tool(
+        addr,
+        d,
+        "keys",
+        json!({"session": hija, "keys": [{"key": "Tab"}, {"text": "x"}, {"key": "Esc"}]}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    let got = read_until(&dir("hija").join("got"), |g| g.ends_with('\u{1b}')).await;
+    assert!(got.ends_with("/config\r\tx\u{1b}"), "{got:?}");
+    screen_until(addr, d, &hija, |r| {
+        r["screen"]
+            .as_str()
+            .unwrap()
+            .starts_with("Claude de mentira")
+    })
+    .await;
+
     // Ni sobre sí misma ni sobre otra privilegiada.
     for (t, args) in [
         ("screen", json!({})),
@@ -473,7 +515,16 @@ async fn privileged_session_end_to_end() {
         );
     }
 
-    // Sin la caja de Claude (ni un menú) en pantalla, ni texto ni teclas: puede ser otra cosa.
+    // Sin la caja de Claude (ni un menú) en pantalla, ni haberla visto, ni texto ni teclas:
+    // puede ser otra cosa. `Esc`, sí.
+    let (code, r) = tool(
+        addr,
+        d,
+        "keys",
+        json!({"session": quieta, "keys": [{"key": "Esc"}]}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
     for (t, args) in [
         ("type", json!({"session": quieta, "text": "hola"})),
         (
@@ -504,6 +555,7 @@ async fn privileged_session_end_to_end() {
             "keys",
             json!({"session": confia, "keys": [{"key": "Enter"}]}),
         ),
+        ("keys", json!({"session": confia, "keys": [{"key": "Esc"}]})),
     ] {
         let r = tool(addr, d, t, args).await;
         assert_eq!(
@@ -541,7 +593,7 @@ async fn privileged_session_end_to_end() {
     .await;
     assert!(r.get("error").is_none(), "{r}");
     let typed = read_until(&dir("hija").join("typed"), |t| t.ends_with("x\n")).await;
-    assert_eq!(typed, "/mcp\nhola mundo\nx\n");
+    assert_eq!(typed, "/mcp\nhola mundo\n/config\nx\n");
     let r = ask(
         &state,
         &mac,
@@ -705,6 +757,37 @@ async fn privileged_session_end_to_end() {
     assert!(!mark(quieta.clone()).await);
     let env = read_until(&env_txt, |e| e.contains("NIDO_SESSION")).await;
     assert!(!env.contains("NIDO_PRIVILEGED"), "{env}");
+    // Si no llega a arrancar (aquí, porque su historial no se puede abrir: en su sitio hay una
+    // carpeta): ponerla se deshace; quitarla se queda hecho (el lado seguro).
+    for (name, was) in [("rota-quitar", true), ("rota-poner", false)] {
+        std::fs::create_dir_all(dir(name)).unwrap();
+        let id = state
+            .registry
+            .lock()
+            .await
+            .add(session(name, &dir(name), &link, was))
+            .unwrap()
+            .id;
+        nido::launch::start(&paths, Launcher::Detached, &id, None).unwrap();
+        assert!(alive_soon(&paths, &id).await);
+        read_until(&dir(name).join("env.txt"), |e| e.contains("NIDO_SESSION")).await;
+        let history = paths.history(&id);
+        std::fs::remove_file(&history).unwrap();
+        std::fs::create_dir_all(&history).unwrap();
+        let (code, r) = call(
+            addr,
+            "POST",
+            &path(&id),
+            Some(json!({"on": !was, "force": true})),
+        )
+        .await;
+        assert_eq!(code, 500, "{name}: {r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("history"),
+            "{name}: {r}"
+        );
+        assert!(!mark(id.clone()).await, "{name}");
+    }
     // Los «no»: una que no es de Claude, la de consultas de la voz y una que no existe.
     std::fs::create_dir_all(paths.consultas()).unwrap();
     let (shell_only, consultas) = {
@@ -741,7 +824,8 @@ async fn privileged_session_end_to_end() {
             error_of(&r),
             (
                 403,
-                "only the user can change the privileged mark, from outside a nido session"
+                "only the user can change the privileged mark, from outside a nido session: the \
+                 web, the app or a terminal that is not nido's"
             )
         );
     }

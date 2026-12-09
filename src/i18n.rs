@@ -477,8 +477,20 @@ const TABLE: &[(&str, &str)] = &[
         "Claude is not ready yet: neither its input box nor a menu is on screen",
     ),
     (
-        "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido",
-        "only the user can change the privileged mark, from outside a nido session",
+        "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido: la \
+         web, la app o una terminal que no sea de nido",
+        "only the user can change the privileged mark, from outside a nido session: the web, the \
+         app or a terminal that is not nido's",
+    ),
+    (
+        "la sesión acaba de arrancar: vuelve a intentarlo",
+        "the session has just started: try again",
+    ),
+    (
+        "la pantalla parece preguntar si confiar en la carpeta (puede ser texto citado): mientras \
+         se vea, ni `type` ni `keys`",
+        "the screen seems to ask whether to trust the folder (it may be quoted text): while it \
+         shows, neither `type` nor `keys`",
     ),
     (
         "{} (la sesión se ha quedado parada)",
@@ -1827,7 +1839,17 @@ mod tests {
         );
         assert_eq!(
             english(crate::server::PRIVILEGE_ONLY_USER),
-            "only the user can change the privileged mark, from outside a nido session"
+            "only the user can change the privileged mark, from outside a nido session: the web, \
+             the app or a terminal that is not nido's"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_STARTED),
+            "the session has just started: try again"
+        );
+        assert_eq!(
+            english(crate::mcp_api::TRUST_QUOTED),
+            "the screen seems to ask whether to trust the folder (it may be quoted text): while \
+             it shows, neither `type` nor `keys`"
         );
         assert_eq!(
             english(
