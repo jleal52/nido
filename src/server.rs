@@ -2982,17 +2982,40 @@ async fn accept_other_account(
     }
 }
 
-/// Una parada por ser la conversación de otra cuenta más vieja que esto (ms) no se retoma: al
-/// arrancar nido, la que lleva tanto así la habrá dejado alguien a propósito.
-const OTHER_ACCOUNT_STOP_MAX_AGE: u64 = 24 * 3600 * 1000;
+/// Cuántas veces se retoma como mucho, en una hora, una sesión parada por otra cuenta.
+const OTHER_ACCOUNT_RESUMES_PER_HOUR: usize = 3;
+
+/// Lo que se sabe de las paradas por otra cuenta de una sesión (ver `resume_other_account`).
+#[derive(Debug, Default)]
+struct AccountResumes {
+    /// La hora de la última parada que se ha retomado (o intentado, ya conectados).
+    last: Option<u64>,
+    /// Se está retomando ahora.
+    busy: bool,
+    /// Cuándo se ha retomado (ms), para el tope por hora.
+    recent: Vec<u64>,
+}
+
+type Resumes = Arc<std::sync::Mutex<std::collections::HashMap<String, AccountResumes>>>;
 
 /// ¿Toca retomar una sesión parada a medias porque su conversación era de otra cuenta? `stop`:
-/// la hora del aviso en su transcripción (`transcript::other_account_stop`); `done`: la de la
-/// última parada que ya se retomó (una vez por parada, salga bien o no). Devuelve la de la parada
-/// a retomar.
-fn other_account_resume_due(stop: Option<u64>, done: Option<u64>, now: u64) -> Option<u64> {
+/// la hora del aviso en su transcripción (`transcript::other_account_stop`); `since`: desde
+/// cuándo vale (el arranque de nido o el de la sesión, el último: lo de antes lo dejó así alguien,
+/// o es otro Claude); `r`: lo hecho con ella. Una vez por parada, y como mucho
+/// `OTHER_ACCOUNT_RESUMES_PER_HOUR` en una hora. Devuelve la hora de la parada a retomar.
+fn other_account_resume_due(
+    stop: Option<u64>,
+    since: u64,
+    r: &AccountResumes,
+    now: u64,
+) -> Option<u64> {
     let at = stop?;
-    if done == Some(at) || (at != 0 && now.saturating_sub(at) > OTHER_ACCOUNT_STOP_MAX_AGE) {
+    let hour_ago = now.saturating_sub(3600 * 1000);
+    if r.busy
+        || r.last == Some(at)
+        || at <= since
+        || r.recent.iter().filter(|t| **t > hour_ago).count() >= OTHER_ACCOUNT_RESUMES_PER_HOUR
+    {
         return None;
     }
     Some(at)
@@ -3000,17 +3023,44 @@ fn other_account_resume_due(stop: Option<u64>, done: Option<u64>, now: u64) -> O
 
 /// Retoma la sesión `id`, que se paró a medias (a la hora `at`) porque, tras un cambio de cuenta
 /// (automático, a mano o desde otro sitio), su conversación era de otra: Claude no pregunta qué
-/// hacer hasta que se le manda algo. Se le dice que siga como tras el límite
-/// (`prompt::resume_after_limit`, que contesta la pregunta y, si no lo mandó, lo vuelve a escribir).
-async fn resume_other_account(st: Arc<AppState>, id: String, name: String, path: PathBuf, at: u64) {
+/// hacer hasta que se le manda algo. Se le dice que siga (`prompt::resume_after_other_account`,
+/// que contesta la pregunta y, si no lo mandó, lo vuelve a escribir). Solo con el turno de la
+/// sesión, si sigue parada igual, sin Claude trabajando y con la caja vacía.
+async fn resume_other_account(
+    st: Arc<AppState>,
+    id: String,
+    name: String,
+    path: PathBuf,
+    at: u64,
+    resumes: Resumes,
+) {
+    /// Al acabar (como sea), ya no se está retomando.
+    struct Done(Resumes, String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            if let Some(r) = self.0.lock().expect("retomadas").get_mut(&self.1) {
+                r.busy = false;
+            }
+        }
+    }
+    let _done = Done(resumes.clone(), id.clone());
     let hello = Hello {
         role: Role::Viewer,
         cols: 80,
         rows: 24,
     };
+    // Sin conectar no cuenta: se volverá a mirar.
     let Ok(stream) = holder_connect(&st, &id, hello).await else {
         return;
     };
+    {
+        let mut all = resumes.lock().expect("retomadas");
+        let r = all.entry(id.clone()).or_default();
+        r.last = Some(at);
+        r.recent.push(now_ms());
+        let hour_ago = now_ms().saturating_sub(3600 * 1000);
+        r.recent.retain(|t| *t > hour_ago);
+    }
     let (rd, wr) = crate::ipc::split(stream);
     let mut scr = prompt::Screen::new(rd, wr);
     let _one = st.turn(&id).await;
@@ -3022,7 +3072,20 @@ async fn resume_other_account(st: Arc<AppState>, id: String, name: String, path:
     if still != Some(at) {
         return;
     }
-    match prompt::resume_after_limit(&mut scr, true).await {
+    let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(3), scr.screen()).await else {
+        return;
+    };
+    if prompt::working(&text) {
+        return;
+    }
+    if prompt::input_box(&text).is_some_and(|b| !b.is_empty()) {
+        eprintln!(
+            "nido: «{name}»: se paró porque la conversación era de otra cuenta, pero hay algo \
+             escrito en su caja: no se toca"
+        );
+        return;
+    }
+    match prompt::resume_after_other_account(&mut scr).await {
         Ok(r) => {
             if r.resumed {
                 eprintln!(
@@ -3041,6 +3104,35 @@ async fn resume_other_account(st: Arc<AppState>, id: String, name: String, path:
     }
 }
 
+/// La parada por otra cuenta de la sesión `id` según su transcripción (su hora, si lo último es
+/// ese aviso), cuándo arrancó su guardián (ms) y la transcripción. `None` si no se encuentra.
+async fn other_account_stop_of(
+    st: &AppState,
+    id: &str,
+) -> Option<(Option<u64>, Option<u64>, PathBuf)> {
+    let l = st
+        .registry
+        .lock()
+        .await
+        .get(id)
+        .and_then(|x| x.claude.clone())?;
+    let config = l
+        .config_dir
+        .clone()
+        .unwrap_or_else(|| claude::default_config_dir(&st.paths.home));
+    let (paths, id) = (st.paths.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let p = crate::transcript::find(&config, &l.session_id)?;
+        let holder = launch::holder_started(&paths, &id)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+        Some((crate::transcript::other_account_stop(&p), holder, p))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
 /// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
 /// el límite de uso (ver `Accounts::limit_seen`), o preguntando de qué cuenta es la conversación
@@ -3053,14 +3145,16 @@ fn spawn_background(state: Arc<AppState>) {
         // decirlo una vez).
         let account_failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
             Default::default();
-        // La última parada por otra cuenta que se ha retomado de cada sesión (su hora).
-        let mut account_resumed: std::collections::HashMap<String, u64> = Default::default();
+        // Lo hecho con las paradas por otra cuenta de cada sesión; y desde cuándo valen.
+        let resumes: Resumes = Default::default();
+        let started = now_ms();
         // Las que tenían el aviso del límite en pantalla la vez anterior (`None` la primera: lo
         // que ya estaba al arrancar nido no es nuevo).
         let mut limited: Option<std::collections::HashSet<String>> = None;
         loop {
             tick.tick().await;
             let sessions = state.views.borrow().sessions.clone();
+            let sessions_ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
             let mut seen = std::collections::HashMap::new();
             let mut limited_now = std::collections::HashSet::new();
             // Las que se han intentado mirar y no se ha podido.
@@ -3091,56 +3185,47 @@ fn spawn_background(state: Arc<AppState>) {
                 // Tras un cambio de cuenta, Claude pregunta de quién es la conversación y deja la
                 // sesión parada: se sigue con la activa (con o sin cambio automático).
                 let asking = prompt::other_account(&text).is_some();
-                match prompt::other_account(&text) {
-                    Some(_) => {
-                        tokio::spawn(accept_other_account(
+                if asking {
+                    tokio::spawn(accept_other_account(
+                        state.clone(),
+                        s.id.clone(),
+                        s.name.clone(),
+                        account_failed.clone(),
+                    ));
+                } else {
+                    account_failed.lock().expect("otra cuenta").remove(&s.id);
+                }
+                // Si se ha parado a medias por eso (sin pregunta: Claude no la hace hasta que se
+                // le manda algo), se le dice que siga. Solo se mira la transcripción con el aviso
+                // rojo en pantalla.
+                let stop = if !asking && prompt::other_account_notice(&text) {
+                    other_account_stop_of(&state, &s.id).await
+                } else {
+                    None
+                };
+                // Mientras, Claude guarda lo que le llegue por el channel: que no se vuelva a dar.
+                state.inbox.other_account(
+                    &s.id,
+                    asking || stop.as_ref().is_some_and(|x| x.0.is_some()),
+                );
+                if let Some((stop, holder, path)) = stop
+                    && !prompt::working(&text)
+                    && prompt::parse(&text).is_none()
+                    && prompt::input_box(&text).as_deref() == Some("")
+                {
+                    let since = started.max(holder.unwrap_or(0));
+                    let mut all = resumes.lock().expect("retomadas");
+                    let r = all.entry(s.id.clone()).or_default();
+                    if let Some(at) = other_account_resume_due(stop, since, r, now_ms()) {
+                        r.busy = true;
+                        tokio::spawn(resume_other_account(
                             state.clone(),
                             s.id.clone(),
                             s.name.clone(),
-                            account_failed.clone(),
+                            path,
+                            at,
+                            resumes.clone(),
                         ));
-                    }
-                    None => {
-                        account_failed.lock().expect("otra cuenta").remove(&s.id);
-                    }
-                }
-                // Si se ha parado a medias por eso (sin pregunta: Claude no la hace hasta que se
-                // le manda algo), se le dice que siga, una vez por parada.
-                if !asking && !prompt::working(&text) && prompt::parse(&text).is_none() {
-                    let link = state
-                        .registry
-                        .lock()
-                        .await
-                        .get(&s.id)
-                        .and_then(|x| x.claude.clone());
-                    if let Some(l) = link {
-                        let config = l
-                            .config_dir
-                            .clone()
-                            .unwrap_or_else(|| claude::default_config_dir(&state.paths.home));
-                        let stop = tokio::task::spawn_blocking(move || {
-                            let p = crate::transcript::find(&config, &l.session_id)?;
-                            Some((crate::transcript::other_account_stop(&p), p))
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some((stop, path)) = stop
-                            && let Some(at) = other_account_resume_due(
-                                stop,
-                                account_resumed.get(&s.id).copied(),
-                                now_ms(),
-                            )
-                        {
-                            account_resumed.insert(s.id.clone(), at);
-                            tokio::spawn(resume_other_account(
-                                state.clone(),
-                                s.id.clone(),
-                                s.name.clone(),
-                                path,
-                                at,
-                            ));
-                        }
                     }
                 }
                 if s.claude.as_ref().is_some_and(|c| c.account.is_none())
@@ -3148,6 +3233,15 @@ fn spawn_background(state: Arc<AppState>) {
                 {
                     limited_now.insert(s.id.clone());
                 }
+            }
+            // Lo de las sesiones que ya no están.
+            {
+                let ids: std::collections::HashSet<&str> =
+                    sessions_ids.iter().map(String::as_str).collect();
+                resumes
+                    .lock()
+                    .expect("retomadas")
+                    .retain(|id, _| ids.contains(id.as_str()));
             }
             // Las que no se han podido mirar esta vez siguen como estaban (si no, al volver a
             // verlas parecería un aviso nuevo).
@@ -6160,26 +6254,59 @@ mod tests {
     use std::time::Instant;
 
     /// Una sesión parada a medias porque su conversación era de otra cuenta se retoma una vez por
-    /// parada, y no si la parada es de hace mucho.
+    /// parada, solo si es posterior al arranque (de nido o de la sesión), no mientras se está
+    /// retomando y como mucho tres veces por hora.
     #[test]
     fn a_stop_by_another_account_is_resumed_once() {
         let now = 1_800_000_000_000;
+        let since = now - 600_000;
         let at = now - 60_000;
-        assert_eq!(other_account_resume_due(None, None, now), None);
-        assert_eq!(other_account_resume_due(Some(at), None, now), Some(at));
+        let none = AccountResumes::default();
+        assert_eq!(other_account_resume_due(None, since, &none, now), None);
+        assert_eq!(
+            other_account_resume_due(Some(at), since, &none, now),
+            Some(at)
+        );
         // Ya retomada (bien o mal): no otra vez.
-        assert_eq!(other_account_resume_due(Some(at), Some(at), now), None);
+        let done = AccountResumes {
+            last: Some(at),
+            recent: vec![at + 1000],
+            ..Default::default()
+        };
+        assert_eq!(other_account_resume_due(Some(at), since, &done, now), None);
         // Otra parada más tarde: sí.
         assert_eq!(
-            other_account_resume_due(Some(at + 1000), Some(at), now),
-            Some(at + 1000)
+            other_account_resume_due(Some(at + 5000), since, &done, now),
+            Some(at + 5000)
         );
-        // De hace más de un día: no.
-        let old = now - OTHER_ACCOUNT_STOP_MAX_AGE - 1;
-        assert_eq!(other_account_resume_due(Some(old), None, now), None);
-        // Sin hora en la línea: sí (una vez).
-        assert_eq!(other_account_resume_due(Some(0), None, now), Some(0));
-        assert_eq!(other_account_resume_due(Some(0), Some(0), now), None);
+        // Retomándola: no.
+        let busy = AccountResumes {
+            busy: true,
+            ..Default::default()
+        };
+        assert_eq!(other_account_resume_due(Some(at), since, &busy, now), None);
+        // De antes del arranque, o sin hora: no.
+        assert_eq!(
+            other_account_resume_due(Some(since - 1), since, &none, now),
+            None
+        );
+        assert_eq!(other_account_resume_due(Some(0), since, &none, now), None);
+        // Tres en la última hora: no más; las de hace más de una hora no cuentan.
+        let many = AccountResumes {
+            last: Some(at - 1),
+            recent: vec![now - 50_000, now - 40_000, now - 30_000],
+            ..Default::default()
+        };
+        assert_eq!(other_account_resume_due(Some(at), since, &many, now), None);
+        let old = AccountResumes {
+            last: Some(at - 1),
+            recent: vec![now - 4_000_000, now - 40_000, now - 30_000],
+            ..Default::default()
+        };
+        assert_eq!(
+            other_account_resume_due(Some(at), since, &old, now),
+            Some(at)
+        );
     }
 
     /// Lo que corre en `apply_group` entre la primera mirada a `board_kids` y la baja en

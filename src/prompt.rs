@@ -450,13 +450,11 @@ fn is_hint(l: &str) -> bool {
 const INPUTS: [&str; 2] = ["Type something", "Tell Claude what to change"];
 
 /// El menú que haya abajo en la pantalla, si hay uno. La pregunta de qué cuenta usar en una
-/// conversación de otra no lo es: la contesta nido (ver `accept_other_account`), y a mano se
-/// podría salir de Claude; solo si no se reconocen sus opciones se enseña como una más.
+/// conversación de otra no lo es: la contesta nido (ver `accept_other_account`), y con botones
+/// se podría salir de Claude («Exit Claude Code») o cambiar de cuenta («Change login»). Si nido no
+/// reconoce sus opciones tampoco se ofrece: queda como pantalla normal, en la terminal.
 pub fn parse(screen: &str) -> Option<Menu> {
-    if matches!(
-        other_account(screen),
-        Some(OtherAccount::Choose { .. } | OtherAccount::Confirm { .. })
-    ) {
+    if other_account(screen).is_some() {
         return None;
     }
     let plain = strip_sgr(screen);
@@ -2502,7 +2500,16 @@ pub fn other_account(screen: &str) -> Option<OtherAccount> {
             to: OTHER_ACCOUNT_PICK,
         }));
     }
-    // La confirmación: sus dos opciones, enteras y en orden, y el cursor en una de ellas.
+    // La confirmación, sin opciones numeradas (con números es otra cosa): sus dos opciones,
+    // enteras y en orden, y el cursor en una de ellas.
+    let numbered = below.iter().any(|l| {
+        let t = l.trim().trim_start_matches('❯').trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        (1..=2).contains(&digits) && t[digits..].starts_with(". ")
+    });
+    if numbered {
+        return None;
+    }
     let options: Vec<usize> = below
         .iter()
         .filter_map(|l| {
@@ -2520,6 +2527,14 @@ pub fn other_account(screen: &str) -> Option<OtherAccount> {
             to: 0,
         }),
     )
+}
+
+/// El aviso de Claude de que no mandó nada porque la conversación es de otra cuenta («This session
+/// belongs to another account, so nothing was sent…»), en cualquier sitio de la pantalla y aunque
+/// venga partido. Sale al pararse a medias (ver `transcript::other_account_stop`) y encima de la
+/// pregunta; también citado. Solo para saber cuándo mirar la transcripción.
+pub fn other_account_notice(screen: &str) -> bool {
+    squash(&strip_sgr(screen)).contains("thissessionbelongstoanotheraccount,sonothingwassent")
 }
 
 /// Contesta la pregunta de qué hacer con una conversación de otra cuenta, si está: siempre
@@ -2614,25 +2629,47 @@ const RESEND_AFTER: Duration = Duration::from_secs(3);
 /// Lo que escribe nido para que Claude siga.
 const CONTINUE: &str = "continúa";
 
+/// Cuántas veces está en la conversación (encima de la caja) lo que escribe nido, como petición
+/// tuya («❯ continúa»): si crece, Claude lo ha mandado.
+fn continue_sent(screen: &str) -> usize {
+    let plain = strip_sgr(screen);
+    let lines: Vec<&str> = plain.lines().collect();
+    let end = prompt_box(&lines).unwrap_or(lines.len());
+    lines[..end]
+        .iter()
+        .filter(|l| {
+            let t = l.trim();
+            [t.strip_prefix('❯'), t.strip_prefix('>')]
+                .into_iter()
+                .flatten()
+                .any(|r| r.trim() == CONTINUE)
+        })
+        .count()
+}
+
 /// Tras seguir con la cuenta activa: lo que no se mandó, ¿lo ha mandado Claude? Si se pone a
-/// trabajar, sí. Si lo escribió nido (`typed`) y Claude lo deja en la caja, se manda con Enter
-/// (otra cosa en la caja es un borrador: no se toca). Si en `RESEND_AFTER` no ha hecho nada, no.
+/// trabajar o (si lo escribió nido: `typed`, y `before` es cuántas veces estaba en la
+/// conversación, ver `continue_sent`) ya está en la conversación, sí. Si lo deja en la caja tal
+/// cual, se manda con Enter. Otra cosa en la caja es un borrador: error, sin tocar nada. Si en
+/// `RESEND_AFTER` no ha hecho nada, no.
 async fn sent_itself<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
-    typed: Option<&str>,
+    typed: Option<(&str, usize)>,
 ) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + RESEND_AFTER;
     loop {
         let t = scr.read().await?;
-        if working(&t) {
+        if working(&t) || typed.is_some_and(|(_, before)| continue_sent(&t) > before) {
             return Ok(true);
         }
-        if let Some(typed) = typed
-            && input_box(&t).is_some_and(|b| b.trim_end().ends_with(typed))
-        {
-            no_menu_over_box(&t)?;
-            scr.keys(b"\r").await?;
-            return Ok(true);
+        match input_box(&t) {
+            Some(b) if typed.is_some_and(|(typed, _)| b.trim() == typed) => {
+                no_menu_over_box(&t)?;
+                scr.keys(b"\r").await?;
+                return Ok(true);
+            }
+            Some(b) if !b.is_empty() => return Err(DRAFT.into()),
+            _ => {}
         }
         if tokio::time::Instant::now() >= deadline {
             return Ok(false);
@@ -2641,44 +2678,75 @@ async fn sent_itself<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-/// Pega «continúa» y Enter, si no hay ningún menú.
+/// Hay algo escrito en la caja que no ha puesto nido.
+const DRAFT: &str = "hay algo escrito en la caja de Claude: no se toca";
+
+/// Pega «continúa» y Enter: solo sin ningún menú, con la caja vacía y sin Claude trabajando.
 async fn say_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
 ) -> Result<(), String> {
     if let Some(m) = scr.menu().await? {
         return Err(format!("hay otro menú en pantalla ({:?})", m.kind));
     }
-    no_menu(&scr.read().await?)?;
+    let t = scr.read().await?;
+    no_menu(&t)?;
+    if working(&t) {
+        return Err("Claude está trabajando".into());
+    }
+    match input_box(&t) {
+        Some(b) if b.is_empty() => {}
+        Some(_) => return Err(DRAFT.into()),
+        None => return Err("no se ve la caja de Claude".into()),
+    }
     scr.keys(format!("\x1b[200~{CONTINUE}\x1b[201~").as_bytes())
         .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     scr.keys(b"\r").await
 }
 
-/// Tras cambiar de cuenta: si la sesión se quedó parada por el límite o a medias porque su
-/// conversación era de otra cuenta (`stopped`, según su transcripción: la pantalla sola no
-/// basta), quita el aviso del límite que haya en pantalla (su menú o la espera, en cualquier
-/// sitio) y le dice a Claude que siga. Si Claude pregunta de qué cuenta es
-/// la conversación (antes o al mandarlo: entonces no lo ha mandado), sigue con la activa y, si
-/// hace falta, lo vuelve a escribir.
+/// Tras cambiar de cuenta: si la sesión se quedó parada por el límite (`stopped`, según su
+/// transcripción: la pantalla sola no basta), quita el aviso que haya en pantalla (su menú o la
+/// espera, en cualquier sitio) y le dice a Claude que siga (ver [`resume`]).
 pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     stopped: bool,
 ) -> Result<Resumed, String> {
-    let mut done = Resumed::default();
     if !stopped {
-        return Ok(done);
+        return Ok(Resumed::default());
     }
+    resume(scr, true).await
+}
+
+/// La sesión se paró a medias porque su conversación era de otra cuenta (según su transcripción:
+/// ver `transcript::other_account_stop`): le dice a Claude que siga (ver [`resume`]). Aquí no hay
+/// aviso del límite que quitar, y Esc nunca se pulsa (en la pregunta saldría de Claude).
+pub async fn resume_after_other_account<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+) -> Result<Resumed, String> {
+    resume(scr, false).await
+}
+
+/// Le dice a Claude que siga: con `limit`, antes quita con Esc el aviso del límite. Si Claude
+/// pregunta de qué cuenta es la conversación (antes, o al mandarlo: entonces no lo ha mandado),
+/// sigue con la activa y, si Claude no lo manda él, lo vuelve a escribir. Nunca escribe encima de
+/// lo que haya en la caja ni con Claude trabajando.
+async fn resume<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+    limit: bool,
+) -> Result<Resumed, String> {
     // Antes que nada (con ella, Esc saldría de Claude): si ya estaba preguntando de qué cuenta
     // es la conversación (p. ej. por un mensaje del channel, que Claude guarda y manda al
     // seguir), se contesta; si al seguir se pone a trabajar, ya ha seguido.
-    done.other_account = accept_other_account(scr).await?;
+    let mut done = Resumed {
+        other_account: accept_other_account(scr).await?,
+        ..Default::default()
+    };
     if done.other_account && sent_itself(scr, None).await? {
         done.resumed = true;
         return Ok(done);
     }
     let text = scr.read().await?;
-    if limit_anywhere(&text) {
+    if limit && limit_anywhere(&text) {
         if other_account(&text).is_some() {
             return Err("Claude pregunta de qué cuenta es la conversación: no se pulsa Esc".into());
         }
@@ -2696,6 +2764,7 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let before = continue_sent(&scr.read().await?);
     say_continue(scr).await?;
     done.resumed = true;
     // Al mandarlo puede preguntar: entonces no lo ha mandado, y se vuelve a escribir.
@@ -2706,8 +2775,12 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if other_account(&t).is_some() {
             accept_other_account(scr).await?;
             done.other_account = true;
-            if !sent_itself(scr, Some(CONTINUE)).await? {
-                say_continue(scr).await?;
+            if !sent_itself(scr, Some((CONTINUE, before))).await? {
+                // Lo último, justo antes de escribir: si ya lo ha mandado (tarde), no otra vez.
+                let t = scr.read().await?;
+                if !working(&t) && continue_sent(&t) <= before {
+                    say_continue(scr).await?;
+                }
             }
             break;
         }
@@ -3196,10 +3269,15 @@ enum Dialog {
     Switch,
     /// Otro menú, pregunta o formulario.
     Other,
+    /// La pregunta de qué cuenta usar (ver `other_account`): ni se toca ni se pulsa Esc (saldría
+    /// de Claude); la contesta nido.
+    Account,
 }
 
 fn dialog(screen: &str) -> Dialog {
-    if switch_question(screen) {
+    if other_account(screen).is_some() {
+        Dialog::Account
+    } else if switch_question(screen) {
         Dialog::Switch
     } else if model_menu(screen).is_some() {
         Dialog::Menu
@@ -3247,7 +3325,7 @@ async fn clean_model<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     match open {
         Dialog::Menu | Dialog::Switch => escape_model_menu(scr, false).await,
         Dialog::Other if entered => escape_model_menu(scr, true).await,
-        Dialog::Other => {}
+        Dialog::Other | Dialog::Account => {}
         Dialog::None => {
             if typed.as_deref() == Some("/model") {
                 if scr.keys(&b"\x7f".repeat("/model".len())).await.is_err() {
@@ -3300,14 +3378,24 @@ async fn escape_model_menu<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
+/// Por qué no se contesta la pregunta de qué cuenta usar con `answer`.
+pub const OTHER_ACCOUNT_ANSWER: &str = "Claude pregunta de qué cuenta es la conversación: la \
+     contesta nido (sigue con la cuenta activa); si no reconoce sus opciones, el usuario en la \
+     terminal";
+
 /// Contesta el menú que hay en pantalla.
 pub async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     req: &Request,
 ) -> Result<(), String> {
     req.check_expect()?;
+    let screen = scr.read().await?;
+    // La pregunta de qué cuenta usar no se contesta a mano por aquí (ver `parse`).
+    if other_account(&screen).is_some() {
+        return Err(OTHER_ACCOUNT_ANSWER.into());
+    }
     // Ni un número ni Enter en el menú de `/model`: lo guardaría por defecto.
-    not_in_model_dialog(&scr.read().await?)?;
+    not_in_model_dialog(&screen)?;
     if !req.questions.is_empty() {
         if let Some(e) = &req.expect {
             e.check(scr.menu().await?.as_ref(), false)?;
@@ -5637,8 +5725,9 @@ Compound command contains cd with write operation - manual approval required to 
         let odd =
             account_screen(false, 2, 200).replace("Continue, and don't ask again", "Keep going");
         assert_eq!(other_account(&odd), Some(OtherAccount::Unknown));
-        // Sin reconocerla, es una pregunta más (a mano); reconocida, no: la contesta nido.
-        assert!(parse(&odd).is_some());
+        // Ni reconocida ni sin reconocer se ofrece como pregunta (con botones se podría salir de
+        // Claude): reconocida la contesta nido; si no, queda en la terminal.
+        assert_eq!(parse(&odd), None);
         for (confirm, at) in [(false, 2), (false, 0), (true, 0), (true, 1)] {
             for width in [200, 80] {
                 assert_eq!(parse(&account_screen(confirm, at, width)), None);
@@ -5671,6 +5760,20 @@ Compound command contains cd with write operation - manual approval required to 
         // Ni shift+tab ni otras teclas (ver `something_open`).
         assert!(something_open(&account_screen(true, 0, 80)));
         assert!(something_open(&account_screen(false, 2, 80)));
+        // Ni Esc al limpiar tras `/model`: no es «otro menú».
+        assert_eq!(dialog(&account_screen(true, 0, 80)), Dialog::Account);
+        assert_eq!(dialog(&account_screen(false, 2, 80)), Dialog::Account);
+        // La confirmación con opciones numeradas es otra cosa.
+        let numbered = account_screen(true, 0, 80)
+            .replace("❯ Continue", "❯ 1. Continue")
+            .replace("  Go Back", "  2. Go Back");
+        assert_eq!(other_account(&numbered), None);
+        // El aviso rojo, aunque venga partido; sin él, nada.
+        let red = "  ⎿  This session belongs to another account, so nothing\n     was sent. Send a \
+                   message to choose which account to use.\n";
+        assert!(other_account_notice(red));
+        assert!(!other_account_notice(&account_screen(false, 2, 80)));
+        assert!(!other_account_notice(&fixture("normal")));
     }
 
     /// Se elige siempre «Continue, and don't ask again…» y luego «Continue».
@@ -5768,7 +5871,7 @@ Compound command contains cd with write operation - manual approval required to 
     /// la activa y «continúa» llega una vez.
     #[tokio::test(start_paused = true)]
     async fn a_session_stopped_by_another_account_is_told_to_go_on() {
-        for resends in [None, Some(2)] {
+        for (resends, idle) in [(None, false), (Some(2), false), (Some(4), true)] {
             let c = claude(|c| {
                 c.log = vec![
                     "● Miro los ficheros.".into(),
@@ -5778,11 +5881,12 @@ Compound command contains cd with write operation - manual approval required to 
                 ];
                 c.ask_account_on_send = true;
                 c.account_resends = resends;
+                c.account_resend_idle = idle;
             });
             let mut scr = fake::screen_of(&c);
             assert_eq!(other_account(&scr.read().await.unwrap()), None);
             assert_eq!(
-                resume_after_limit(&mut scr, true).await,
+                resume_after_other_account(&mut scr).await,
                 Ok(Resumed {
                     resumed: true,
                     other_account: true
@@ -5869,36 +5973,128 @@ Compound command contains cd with write operation - manual approval required to 
         }
     }
 
-    /// Lo que hay en la caja tras seguir solo se manda si es lo que escribió nido: un borrador
-    /// no se toca.
+    /// La pregunta de la cuenta no se contesta con `answer` (ni reconocida ni sin reconocer).
+    #[tokio::test(start_paused = true)]
+    async fn answer_refuses_the_account_question() {
+        let odd = fake::account_screen(false, 2, 80).replace("Change login", "Log out");
+        for raw in [fake::account_screen(false, 2, 80), odd] {
+            let c = claude(|c| c.raw = Some(raw));
+            let mut scr = fake::screen_of(&c);
+            let req = Request {
+                option: Some("Exit Claude Code".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                answer(&mut scr, &req).await,
+                Err(OTHER_ACCOUNT_ANSWER.to_owned())
+            );
+            assert!(keys(&c).is_empty());
+        }
+    }
+
+    /// Lo que hay en la caja tras seguir solo se manda si es exactamente lo que escribió nido:
+    /// otra cosa es un borrador, y se para sin tocar nada.
     #[tokio::test(start_paused = true)]
     async fn after_the_account_question_a_draft_is_not_sent() {
-        for (input, typed, sent) in [
-            ("borrador", None, false),
-            ("borrador", Some(CONTINUE), false),
-            ("continúa", None, false),
-            ("continúa", Some(CONTINUE), true),
+        let ours = Some((CONTINUE, 0));
+        for (input, typed, want) in [
+            ("borrador", None, Err(DRAFT.to_owned())),
+            ("borrador", ours, Err(DRAFT.to_owned())),
+            ("borrador continúa", ours, Err(DRAFT.to_owned())),
+            ("continúa", None, Err(DRAFT.to_owned())),
+            ("continúa", ours, Ok(true)),
+            ("", ours, Ok(false)),
         ] {
             let c = claude(|c| c.input = input.into());
             let mut scr = fake::screen_of(&c);
             assert_eq!(
                 sent_itself(&mut scr, typed).await,
-                Ok(sent),
+                want,
                 "{input} {typed:?}"
             );
             // Una lectura más: así ya le ha llegado todo lo escrito.
             scr.read().await.unwrap();
+            let enter = want == Ok(true);
             assert_eq!(
                 keys(&c).contains(&b"\r".to_vec()),
-                sent,
+                enter,
                 "{input} {typed:?}"
             );
+            assert_eq!(keys(&c).len(), usize::from(enter), "{input} {typed:?}");
         }
         // Trabajando: ya lo ha mandado él.
         let c = claude(|c| c.working = true);
         let mut scr = fake::screen_of(&c);
         assert_eq!(sent_itself(&mut scr, None).await, Ok(true));
         assert!(keys(&c).is_empty());
+        // Ya está en la conversación (lo mandó y acabó): también.
+        let c = claude(|c| c.log.push(format!("❯ {CONTINUE}")));
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(sent_itself(&mut scr, ours).await, Ok(true));
+        assert!(keys(&c).is_empty());
+    }
+
+    /// Con un borrador en la caja no se escribe nada al retomar: ni con la pregunta de la cuenta
+    /// a la vista (se contesta, y luego nada) ni sin ella.
+    #[tokio::test(start_paused = true)]
+    async fn resume_never_writes_over_a_draft() {
+        for ask in [false, true] {
+            for limit in [false, true] {
+                let c = claude(|c| {
+                    c.input = "borrador".into();
+                    if ask {
+                        c.account_ask = Some((false, 2));
+                    }
+                });
+                let mut scr = fake::screen_of(&c);
+                let got = if limit {
+                    resume_after_limit(&mut scr, true).await
+                } else {
+                    resume_after_other_account(&mut scr).await
+                };
+                assert_eq!(got, Err(DRAFT.to_owned()), "{ask} {limit}");
+                scr.read().await.unwrap();
+                let c = c.lock().unwrap();
+                // Solo las teclas de la pregunta (si estaba): ni texto ni más Enter.
+                let answer = if ask { 2 } else { 0 };
+                assert_eq!(
+                    c.keys.iter().filter(|k| *k == b"\r").count(),
+                    answer,
+                    "{:?}",
+                    c.keys
+                );
+                assert!(!c.keys.iter().any(|k| k.starts_with(b"\x1b[200~")));
+                assert!(!c.keys.iter().any(|k| k == b"\x1b"));
+                assert_eq!(c.input, "borrador");
+            }
+        }
+    }
+
+    /// Tras parar por otra cuenta no se pulsa Esc aunque se vea citada la espera del límite.
+    #[tokio::test(start_paused = true)]
+    async fn resume_after_other_account_never_presses_esc() {
+        let c = claude(|c| {
+            c.log = vec![
+                "● La otra vez salió: Press esc to cancel the wait.".into(),
+                "  ⎿  This session belongs to another account, so nothing was sent. Send a \
+                 message to choose which account to use."
+                    .into(),
+            ];
+            c.ask_account_on_send = true;
+        });
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(
+            resume_after_other_account(&mut scr).await,
+            Ok(Resumed {
+                resumed: true,
+                other_account: true
+            })
+        );
+        scr.read().await.unwrap();
+        let c = c.lock().unwrap();
+        assert!(!c.keys.iter().any(|k| k == b"\x1b"), "{:?}", c.keys);
+        assert_eq!(c.account_picked, ["don't ask again", "continue"]);
+        assert_eq!(c.log.iter().filter(|l| *l == "❯ continúa").count(), 1);
     }
 
     /// La espera del límite, como la pinta Claude: la frase partida en filas de 80 columnas y,
@@ -6639,6 +6835,8 @@ pub(crate) mod fake {
         pub account_resends: Option<u32>,
         /// Tras seguir, Claude deja en la caja lo que no mandó.
         pub account_restores: bool,
+        /// Lo que manda él (`account_resends`) lo acaba enseguida: no se le ve trabajando.
+        pub account_resend_idle: bool,
         /// Lo que no se mandó por la pregunta, y en qué lectura lo manda (`account_resends`).
         pub account_unsent: Option<String>,
         account_send_at: Option<u32>,
@@ -6745,6 +6943,7 @@ pub(crate) mod fake {
                 account_picked: Vec::new(),
                 account_resends: None,
                 account_restores: false,
+                account_resend_idle: false,
                 account_unsent: None,
                 account_send_at: None,
                 asks_switch: false,
@@ -6792,7 +6991,7 @@ pub(crate) mod fake {
                 self.account_send_at = None;
                 if let Some(m) = self.account_unsent.take() {
                     self.log.push(format!("❯ {m}"));
-                    self.working = true;
+                    self.working = !self.account_resend_idle;
                 }
             }
             if self.menu_at_read == Some(self.reads) {
