@@ -1,0 +1,29 @@
+  Falta la parte de nido, que sigue en marcha. Le he pasado lo que esperan la web y la app
+  para que encajen.
+
+✻ Waiting for 3 background agents to finish
+
+❯ vamos a añadir a traves del mcp la posibilidad de una sesion suscribirse a otra para que
+  le llegue un aviso de nido cuando la otra sesion arranque, se detenga, haya terminado
+  lo que tiene en marcha, etc. de esa forma no depende de que la otra sesion se acuerde de
+  avisarle. lo puede hacer cualquiera, no hace falta ser privilegiada.
+
+────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  [7m Eventos [m  Duración   Submit
+
+  │ ¿De qué debe avisar nido a la sesión suscrita? Llegará por su canal como un aviso de
+  │ nido, no de la otra sesión.
+  ❯ 1. [ ] Terminó su turno
+           Pasa de trabajando a parada esperando: ha acabado lo que tenía en marcha.
+           Lleva un resumen corto de lo último que dijo.
+    2. [ ] Tiene una pregunta
+           Se queda esperando una respuesta, un permiso o la aprobación de un plan.
+    3. [ ] Arranca o se para
+           La sesión se arranca, se para o se cae (con el motivo si nido lo sabe).
+    4. [ ] Se para por el límite
+           Claude se queda sin uso, o se para porque la conversación era de otra cuenta.
+    5. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel
+───────────────────────────────────────────────────────────────────────────────────── nido ─

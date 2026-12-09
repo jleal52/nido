@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.340[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mcoder · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/home/ana/prueba[39m
+
+[38;5;220m⚠[39m [38;5;220mModel "coder" isn't recognized[38;5;246m · context assumed to be 1m tokens · update Claude Code, or see ]8;id=6mdv8p;https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id\the docs[39m]8;;\
+
+[38;5;246m[48;5;237m❯ [38;5;231mUsa la herramienta AskUserQuestion con dos preguntas a la vez: 1) 'Qué frutas te gustan?' con cabecera 'Frutas', [39m
+  [38;5;231mmultiSelect true, opciones Manzana, Pera, Uva; 2) 'Qué color prefieres?' con cabecera 'Color', una sola respuesta, [39m
+  [38;5;231mopciones Rojo y Azul. No hagas nada más.[39m
+
+[49m  [38;5;246mThought for [1m4s[0m[38;5;246m [39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m [1;7m Frutas ✔ [0m  Color   Submit
+
+  ¿Qué frutas te gustan?
+  [38;5;153m❯[39m [38;5;246m1.[39m [ ] [38;5;153mManzana[39m
+           [38;5;246mManzana[39m
+    [38;5;246m2.[39m [38;5;114m[✔][39m Pera
+           [38;5;246mPera[39m
+    [38;5;246m3.[39m [ ] Uva
+           [38;5;246mUva[39m
+    [38;5;246m4. [39m[ ] [38;5;246mType something else[39m
+       [1mNext[0m
+
+  [38;5;246m↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel[39m
