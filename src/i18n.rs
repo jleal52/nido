@@ -423,6 +423,46 @@ const TABLE: &[(&str, &str)] = &[
         "solo puedes cerrar las sesiones que abriste",
         "you can only close sessions you opened",
     ),
+    // La sesión privilegiada.
+    (
+        "solo una sesión privilegiada puede usar «{}»",
+        "only a privileged session can use “{0}”",
+    ),
+    (
+        "no puedes hacerlo sobre ti misma",
+        "you cannot do that to yourself",
+    ),
+    (
+        "una sesión privilegiada no puede actuar sobre otra privilegiada",
+        "a privileged session cannot act on another privileged session",
+    ),
+    (
+        "la pantalla pregunta si confiar en la carpeta: eso solo lo contesta el usuario",
+        "the screen asks whether to trust the folder: only the user answers that",
+    ),
+    ("faltan las teclas", "the keys are missing"),
+    ("más de {} pasos de teclas", "more than {0} key steps"),
+    ("tecla desconocida: «{}»", "unknown key: “{0}”"),
+    (
+        "un trozo de texto vacío o solo con caracteres de control",
+        "a piece of text that is empty or only has control characters",
+    ),
+    (
+        "cada paso lleva key o text, uno de los dos",
+        "each step has key or text, exactly one of them",
+    ),
+    (
+        "solo una sesión de Claude puede ser privilegiada",
+        "only a Claude session can be privileged",
+    ),
+    (
+        "la sesión de consultas de la voz no puede ser privilegiada",
+        "the voice's queries session cannot be privileged",
+    ),
+    (
+        "está trabajando: reiniciarla cortaría su turno",
+        "it is working: restarting it would cut its turn short",
+    ),
     (
         "la sesión espera a que el usuario confíe en la carpeta {}; solo el usuario puede hacerlo (ya se le ha avisado)",
         "the session is waiting for the user to trust the folder {0}; only the user can do that (they have been told)",
@@ -1686,6 +1726,57 @@ mod tests {
         assert_eq!(
             english("eligió la opción, pero Claude espera en otro menú: no se mandó el texto"),
             "the option was chosen, but Claude is waiting in another menu: the text was not sent"
+        );
+    }
+
+    /// Los de la sesión privilegiada (los lee el modelo, en inglés).
+    #[test]
+    fn privileged_session_messages() {
+        assert_eq!(
+            english("solo una sesión privilegiada puede usar «keys»"),
+            "only a privileged session can use “keys”"
+        );
+        assert_eq!(
+            english("no puedes hacerlo sobre ti misma"),
+            "you cannot do that to yourself"
+        );
+        assert_eq!(
+            english("una sesión privilegiada no puede actuar sobre otra privilegiada"),
+            "a privileged session cannot act on another privileged session"
+        );
+        assert_eq!(
+            english(crate::prompt::TRUST_KEYS),
+            "the screen asks whether to trust the folder: only the user answers that"
+        );
+        assert_eq!(english("faltan las teclas"), "the keys are missing");
+        assert_eq!(
+            english("más de 64 pasos de teclas"),
+            "more than 64 key steps"
+        );
+        assert_eq!(english("tecla desconocida: «F13»"), "unknown key: “F13”");
+        assert_eq!(
+            english("un trozo de texto vacío o solo con caracteres de control"),
+            "a piece of text that is empty or only has control characters"
+        );
+        assert_eq!(
+            english("cada paso lleva key o text, uno de los dos"),
+            "each step has key or text, exactly one of them"
+        );
+        assert_eq!(
+            english("el texto pasa de 4 KB"),
+            "the text is longer than 4 KB"
+        );
+        assert_eq!(
+            english("solo una sesión de Claude puede ser privilegiada"),
+            "only a Claude session can be privileged"
+        );
+        assert_eq!(
+            english("la sesión de consultas de la voz no puede ser privilegiada"),
+            "the voice's queries session cannot be privileged"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_WORKING),
+            "it is working: restarting it would cut its turn short"
         );
     }
 

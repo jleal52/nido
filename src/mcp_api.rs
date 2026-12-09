@@ -2011,6 +2011,14 @@ async fn status_of(st: &AppState, v: &SessionView) -> (Status, Option<Menu>) {
     (status(true, running, busy, menu.is_some()), menu)
 }
 
+/// ¿Está trabajando ahora la sesión de aquí `id`? (Para avisar antes de reiniciarla.)
+pub(crate) async fn working(st: &AppState, id: &str) -> bool {
+    match view(st, id).await {
+        Some(v) => status_of(st, &v).await.0 == Status::Working,
+        None => false,
+    }
+}
+
 /// La sesión como la ve la web ahora mismo.
 async fn view(st: &AppState, id: &str) -> Option<SessionView> {
     st.scan().await;

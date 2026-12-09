@@ -3264,6 +3264,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/sessions/{id}/queue/edit", post(api_queue_edit))
         .route("/api/v1/sessions/{id}/stop", post(api_stop))
         .route("/api/v1/sessions/{id}/restart", post(api_restart))
+        .route("/api/v1/sessions/{id}/privilege", post(api_privilege))
         .route("/api/v1/sessions/{id}/history", get(api_history))
         .route("/api/v1/sessions/{id}/chat", get(api_chat))
         .route("/api/v1/search", get(api_search))
@@ -4933,54 +4934,197 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
         Ok(s) => s,
         Err(r) => return r,
     };
+    match restart_session(&st, &s.id).await {
+        Ok(warnings) => Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response(),
+        Err((code, msg)) => error(code, msg),
+    }
+}
+
+/// Para la sesión y la vuelve a arrancar (Claude retoma su conversación): los avisos de
+/// `stop_and_wait`, o el error. Si su guardián no se fue, sigue en marcha la de antes
+/// (`HOLDER_STILL_RUNNING`).
+pub(crate) async fn restart_session(
+    st: &AppState,
+    id: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let fail = |code: StatusCode, msg: &str| Err((code, msg.to_owned()));
     // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
-    let _one = st.launch_lock(&s.id).await;
+    let _one = st.launch_lock(id).await;
     // Ya con el candado: si otro la estaba borrando, ya no está.
-    if st.registry.lock().await.get(&s.id).is_none() {
-        return error(
+    if st.registry.lock().await.get(id).is_none() {
+        return Err((
             StatusCode::NOT_FOUND,
-            format!("no hay ninguna sesión {:?}", s.id),
-        );
+            format!("no hay ninguna sesión {id:?}"),
+        ));
     }
     // Antes de pararla, que el registro tenga la conversación actual para retomarla.
     st.scan().await;
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
-    let hold = st.launching(&s.id);
-    let warnings = stop_and_wait(&st, &s.id).await;
+    let hold = st.launching(id);
+    let warnings = stop_and_wait(st, id).await;
     // Su guardián no se fue (pasado `HOLDER_STOP_WAIT`): sigue en marcha, y lanzar otro solo
     // acabaría en «ya hay un guardián». Que se diga, y que su bandeja siga como estaba.
-    if launch::is_alive(&st.paths, &s.id) {
-        st.inbox.not_stopped(&s.id);
-        return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
+    if launch::is_alive(&st.paths, id) {
+        st.inbox.not_stopped(id);
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
     }
-    if let Err(e) = stop_running_job(&st, &s.id).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if let Err(e) = stop_running_job(st, id).await {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    let res = match launch_and_wait(&st, &s.id).await {
+    let res = match launch_and_wait(st, id).await {
         Ok(res) => res,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     match res {
-        Launch::Ready | Launch::Slow { alive: true } => st.launched(&s.id, hold),
+        Launch::Ready | Launch::Slow { alive: true } => st.launched(id, hold),
         Launch::Slow { alive: false } => {
-            st.launched(&s.id, hold);
-            return error(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
+            st.launched(id, hold);
+            return fail(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
         }
         // Con el candado cogido, otro guardián solo puede ser el de antes, que no se fue: no se
         // reinició.
         Launch::Running => {
-            st.inbox.not_stopped(&s.id);
-            return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
+            st.inbox.not_stopped(id);
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
         }
         Launch::Died(why) => {
-            remember_running(&st, &s.id, false).await;
+            remember_running(st, id, false).await;
             st.refresh.notify_one();
-            return error(StatusCode::INTERNAL_SERVER_ERROR, why);
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, &why);
         }
     }
-    remember_running(&st, &s.id, true).await;
+    remember_running(st, id, true).await;
     st.refresh.notify_one();
-    Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response()
+    Ok(warnings)
+}
+
+/// El 409 de `api_privilege` (con `working: true`): la web y la app preguntan y repiten con
+/// `force`; la consola, con `--force`.
+pub const PRIVILEGE_WORKING: &str = "está trabajando: reiniciarla cortaría su turno";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivilegeRequest {
+    on: bool,
+    /// Aunque esté trabajando (se corta su turno).
+    #[serde(default)]
+    force: bool,
+}
+
+/// Qué hacer al cambiar la marca de privilegiada de una sesión (ver `api_privilege`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeStep {
+    /// Ya está así: nada.
+    Nothing,
+    /// Parada: solo la marca (arrancará con el modo nuevo).
+    Mark,
+    /// En marcha: la marca y reiniciarla, retomando su conversación.
+    Restart,
+    /// Trabajando y sin `force`: se pregunta antes (409 con `working: true`).
+    Working,
+}
+
+pub fn privilege_step(
+    was: bool,
+    on: bool,
+    alive: bool,
+    working: bool,
+    force: bool,
+) -> PrivilegeStep {
+    match () {
+        _ if was == on => PrivilegeStep::Nothing,
+        _ if !alive => PrivilegeStep::Mark,
+        _ if working && !force => PrivilegeStep::Working,
+        _ => PrivilegeStep::Restart,
+    }
+}
+
+/// `POST /api/v1/sessions/{id}/privilege` `{on, force?}`: la hace privilegiada (sin permisos, y
+/// puede actuar sobre las demás: ver `mcp_api::may_act`) o se lo quita. Si está en marcha, se
+/// reinicia con el modo nuevo retomando su conversación; si trabaja, solo con `force` (si no,
+/// 409 con `working: true`). Solo para el usuario (la consola, la web y la app): ninguna
+/// herramienta del MCP la cambia.
+async fn api_privilege(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PrivilegeRequest>,
+) -> Response {
+    let s = match find_session(&st, &id).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if s.claude.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "solo una sesión de Claude puede ser privilegiada",
+        );
+    }
+    if req.on && st.paths.is_consultas(&s.cwd) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "la sesión de consultas de la voz no puede ser privilegiada",
+        );
+    }
+    let alive = launch::is_alive(&st.paths, &s.id);
+    let working = alive && crate::mcp_api::working(&st, &s.id).await;
+    let mark = |on: bool| {
+        let st = st.clone();
+        let id = s.id.clone();
+        async move {
+            let r = st.registry.lock().await.update(&id, |x| x.privileged = on);
+            st.refresh.notify_one();
+            r
+        }
+    };
+    let ok = |warnings: &[String]| {
+        Json(warned(
+            serde_json::json!({ "ok": true, "privileged": req.on }),
+            warnings,
+        ))
+        .into_response()
+    };
+    match privilege_step(s.privileged, req.on, alive, working, req.force) {
+        PrivilegeStep::Nothing => ok(&[]),
+        PrivilegeStep::Working => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": i18n::tr(PRIVILEGE_WORKING),
+                "working": true,
+            })),
+        )
+            .into_response(),
+        PrivilegeStep::Mark => match mark(req.on).await {
+            Ok(_) => ok(&[]),
+            Err(e) => registry_error(e),
+        },
+        PrivilegeStep::Restart => {
+            if let Err(e) = mark(req.on).await {
+                return registry_error(e);
+            }
+            eprintln!(
+                "nido: «{}» ({}) {}: se reinicia",
+                s.name,
+                s.id,
+                if req.on {
+                    "pasa a ser privilegiada"
+                } else {
+                    "deja de ser privilegiada"
+                }
+            );
+            match restart_session(&st, &s.id).await {
+                Ok(warnings) => ok(&warnings),
+                Err((code, msg)) => {
+                    // Sigue en marcha la de antes, con el modo de antes: la marca, como estaba.
+                    if msg == HOLDER_STILL_RUNNING
+                        && let Err(e) = mark(s.privileged).await
+                    {
+                        eprintln!("nido: no se pudo devolver la marca de {}: {e}", s.id);
+                    }
+                    error(code, msg)
+                }
+            }
+        }
+    }
 }
 
 async fn api_delete(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
