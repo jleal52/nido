@@ -218,6 +218,51 @@ fn fill(template: &str, caps: &[String]) -> String {
 /// (mensaje en español, como lo escribe el código con `{}` donde va algo variable; inglés con
 /// `{0}`, `{1}`… en el orden que pida la frase).
 const TABLE: &[(&str, &str)] = &[
+    // utebo.rs
+    (
+        "falta la clave de utebo/ia: ponla en el panel de cuentas",
+        "the utebo/ia key is missing: set it in the accounts panel",
+    ),
+    (
+        "la clave de utebo/ia no es válida",
+        "the utebo/ia key is not valid",
+    ),
+    (
+        "la clave de utebo/ia tiene que empezar por sk-utebo-",
+        "the utebo/ia key must start with sk-utebo-",
+    ),
+    (
+        "ese modelo de utebo/ia no existe",
+        "utebo/ia has no such model",
+    ),
+    ("falta la clave de utebo/ia", "the utebo/ia key is missing"),
+    (
+        "una sesión de utebo/ia es siempre un Claude nuevo",
+        "a utebo/ia session is always a new Claude",
+    ),
+    ("proveedor desconocido: «{}»", "unknown provider: «{0}»"),
+    (
+        "no se pudo comprobar la clave de utebo/ia: {}",
+        "could not check the utebo/ia key: {0}",
+    ),
+    (
+        "no se pudo guardar la clave de utebo/ia: {}",
+        "could not save the utebo/ia key: {0}",
+    ),
+    (
+        "no se pudo quitar la clave de utebo/ia: {}",
+        "could not remove the utebo/ia key: {0}",
+    ),
+    ("utebo/ia no contesta", "utebo/ia does not answer"),
+    (
+        "no se pudo conectar con utebo/ia",
+        "could not connect to utebo/ia",
+    ),
+    ("utebo/ia contestó HTTP {}", "utebo/ia answered HTTP {0}"),
+    (
+        "utebo/ia contestó algo que no se entiende",
+        "utebo/ia answered something that cannot be understood",
+    ),
     // server.rs
     ("no existe la carpeta {}", "folder {0} does not exist"),
     ("no se pudo arrancar: {}", "could not start: {0}"),
@@ -1819,6 +1864,42 @@ mod tests {
         assert_eq!(
             english("no se pudo arrancar: systemd-run: Failed to start transient service"),
             "could not start: systemd-run: Failed to start transient service"
+        );
+    }
+
+    /// Lo de utebo/ia, entero (también dentro de por qué no arrancó una sesión).
+    #[test]
+    fn utebo() {
+        assert_eq!(
+            english(&format!(
+                "la sesión no arrancó: {}",
+                crate::utebo::MISSING_KEY
+            )),
+            "the session did not start: the utebo/ia key is missing: set it in the accounts panel"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_KEY),
+            "the utebo/ia key is not valid"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_FORMAT),
+            "the utebo/ia key must start with sk-utebo-"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_MODEL),
+            "utebo/ia has no such model"
+        );
+        assert_eq!(
+            english("no se pudo comprobar la clave de utebo/ia: utebo/ia contestó HTTP 500"),
+            "could not check the utebo/ia key: utebo/ia answered HTTP 500"
+        );
+        assert_eq!(
+            english("no se pudo comprobar la clave de utebo/ia: no se pudo conectar con utebo/ia"),
+            "could not check the utebo/ia key: could not connect to utebo/ia"
+        );
+        assert_eq!(
+            english("proveedor desconocido: «x»"),
+            "unknown provider: «x»"
         );
     }
 
