@@ -43,6 +43,8 @@ pub struct AppState {
     turns: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
     /// Hasta dónde ha leído cada sesión la conversación de otra (la herramienta `read` del MCP).
     pub(crate) mcp_cursors: crate::mcp_api::Cursors,
+    /// Quién contesta con `answer` la pregunta de cada sesión (el `by` de `live`).
+    pub(crate) answers: crate::mcp_api::Answers,
     /// Los mensajes que esperan a cada sesión (la herramienta `send`) y qué sesiones tienen
     /// channel.
     pub inbox: crate::inbox::Inbox,
@@ -800,6 +802,7 @@ impl AppState {
             accounts,
             turns: Default::default(),
             mcp_cursors: Default::default(),
+            answers: Default::default(),
             inbox,
             background: Default::default(),
             finished_pushed: Default::default(),
@@ -1812,6 +1815,8 @@ fn claude_program(paths: &Paths) -> Option<claude::Program> {
 pub fn peer_wait(method: &str) -> Duration {
     match method {
         "start" | "stop" | "restart" | "close" => SESSION_OP_WORST * 2,
+        // Pegar y esperar a que Claude lo coja; o muchas teclas, con su pausa.
+        "type" | "keys" => Duration::from_secs(60),
         _ => Duration::from_secs(15),
     }
 }
@@ -5788,6 +5793,9 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
     // sigue desde más allá de ella (`offset`), se busca una vez al ver una pregunta (`ask_looked`).
     let mut last_ask: Option<serde_json::Value> = None;
     let mut ask_looked = false;
+    // Los apuntes de quién contestó (`by`) que ya se dijeron: los de antes de abrirse, no son
+    // suyos.
+    let mut by_seen = st.answers.last();
 
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5893,6 +5901,12 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                         }
                     }
                 }
+                // Una privilegiada contestó su pregunta: la pantalla otra vez, aunque no cambie,
+                // para decir quién (`by`).
+                if st.answers.due(&id, by_seen, std::time::Instant::now()) {
+                    last_screen = None;
+                    screen_due.get_or_insert_with(tokio::time::Instant::now);
+                }
                 // La pantalla, agrupando los cambios rápidos.
                 if let (Some(due), Some((_, wr))) = (screen_due, holder.as_mut())
                     && !screen_pending
@@ -5966,7 +5980,11 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                             }
                             _ => Vec::new(),
                         };
-                        let msg = serde_json::json!({ "type": "screen", "text": text, "menu": menu_v, "suggestion": suggestion, "form": form, "background": background, "mode": mode, "queued": queued });
+                        let mut msg = serde_json::json!({ "type": "screen", "text": text, "menu": menu_v, "suggestion": suggestion, "form": form, "background": background, "mode": mode, "queued": queued });
+                        // La primera pantalla tras contestar una privilegiada su pregunta: quién.
+                        if let Some(by) = st.answers.by_for(&id, &mut by_seen, std::time::Instant::now()) {
+                            msg["by"] = by.into();
+                        }
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             return;
                         }
