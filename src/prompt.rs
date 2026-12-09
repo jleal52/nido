@@ -2655,9 +2655,10 @@ async fn say_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr.keys(b"\r").await
 }
 
-/// Tras cambiar de cuenta: si la sesión se quedó parada por el límite (`stopped`, según su
-/// transcripción: la pantalla sola no basta), quita el aviso que haya en pantalla (su menú o la
-/// espera, en cualquier sitio) y le dice a Claude que siga. Si Claude pregunta de qué cuenta es
+/// Tras cambiar de cuenta: si la sesión se quedó parada por el límite o a medias porque su
+/// conversación era de otra cuenta (`stopped`, según su transcripción: la pantalla sola no
+/// basta), quita el aviso del límite que haya en pantalla (su menú o la espera, en cualquier
+/// sitio) y le dice a Claude que siga. Si Claude pregunta de qué cuenta es
 /// la conversación (antes o al mandarlo: entonces no lo ha mandado), sigue con la activa y, si
 /// hace falta, lo vuelve a escribir.
 pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -5759,6 +5760,41 @@ Compound command contains cd with write operation - manual approval required to 
                 c.log
             );
             assert!(c.input.is_empty());
+        }
+    }
+
+    /// Una sesión parada a medias porque su conversación era de otra cuenta: solo el aviso rojo
+    /// encima de la caja, sin pregunta. Se le dice que siga; al mandarlo pregunta, se sigue con
+    /// la activa y «continúa» llega una vez.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stopped_by_another_account_is_told_to_go_on() {
+        for resends in [None, Some(2)] {
+            let c = claude(|c| {
+                c.log = vec![
+                    "● Miro los ficheros.".into(),
+                    "  ⎿  This session belongs to another account, so nothing was sent. Send a \
+                     message to choose which account to use."
+                        .into(),
+                ];
+                c.ask_account_on_send = true;
+                c.account_resends = resends;
+            });
+            let mut scr = fake::screen_of(&c);
+            assert_eq!(other_account(&scr.read().await.unwrap()), None);
+            assert_eq!(
+                resume_after_limit(&mut scr, true).await,
+                Ok(Resumed {
+                    resumed: true,
+                    other_account: true
+                })
+            );
+            for _ in 0..30 {
+                scr.read().await.unwrap();
+            }
+            let c = c.lock().unwrap();
+            assert_eq!(c.account_picked, ["don't ask again", "continue"]);
+            assert_eq!(c.log.iter().filter(|l| *l == "❯ continúa").count(), 1);
+            assert!(!c.keys.iter().any(|k| k == b"\x1b"), "{:?}", c.keys);
         }
     }
 
