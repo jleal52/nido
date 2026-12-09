@@ -637,6 +637,7 @@ async fn mcp_api_end_to_end() {
         "mcp__nido__subscribe",
         "mcp__nido__unsubscribe",
         "mcp__nido__subscriptions",
+        "mcp__nido__wait_quota",
         "--session-id",
     ];
     assert_eq!(&argv[1 + n..1 + n + want.len()], want, "{argv:?}");

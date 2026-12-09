@@ -477,6 +477,27 @@ const TABLE: &[(&str, &str)] = &[
         "no tienes ninguna suscripción con ese id",
         "you have no subscription with that id",
     ),
+    // quota_wait.rs
+    (
+        "wait_quota solo vale para la sesión que la llama",
+        "wait_quota only works for the session that calls it",
+    ),
+    (
+        "apuntada: nido te despertará una vez, con un mensaje suyo (o escribiendo «continúa»), \
+         cuando la cuenta de Claude de este equipo vuelva a tener uso; ya puedes pararte",
+        "noted: nido will wake you once, with a message of its own (or by typing «continúa»), \
+         when this machine's Claude account has usage again; you can stop now",
+    ),
+    (
+        "no aplica: las cuentas de Claude están desactivadas en este nido (NIDO_ACCOUNTS=off)",
+        "does not apply: Claude accounts are disabled on this nido (NIDO_ACCOUNTS=off)",
+    ),
+    (
+        "no aplica: esta sesión no usa la cuenta de Claude por defecto de este equipo, que es \
+         la que nido mide y cambia",
+        "does not apply: this session does not use this machine's default Claude account, \
+         which is the one nido measures and switches",
+    ),
     (
         "«{}» no se puede pedir desde otro equipo",
         "“{0}” cannot be requested from another machine",

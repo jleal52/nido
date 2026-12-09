@@ -203,6 +203,57 @@ async fn wait_quota_wakes_a_session_once() {
     st.quota_waits.put(Wait::new("borrada", None, since, None));
     quota_wait::step(&st, &[], &all, Some(&room)).await;
     assert_eq!(st.quota_waits.get("borrada"), None);
-    let _ = (addr, json!({}));
-    let _ = tool;
+
+    // La herramienta: la sesión que llama, con la cuenta por defecto (sin perfil, o el de
+    // `~/.claude`), y con su nota; llamarla otra vez la reemplaza.
+    let (code, v) = tool(addr, &obra, "wait_quota", json!({"note": "paso 4"})).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(
+        v["note"],
+        "noted: nido will wake you once, with a message of its own (or by typing «continúa»), \
+         when this machine's Claude account has usage again; you can stop now"
+    );
+    let (code, _) = tool(addr, &obra, "wait_quota", json!({"note": "paso 5"})).await;
+    assert_eq!(code, 200);
+    let w = st.quota_waits.get(&obra).unwrap();
+    assert_eq!(w.note.as_deref(), Some("paso 5"));
+    assert!(w.since > since);
+    assert_eq!(st.quota_waits.all().len(), 1);
+    let (code, _) = tool(addr, &otra, "wait_quota", json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(st.quota_waits.get(&otra).unwrap().note, None);
+    let home_claude = tmp.path().join("home").join(".claude");
+    let (perfil, cuenta, propia) = {
+        let mut reg = st.registry.lock().await;
+        let perfil = reg.add(session(
+            "perfil",
+            tmp.path(),
+            claude("c3", Some(&tmp.path().join("otro")), None),
+        ));
+        let cuenta = reg.add(session("cuenta", tmp.path(), claude("c4", None, Some("2"))));
+        let propia = reg.add(session(
+            "propia",
+            tmp.path(),
+            claude("c5", Some(&home_claude), None),
+        ));
+        (perfil.unwrap().id, cuenta.unwrap().id, propia.unwrap().id)
+    };
+    let (code, _) = tool(addr, &propia, "wait_quota", json!({})).await;
+    assert_eq!(code, 200, "el perfil de ~/.claude es el de por defecto");
+    // Lo que no vale: otra configuración de Claude, argumentos de más, sin sesión.
+    for id in [&perfil, &cuenta] {
+        let (code, v) = tool(addr, id, "wait_quota", json!({})).await;
+        assert_eq!(code, 409, "{v}");
+        assert_eq!(
+            v["error"],
+            "does not apply: this session does not use this machine's default Claude account, \
+             which is the one nido measures and switches"
+        );
+        assert_eq!(st.quota_waits.get(id), None);
+    }
+    let (code, _) = tool(addr, &obra, "wait_quota", json!({"nota": "x"})).await;
+    assert_eq!(code, 400);
+    let (code, _) = tool(addr, "nadie", "wait_quota", json!({})).await;
+    assert!(code == 403 || code == 404, "{code}");
 }

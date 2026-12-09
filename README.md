@@ -206,6 +206,16 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   `event`, `session` and `session_name`), or waits in the inbox if the session is stopped. The
   subscriptions are kept on the computer of the watched session (in `<data>/subscriptions.json`),
   at most 50 per subscribed session on each computer.
+- `wait_quota`: a session that is about to stop because its Claude usage is running out says so
+  first (with an optional `note`), and nido wakes it once when the active account of its
+  computer has usage again: its window resets (5 h or weekly) and the measured usage drops below
+  the automatic switch's threshold, or nido or you switch to an account with usage. If it already
+  had usage when it called, nido waits for one of those changes or, at most, for a measurement
+  10 minutes later that confirms it. The wake-up is a message from nido through the channel
+  (`event="quota_available"`, with the note) or, without a channel, the same typed «continúa»
+  nido uses after switching accounts (only with an empty input box and Claude not working). It is
+  forgotten if the session is deleted or starts working again on its own first. One per session,
+  in `<data>/quota_waits.json`; it doesn't apply to sessions with another Claude configuration.
 
 What nido changes in your Claude setup:
 
@@ -219,12 +229,12 @@ What nido changes in your Claude setup:
   mcp__nido__secret mcp__nido__clipboard mcp__nido__send_file mcp__nido__plan_set
   mcp__nido__plan_task mcp__nido__plan_get mcp__nido__plan_clear mcp__nido__board
   mcp__nido__project mcp__nido__objective mcp__nido__join mcp__nido__leave mcp__nido__subscribe
-  mcp__nido__unsubscribe mcp__nido__subscriptions`. When it loads a
+  mcp__nido__unsubscribe mcp__nido__subscriptions mcp__nido__wait_quota`. When it loads a
   development channel, Claude shows a warning at startup: nido accepts it for you, but only when
   the list is exactly `server:nido`.
-- Only those nineteen tools run without asking: they look, talk, or ask and send things to you
+- Only those twenty tools run without asking: they look, talk, or ask and send things to you
   (`secret` is controlled by its own dialog), keep the session's own plan, ask to be told about
-  other sessions, or work on the account's projects board. The board tools create and change what your other computers, the web app and the
+  other sessions or woken when there is usage again, or work on the account's projects board. The board tools create and change what your other computers, the web app and the
   phone app see, without asking: a change can be undone by hand, but there is no history, and a
   tricked session could empty descriptions and notes, rename or archive. They don't touch any
   session. `board_delete` (deleting from the board, cascading; a deletion can't be undone, and there

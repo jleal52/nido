@@ -198,6 +198,16 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   mensaje de nido (`from="nido"`, con `event`, `session` y `session_name`), o espera en la bandeja
   si la sesión está parada. Las suscripciones se guardan en el equipo de la sesión observada (en
   `<datos>/subscriptions.json`), como mucho 50 por sesión suscrita en cada equipo.
+- `wait_quota`: una sesión que va a pararse porque se le acaba el uso de Claude lo dice antes (con
+  una `note` opcional), y nido la despierta una vez cuando la cuenta activa de su equipo vuelve a
+  tener uso: se reinicia su ventana (5 h o semanal) y el uso medido baja del umbral del cambio
+  automático, o nido o tú pasáis a una cuenta con uso. Si ya tenía uso al llamarla, nido espera a
+  uno de esos cambios o, como mucho, a una medida de 10 minutos después que lo confirme. Se la
+  despierta con un mensaje de nido por el channel (`event="quota_available"`, con la nota) o, sin
+  channel, con el mismo «continúa» escrito que usa nido tras cambiar de cuenta (solo con la caja
+  vacía y Claude sin trabajar). Se olvida si la sesión se borra o si antes vuelve a trabajar sola.
+  Una por sesión, en `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración
+  de Claude.
 
 Lo que nido cambia en tu configuración de Claude:
 
@@ -211,12 +221,12 @@ Lo que nido cambia en tu configuración de Claude:
   mcp__nido__secret mcp__nido__clipboard mcp__nido__send_file mcp__nido__plan_set
   mcp__nido__plan_task mcp__nido__plan_get mcp__nido__plan_clear mcp__nido__board
   mcp__nido__project mcp__nido__objective mcp__nido__join mcp__nido__leave mcp__nido__subscribe
-  mcp__nido__unsubscribe mcp__nido__subscriptions`. Al cargar un channel
+  mcp__nido__unsubscribe mcp__nido__subscriptions mcp__nido__wait_quota`. Al cargar un channel
   de desarrollo, Claude enseña un aviso al arrancar: nido lo acepta por ti, pero solo si la lista
   es exactamente `server:nido`.
-- Solo esas diecinueve herramientas van sin preguntar: miran, hablan, o te piden o te mandan algo
+- Solo esas veinte herramientas van sin preguntar: miran, hablan, o te piden o te mandan algo
   a ti (`secret` lo controla su propio diálogo), llevan el plan de la propia sesión, piden que se
-  les avise de lo que les pase a otras o trabajan en el tablero de proyectos de la cuenta. Las del tablero crean y cambian lo que ven tus otros equipos,
+  les avise de lo que les pase a otras o que se las despierte cuando vuelva a haber uso, o trabajan en el tablero de proyectos de la cuenta. Las del tablero crean y cambian lo que ven tus otros equipos,
   la web y la app, sin preguntar: un cambio se puede deshacer a mano, pero no hay historial, y una
   sesión engañada podría vaciar descripciones y notas, renombrar o archivar. No tocan ninguna
   sesión. `board_delete` (borrar del tablero, en cascada; no tiene vuelta atrás y no hay papelera)

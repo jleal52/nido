@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::accounts::Quota;
@@ -406,6 +408,53 @@ async fn type_here(st: &AppState, id: &str) -> Result<Typed, String> {
     let mut scr = crate::prompt::Screen::new(rd, wr);
     type_continue(&mut scr).await
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitArgs {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// La herramienta `wait_quota`: la sesión que llama espera a que haya cupo. Solo la propia (de
+/// este equipo), y solo si usa la cuenta de Claude por defecto (la que nido mide y cambia).
+pub async fn tool(
+    st: &AppState,
+    caller: &crate::mcp_api::Caller,
+    args: Value,
+) -> Result<Value, crate::mcp_api::Fail> {
+    use crate::mcp_api::{args_of, fail};
+    let a: WaitArgs = args_of(args)?;
+    if !caller.local {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "wait_quota solo vale para la sesión que la llama",
+        ));
+    }
+    let s = crate::mcp_api::session_here(st, &caller.id).await?;
+    if crate::accounts::disabled() {
+        return Err(fail(StatusCode::CONFLICT, NOT_HERE_OFF));
+    }
+    let default = s
+        .claude
+        .as_ref()
+        .is_some_and(|l| crate::server::default_account(l, &st.paths.home));
+    if !default {
+        return Err(fail(StatusCode::CONFLICT, NOT_HERE_OTHER));
+    }
+    let q = st.accounts.quota().await;
+    let w = Wait::new(&s.id, a.note.as_deref(), crate::oauth::now_ms(), q.as_ref());
+    st.quota_waits.put(w);
+    Ok(json!({ "status": "waiting", "note": crate::i18n::tr(WAITING) }))
+}
+
+const WAITING: &str = "apuntada: nido te despertará una vez, con un mensaje suyo (o escribiendo \
+                       «continúa»), cuando la cuenta de Claude de este equipo vuelva a tener uso; \
+                       ya puedes pararte";
+const NOT_HERE_OFF: &str = "no aplica: las cuentas de Claude están desactivadas en este nido \
+                            (NIDO_ACCOUNTS=off)";
+const NOT_HERE_OTHER: &str = "no aplica: esta sesión no usa la cuenta de Claude por defecto de \
+                              este equipo, que es la que nido mide y cambia";
 
 #[cfg(test)]
 mod tests {

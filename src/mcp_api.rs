@@ -1219,6 +1219,7 @@ async fn run_tool(st: &AppState, me: &Machine, caller: &Caller, tool: &str, args
         "subscribe" | "unsubscribe" | "subscriptions" => {
             crate::subscriptions::tool(st, me, caller, tool, args).await
         }
+        "wait_quota" => crate::quota_wait::tool(st, caller, args).await,
         "read" => tool_read(st, me, caller, args).await,
         "open" => tool_open(st, me, caller, args).await,
         "answer" => tool_answer(st, me, caller, args).await,
