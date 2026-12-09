@@ -1383,7 +1383,7 @@ mod tests {
             cfg.argv
         );
         // Lo de nido, igual que en las demás.
-        let rules = claude::secrets_rules(&p.state.join("secrets"));
+        let rules = guard_rules(&p);
         let launched = claude::with_secrets_guard(&claude::with_nido_mcp(&s.argv, true), &rules);
         assert!(cfg.argv.ends_with(&launched), "{:?}", cfg.argv);
         assert!(cfg.channel);
