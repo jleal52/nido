@@ -8424,6 +8424,33 @@ mod classifier_tests {
         }
     }
 
+    /// Con el `parse` de las preguntas de la versión nueva (cabecera `Ask · …`, pestañas bajo la
+    /// raya): ninguna pantalla de pregunta o permiso de `tests/pantallas` es el aviso del
+    /// clasificador ni la pregunta de la cuenta, y a las que son una pregunta les pueden ir las
+    /// teclas de una privilegiada; la pregunta de la cuenta sigue sin ser una pregunta.
+    #[test]
+    fn the_new_questions_are_not_what_nido_answers() {
+        let dir = format!("{}/tests/pantallas", env!("CARGO_MANIFEST_DIR"));
+        let mut questions = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let s = std::fs::read_to_string(&path).unwrap();
+            assert!(!classifier_notice(&s), "{path:?}");
+            assert_eq!(other_account(&s), None, "{path:?}");
+            if parse(&s).is_some() && !trust_anywhere(&s) && channels_warning(&s).is_none() {
+                questions += 1;
+                assert_eq!(ready_for_keys(&s, false, &mut false), Ok(()), "{path:?}");
+            }
+        }
+        assert!(questions >= 20, "{questions}");
+        for s in [
+            super::fake::account_screen(false, 0, 80),
+            super::fake::account_screen(true, 1, 60),
+        ] {
+            assert!(parse(&s).is_none(), "{s}");
+        }
+    }
+
     /// Una sesión de mentira que enseña el aviso `left` veces: cada Enter quita uno.
     async fn notice_session(
         left: usize,
