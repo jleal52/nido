@@ -601,6 +601,145 @@ where
     crate::prompt::send_message(scr, &format!("/model {id}")).await
 }
 
+/// Lo que contesta este nido a otro equipo del grupo que le cuenta su versión de la clave
+/// ([`SYNC_METHOD`], ver [`Utebo::answer`]). Lo que no se entiende, 400, sin repetirlo (podría
+/// llevar la clave).
+pub async fn peer_answer(
+    st: &crate::server::AppState,
+    params: serde_json::Value,
+) -> crate::e2e::PeerResult {
+    let msg: KeyMsg = serde_json::from_value(params)
+        .map_err(|_| (400, "petición no válida de la clave de utebo/ia".to_owned()))?;
+    let utebo = st.utebo.clone();
+    let reply = tokio::task::spawn_blocking(move || utebo.answer(msg))
+        .await
+        .map_err(|e| (500, e.to_string()))?;
+    serde_json::to_value(reply).map_err(|e| (500, e.to_string()))
+}
+
+/// Se pone de acuerdo sobre la clave con cada equipo del grupo, por el canal entre nidos. Con
+/// uno que no contesta o no lo conoce (un nido de antes), nada: se dice una vez y ya se repetirá.
+pub async fn sync(st: &crate::server::AppState) {
+    for m in st.group.others() {
+        let r = st
+            .utebo
+            .sync_with(|msg| {
+                let m = &m;
+                async move {
+                    let params = serde_json::to_value(&msg).map_err(|e| e.to_string())?;
+                    let reply = st
+                        .peer_member(m, SYNC_METHOD, params)
+                        .await
+                        .map_err(|(_, e)| e)?;
+                    serde_json::from_value::<KeyMsg>(reply)
+                        .map_err(|_| "contestó algo que no se entiende".to_owned())
+                }
+            })
+            .await;
+        if let Err(e) = r {
+            sync_failed(&m, &e);
+        }
+    }
+}
+
+/// Que no se pudo con `m`: una vez por equipo y error en cada arranque.
+fn sync_failed(m: &crate::group::Member, e: &str) {
+    static SAID: std::sync::LazyLock<Mutex<std::collections::HashSet<(String, String)>>> =
+        std::sync::LazyLock::new(Default::default);
+    if SAID
+        .lock()
+        .expect("utebo")
+        .insert((m.id.clone(), e.to_owned()))
+    {
+        eprintln!(
+            "nido: no se pudo repartir la clave de utebo/ia con {}: {e}",
+            crate::mcp_api::Machine::name_of(m)
+        );
+    }
+}
+
+/// Lo más que se espera, al azar, al conectar con el hub o al cambiar el grupo: todos se enteran
+/// a la vez y, sin esperar, se hablarían todos con todos en el mismo momento.
+const SYNC_JITTER_MS: u64 = 5_000;
+
+fn jitter() -> Duration {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_err() {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from_le_bytes(b) % (SYNC_JITTER_MS + 1))
+}
+
+/// La clave de utebo/ia en todos los equipos del grupo: al arrancar, importa la del script
+/// `claude-ia` (una vez; no en un nido de pruebas, con `NIDO_HOME`), y se pone de acuerdo con los
+/// demás con cada cambio de aquí (enseguida), al conectar con el hub y cuando entra o sale un
+/// equipo del grupo (tras una espera al azar) y cada 5 min.
+pub fn spawn(st: Arc<crate::server::AppState>) {
+    tokio::spawn(async move {
+        if std::env::var_os("NIDO_HOME").is_none() {
+            let file = st
+                .paths
+                .home
+                .join(".config")
+                .join("claude-ia")
+                .join("clave");
+            let utebo = st.utebo.clone();
+            if let Ok(true) = tokio::task::spawn_blocking(move || utebo.import_legacy(&file)).await
+            {
+                eprintln!("nido: importada la clave de utebo/ia del script claude-ia");
+            }
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut changes = st.utebo.subscribe();
+        let mut status = st.hub.status.subscribe();
+        let mut revision = st.group.subscribe();
+        let ids = |st: &crate::server::AppState| -> Vec<String> {
+            st.group.others().into_iter().map(|m| m.id).collect()
+        };
+        let mut members = ids(&st);
+        let mut connected = st.hub.status.borrow().connected;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                r = changes.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    // Por si vienen varios juntos.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    changes.borrow_and_update();
+                }
+                r = status.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    let was = std::mem::replace(&mut connected, status.borrow_and_update().connected);
+                    if was || !connected {
+                        continue;
+                    }
+                    tokio::time::sleep(jitter()).await;
+                }
+                r = revision.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    revision.borrow_and_update();
+                    let now = ids(&st);
+                    if now == members {
+                        continue;
+                    }
+                    members = now;
+                    tokio::time::sleep(jitter()).await;
+                }
+            }
+            if st.hub.status.borrow().connected && !st.group.others().is_empty() {
+                sync(&st).await;
+            }
+        }
+    });
+}
+
 /// La clave guardada en estos secretos, si la hay.
 fn read_key(secrets: &crate::secrets::Store) -> Option<String> {
     let path = secrets.remembered(KEY_SECRET, crate::registry::now_ms())?;

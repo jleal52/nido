@@ -303,3 +303,142 @@ async fn utebo_sessions_are_created_and_change_model() {
     assert!(!reg.contains(KEY));
     assert!(reg.contains("\"provider\""));
 }
+
+/// Un nido sin API (para hablar con otros por el canal entre nidos de prueba).
+fn plain(root: &Path, name: &str) -> Arc<AppState> {
+    let dir = root.join(name);
+    let paths = Paths {
+        runtime: dir.join("run"),
+        data: dir.join("data"),
+        state: dir.join("state"),
+        config: dir.join("config"),
+        home: dir.join("home"),
+        server: None,
+    };
+    AppState::new(paths, Launcher::Detached, None, true).unwrap()
+}
+
+fn member(id: &str, name: &str) -> nido::group::Member {
+    nido::group::Member {
+        id: id.into(),
+        key: format!("{id}-clave"),
+        name: name.into(),
+        at: 1,
+        removed: false,
+    }
+}
+
+/// `st` (que es `me` para los demás) llega a cada uno de `peers` (su id en el hub y su nido)
+/// directamente, como si fuera por el hub. Los que no están, no contestan.
+fn connect(st: &Arc<AppState>, me: nido::group::Member, peers: Vec<(&str, Arc<AppState>)>) {
+    let peers: Vec<(String, Arc<AppState>)> = peers
+        .into_iter()
+        .map(|(id, s)| (id.to_owned(), s))
+        .collect();
+    for (id, _) in &peers {
+        st.group.add_member(id, &format!("{id}-clave"), id);
+    }
+    assert!(st.set_peer_link(Box::new(move |m, method, params| {
+        let to = peers
+            .iter()
+            .find(|(id, _)| *id == m.id)
+            .map(|(_, s)| s.clone());
+        let me = me.clone();
+        Box::pin(async move {
+            match to {
+                Some(to) => nido::mcp_api::peer_call(&to, &me, &method, params).await,
+                None => Err((502, "no contesta".to_owned())),
+            }
+        })
+    })));
+}
+
+async fn until(what: impl Fn() -> bool) -> bool {
+    for _ in 0..100 {
+        if what() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    what()
+}
+
+/// La clave se reparte a los demás equipos del grupo por el canal entre nidos: al guardarla o
+/// quitarla en uno, enseguida; uno que se une después la recibe al ponerse de acuerdo. Un nido de
+/// antes, que no lo conoce, no rompe nada.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_reaches_the_other_machines() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(60));
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, d) = (
+        plain(tmp.path(), "a"),
+        plain(tmp.path(), "b"),
+        plain(tmp.path(), "c"),
+        plain(tmp.path(), "d"),
+    );
+    connect(
+        &a,
+        member("a-id", "A"),
+        vec![("b-id", b.clone()), ("c-id", c.clone())],
+    );
+    connect(&b, member("b-id", "B"), vec![("a-id", a.clone())]);
+    connect(&c, member("c-id", "C"), vec![("a-id", a.clone())]);
+    // A la tiene: a B y a C les llega.
+    a.utebo.set_key(KEY, a.utebo.next_at()).unwrap();
+    nido::utebo::sync(&a).await;
+    assert_eq!(b.utebo.key().as_deref(), Some(KEY));
+    assert_eq!(c.utebo.key().as_deref(), Some(KEY));
+
+    // Con el reparto en marcha (y el hub conectado): quitarla en A la quita enseguida en todos.
+    a.hub.status.send_modify(|s| s.connected = true);
+    nido::utebo::spawn(a.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.utebo.delete_key(a.utebo.next_at()).unwrap();
+    assert!(until(|| !b.utebo.has_key() && !c.utebo.has_key()).await);
+    // Y cambiarla en A, igual.
+    a.utebo
+        .set_key("sk-utebo-nueva", a.utebo.next_at())
+        .unwrap();
+    assert!(until(|| b.utebo.key().as_deref() == Some("sk-utebo-nueva")).await);
+    assert!(until(|| c.utebo.key().as_deref() == Some("sk-utebo-nueva")).await);
+
+    // Uno que se une después: la pide al ponerse de acuerdo con los demás.
+    connect(
+        &d,
+        member("d-id", "D"),
+        vec![("a-id", a.clone()), ("viejo-id", plain(tmp.path(), "v"))],
+    );
+    nido::utebo::sync(&d).await;
+    assert_eq!(d.utebo.key().as_deref(), Some("sk-utebo-nueva"));
+    // La clave no quedó en ningún fichero que no sea el suyo de secretos.
+    for st in [&a, &b, &c, &d] {
+        let reg = std::fs::read_to_string(st.paths.state.join("utebo.json")).unwrap();
+        assert!(!reg.contains("sk-utebo"), "{reg}");
+    }
+
+    // Un nido de antes (no conoce el método): no se copia nada y aquí no cambia nada.
+    let e = plain(tmp.path(), "e");
+    e.group.add_member("viejo-id", "viejo-clave", "Viejo");
+    assert!(e.set_peer_link(Box::new(|_, method, _| {
+        Box::pin(async move {
+            Err((
+                400,
+                format!("«{method}» no se puede pedir desde otro equipo"),
+            ))
+        })
+    })));
+    e.utebo.set_key(KEY, 5).unwrap();
+    nido::utebo::sync(&e).await;
+    assert_eq!(e.utebo.key().as_deref(), Some(KEY));
+    // Lo que no se entiende, 400 (sin repetirlo).
+    let bad = nido::mcp_api::peer_call(
+        &a,
+        &member("b-id", "B"),
+        nido::utebo::SYNC_METHOD,
+        json!({"at": "sk-utebo-x"}),
+    )
+    .await;
+    let (code, msg) = bad.unwrap_err();
+    assert_eq!(code, 400);
+    assert!(!msg.contains("sk-utebo"), "{msg}");
+}

@@ -1246,6 +1246,10 @@ pub async fn peer_call(
     if method == crate::voice_memory::SYNC_METHOD {
         return voice_memory_sync(st, params).await;
     }
+    // La clave de utebo/ia, también (va cifrada de punta a punta por este canal).
+    if method == crate::utebo::SYNC_METHOD {
+        return crate::utebo::peer_answer(st, params).await;
+    }
     if !PEER_TOOLS.contains(&method) {
         return Err(code(bad_request(format!(
             "«{method}» no se puede pedir desde otro equipo"

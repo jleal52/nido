@@ -3160,6 +3160,7 @@ fn spawn_cleanup(state: Arc<AppState>) {
 pub fn spawn_scanner(state: Arc<AppState>) {
     spawn_group(state.clone());
     spawn_voice_memory(state.clone());
+    crate::utebo::spawn(state.clone());
     spawn_background(state.clone());
     spawn_startup_watch(state.clone());
     spawn_delivery_watch(state.clone());
