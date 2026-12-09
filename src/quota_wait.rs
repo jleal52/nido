@@ -669,11 +669,8 @@ pub async fn tool(
     if crate::accounts::disabled() {
         return Err(fail(StatusCode::CONFLICT, NOT_HERE_OFF));
     }
-    let default = s
-        .claude
-        .as_ref()
-        .is_some_and(|l| crate::server::default_account(l, &st.paths.home));
-    if !default {
+    // Las de utebo/ia no son de ninguna cuenta de Claude (ver `server::claude_account`).
+    if crate::server::claude_account(&s, &st.paths.home).is_none() {
         return Err(fail(StatusCode::CONFLICT, NOT_HERE_OTHER));
     }
     let q = st.accounts.quota().await;

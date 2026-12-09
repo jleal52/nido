@@ -1739,7 +1739,7 @@ async fn list(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Resu
     if !caller.local {
         return Ok(json!({ "subscriptions": local_list(st, me, caller).await }));
     }
-    let who = json!({ "caller": { "id": caller.id, "name": caller.name } });
+    let who = json!({ "caller": caller.forwarded() });
     let (mut all, remote) = tokio::join!(
         local_list(st, me, caller),
         ask_others(st, me, "subscriptions", who)

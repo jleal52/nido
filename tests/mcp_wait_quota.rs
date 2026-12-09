@@ -398,7 +398,7 @@ async fn wait_quota_wakes_a_session_once() {
     assert_eq!(code, 200);
     assert_eq!(st.quota_waits.get(&otra).unwrap().note, None);
     let home_claude = tmp.path().join("home").join(".claude");
-    let (perfil, cuenta, propia) = {
+    let (perfil, cuenta, propia, ia) = {
         let mut reg = st.registry.lock().await;
         let perfil = reg.add(session(
             "perfil",
@@ -411,12 +411,23 @@ async fn wait_quota_wakes_a_session_once() {
             tmp.path(),
             claude("c5", Some(&home_claude), None),
         ));
-        (perfil.unwrap().id, cuenta.unwrap().id, propia.unwrap().id)
+        // Una de utebo/ia, por su marca (aunque su perfil fuera el de siempre).
+        let mut utebo = session("ia", tmp.path(), claude("c6", None, None));
+        utebo.provider = Some(nido::utebo::Provider::Utebo {
+            model: "glm".into(),
+        });
+        let ia = reg.add(utebo);
+        (
+            perfil.unwrap().id,
+            cuenta.unwrap().id,
+            propia.unwrap().id,
+            ia.unwrap().id,
+        )
     };
     let (code, _) = tool(addr, &propia, "wait_quota", json!({})).await;
     assert_eq!(code, 200, "el perfil de ~/.claude es el de por defecto");
-    // Lo que no vale: otra configuración de Claude, argumentos de más, sin sesión.
-    for id in [&perfil, &cuenta] {
+    // Lo que no vale: otra configuración de Claude o utebo/ia, argumentos de más, sin sesión.
+    for id in [&perfil, &cuenta, &ia] {
         let (code, v) = tool(addr, id, "wait_quota", json!({})).await;
         assert_eq!(code, 409, "{v}");
         assert_eq!(

@@ -3274,6 +3274,8 @@ async fn resume_other_account(
     match prompt::resume_after_other_account(&mut scr).await {
         Ok(r) => {
             if r.resumed {
+                // Ya retomada: si esperaba cupo (`wait_quota`), no se la despierta otra vez.
+                st.quota_waits.forget(&id);
                 eprintln!(
                     "nido: «{name}»: se paró a medias porque la conversación era de otra cuenta; \
                      se le ha dicho que siga"
