@@ -401,18 +401,30 @@ impl Inbox {
 
     /// Encola `msg` para la sesión `to` y despierta a quien esté recogiendo. Los mensajes de las
     /// sesiones, hasta [`MAX_QUEUED`]; los avisos de nido, aparte, hasta [`MAX_NOTICES`] (sin
-    /// quitar sitio a los mensajes): con más, fuera el más viejo que aún no se ha dado.
+    /// quitar sitio a los mensajes): con más, fuera el aviso de una suscripción más viejo que aún
+    /// no se ha dado. El que despierta a una sesión que esperaba cupo (`wait_quota`) no se tira
+    /// nunca, y entra aunque no quede ninguno que tirar.
     pub fn push(&self, to: &str, msg: Msg) -> Result<(), Full> {
         {
             let mut queues = self.queues.lock().expect("bandeja");
             let q = queues.entry(to.to_owned()).or_default();
-            if msg.notice.is_some() {
-                if q.iter().filter(|m| m.msg.notice.is_some()).count() >= MAX_NOTICES {
-                    let oldest = q
-                        .iter()
-                        .position(|m| m.msg.notice.is_some() && m.out.is_none())
-                        .ok_or(Full)?;
-                    q.remove(oldest);
+            if let Some(n) = &msg.notice {
+                let wake = |e: &str| e == crate::quota_wait::EVENT;
+                let notices = q.iter().filter_map(|m| m.msg.notice.as_ref());
+                if notices.count() >= MAX_NOTICES {
+                    let oldest = q.iter().position(|m| {
+                        m.out.is_none() && m.msg.notice.as_ref().is_some_and(|n| !wake(&n.event))
+                    });
+                    match oldest {
+                        Some(i) => {
+                            q.remove(i);
+                        }
+                        // Solo quedan esperas de cupo (o avisos ya dados): una espera entra igual.
+                        None if wake(&n.event)
+                            || q.iter()
+                                .all(|m| m.msg.notice.as_ref().is_none_or(|n| wake(&n.event))) => {}
+                        None => return Err(Full),
+                    }
                 }
             } else if q.iter().filter(|m| m.msg.notice.is_none()).count() >= MAX_QUEUED {
                 return Err(Full);
@@ -1303,6 +1315,47 @@ mod tests {
         assert_eq!(kept.len(), MAX_NOTICES);
         assert_eq!(&kept[..2], ["n5", "n7"]);
         assert_eq!(kept.last().map(String::as_str), Some("nuevo"));
+    }
+
+    #[test]
+    fn the_quota_wake_up_is_never_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        let notice = |id: &str, event: &str| Msg {
+            from: "nido".into(),
+            from_id: "nido".into(),
+            notice: Some(Notice {
+                event: event.into(),
+                session: "s".into(),
+                session_name: "obra".into(),
+                time: String::new(),
+            }),
+            ..msg(id, "aviso")
+        };
+        let wake = crate::quota_wait::EVENT;
+        inbox.push("hija", notice("cupo", wake)).unwrap();
+        for i in 0..MAX_NOTICES + 3 {
+            inbox
+                .push("hija", notice(&format!("n{i}"), "turn_done"))
+                .unwrap();
+        }
+        let ids: Vec<String> = inbox.pending("hija").into_iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), MAX_NOTICES);
+        assert_eq!(
+            ids[0], "cupo",
+            "se tiran los de las suscripciones, no el de cupo"
+        );
+        assert_eq!(ids[1], "n4");
+        // Con solo esperas de cupo, otra entra igual (y también un aviso más).
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        for i in 0..MAX_NOTICES {
+            inbox.push("hija", notice(&format!("c{i}"), wake)).unwrap();
+        }
+        inbox.push("hija", notice("otra", wake)).unwrap();
+        inbox.push("hija", notice("aviso", "started")).unwrap();
+        assert_eq!(inbox.pending("hija").len(), MAX_NOTICES + 2);
+        assert_eq!(inbox.pending("hija")[0].id, "c0");
     }
 
     #[test]
