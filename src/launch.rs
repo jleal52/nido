@@ -1043,6 +1043,7 @@ mod tests {
                 account: None,
                 inside_shell,
             }),
+            provider: None,
         }
     }
 

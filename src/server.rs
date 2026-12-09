@@ -4096,6 +4096,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
         seen: 0,
         opened_by: None,
         alerts: vec![],
+        provider: None,
     };
     let created = match st.registry.lock().await.add(session) {
         Ok(s) => s,
@@ -8060,6 +8061,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let claude = Arc::new(std::sync::Mutex::new(prompt::fake::Claude::default()));
@@ -8941,6 +8943,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let own = st.secrets.save_session(&id, "tok", b"v").unwrap();
@@ -9263,6 +9266,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         }
     }
 
@@ -9882,6 +9886,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         st.scan().await;

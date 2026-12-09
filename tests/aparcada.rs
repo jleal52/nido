@@ -167,6 +167,7 @@ fn session(
         seen: 0,
         opened_by: None,
         alerts: vec![],
+        provider: None,
     }
 }
 

@@ -54,6 +54,10 @@ pub struct Session {
     /// Alertas que mandó (las 10 últimas). Sin leer: `at` > `seen`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<AlertRec>,
+    /// Una sesión de Claude con utebo/ia (y su modelo); `None`: con la cuenta de Claude. No
+    /// cambia: su conversación vive en otra configuración (`~/.claude-ia`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::utebo::Provider>,
 }
 
 /// Una nota que mandó la sesión al usuario: una alerta (`alert`) o, con `kind`, un envío o un
@@ -404,6 +408,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         }
     }
 
@@ -447,6 +452,34 @@ mod tests {
         // Sin hora no se escribe, y las de antes (sin el campo) se leen con 0.
         let json = serde_json::to_string(&session("x")).unwrap();
         assert!(!json.contains("stopped"), "{json}");
+    }
+
+    /// Una sesión de utebo/ia lleva su marca (`{kind: "utebo", model}`); las de antes, sin el
+    /// campo, son de Claude.
+    #[test]
+    fn utebo_sessions_are_marked_and_old_ones_are_claude() {
+        use crate::utebo::Provider;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut r = Registry::load(&path).unwrap();
+        let mut s = session("ia");
+        s.provider = Some(Provider::Utebo {
+            model: "glm".into(),
+        });
+        let s = r.add(s).unwrap();
+        let back = Registry::load(&path).unwrap();
+        assert_eq!(back.get(&s.id).unwrap(), &s);
+        let json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            json["provider"],
+            serde_json::json!({"kind": "utebo", "model": "glm"})
+        );
+        // Sin marca no se escribe, y la de antes se lee sin ella.
+        let mut old = serde_json::to_value(session("vieja")).unwrap();
+        assert!(old.get("provider").is_none(), "{old}");
+        old.as_object_mut().unwrap().remove("provider");
+        let old: Session = serde_json::from_value(old).unwrap();
+        assert_eq!(old.provider, None);
     }
 
     #[test]
