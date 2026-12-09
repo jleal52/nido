@@ -993,9 +993,9 @@ const ALLOWED_OPTS: [&str; 2] = ["--allowedTools", "--allowed-tools"];
 /// `close`, `rename`, `start`, `stop`): pasan por el permiso de Claude como cualquier otra (en
 /// modo auto, lo decide su clasificador). Una sesión engañada (un mensaje con instrucciones
 /// metidas) no puede borrar el tablero, ni abrir, renombrar, parar o arrancar sesiones ni aprobar
-/// sus preguntas, sin que nadie lo vea. Las de las suscripciones (`subscribe`, `unsubscribe` y `subscriptions`),
-/// como `send`: solo piden que nido le avise de lo que les pase a otras; y `wait_quota`, que solo
-/// pide que se despierte a la propia sesión cuando vuelva a haber uso.
+/// sus preguntas, sin que nadie lo vea. Las de las suscripciones (`subscribe`, `unsubscribe` y
+/// `subscriptions`), como `send`: solo piden que nido le avise de lo que les pase a otras; y
+/// `wait_quota`, que solo pide que se despierte a la propia sesión cuando vuelva a haber uso.
 pub const NIDO_TOOLS: [&str; 20] = [
     "mcp__nido__sessions",
     "mcp__nido__read",

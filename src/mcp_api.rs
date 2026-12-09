@@ -461,8 +461,9 @@ fn privileged_only(caller: &Caller, act: Act) -> Result<(), Fail> {
 
 /// ¿Puede `caller` renombrar la sesión de aquí `target`? A sí misma, siempre (también una
 /// privilegiada); a otra, con las reglas de `may_act`: sobre una privilegiada, nadie (ni quien la
-/// abrió); las que abrió con `open`, sí; y una privilegiada, cualquiera. Una de otro equipo con
-/// el mismo id no es ella.
+/// abrió); las que abrió con `open`, sí; y una privilegiada, cualquiera que no lo sea. Una de otro
+/// equipo con el mismo id no es ella. Aquí no se mira si `target` es de Claude: eso lo decide
+/// quien la busca (`tool_rename`, con `session_here`: solo las de Claude, salvo la propia).
 pub fn may_rename(me: &Machine, caller: &Caller, target: &Session) -> Result<(), Fail> {
     if caller.local && caller.id == target.id {
         return Ok(());
@@ -514,9 +515,10 @@ pub fn answer_summary(option: Option<&str>, text: Option<&str>) -> String {
 }
 
 /// La línea del registro de nido (en el equipo de la sesión sobre la que se actúa) de un
-/// `answer`, `screen`, `type` o `keys` de otra sesión: quién (nombre, equipo y dirección), sobre
-/// qué sesión y qué (`what`: la opción, el tamaño del texto o las teclas; nunca el texto). Si se
-/// negó o falló, por qué (también los «no» de `may_act` y de la pregunta de la carpeta).
+/// `answer`, `screen`, `type`, `keys` o `rename` de otra sesión: quién (nombre, equipo y
+/// dirección), sobre qué sesión y qué (`what`: la opción, el tamaño del texto, las teclas o el
+/// nombre nuevo; nunca el texto). Si se negó o falló, por qué (también los «no» de `may_act`, de
+/// `may_rename` y de la pregunta de la carpeta). Un `rename` de una sesión a sí misma no se apunta.
 pub fn act_line(caller: &Caller, target: &Session, what: &str, failed: Option<&str>) -> String {
     let mut line = format!(
         "nido: «{}» de {} ({}) {what} en «{}» ({})",
@@ -4545,12 +4547,10 @@ mod tests {
                 "solo puedes renombrarte a ti misma o a las sesiones que abriste".into()
             )
         );
-        // La privilegiada, cualquiera que no lo sea (también una sin Claude).
+        // La privilegiada, cualquiera que no lo sea. (Que sea de Claude no lo mira `may_rename`:
+        // `tool_rename` solo encuentra las de Claude, salvo la propia; ver `the_rename_tool`.)
         assert!(may_rename(&m, &director, &child).is_ok());
         assert!(may_rename(&m, &director, &other).is_ok());
-        let mut shell = other.clone();
-        shell.claude = None;
-        assert!(may_rename(&m, &director, &shell).is_ok());
         // Sobre una privilegiada, nadie más: ni otra privilegiada ni quien la abrió.
         assert_eq!(
             err(may_rename(&m, &director, &peer)),
@@ -4605,7 +4605,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (st, mother_s) = with_plan_session(tmp.path()).await;
         let me = Machine::of(&st);
-        let (child, other, director_s) = {
+        let (child, other, director_s, shell) = {
             let mut reg = st.registry.lock().await;
             let child = reg
                 .add(target(
@@ -4616,7 +4616,10 @@ mod tests {
                 .unwrap();
             let other = reg.add(target("otra", None, false)).unwrap();
             let director = reg.add(target("directora", None, true)).unwrap();
-            (child, other, director)
+            let mut shell = target("shell", None, false);
+            shell.claude = None;
+            let shell = reg.add(shell).unwrap();
+            (child, other, director, shell)
         };
         let mother = Caller::local(&me, &mother_s.id, &mother_s.name);
         let director = Caller {
@@ -4679,6 +4682,16 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.0, StatusCode::FORBIDDEN);
+        // Una sesión sin Claude no se encuentra, ni para la privilegiada (como en las demás
+        // herramientas): 404, y no cambia.
+        let e = rename(&director, json!({"session": shell.id, "name": "shell2"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (StatusCode::NOT_FOUND, "no existe esa sesión")
+        );
+        assert_eq!(name_of(shell.id.clone()).await, "shell");
         // El nombre: repetido, reservado o no válido, no (con el error del registro).
         let e = rename(&mother, json!({"name": "otra2"})).await.unwrap_err();
         assert_eq!(
