@@ -34,6 +34,7 @@ pub mod registry;
 pub mod search;
 pub mod secrets;
 pub mod server;
+pub mod subscriptions;
 pub mod sys;
 pub mod transcript;
 pub mod upload;
