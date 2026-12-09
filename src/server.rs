@@ -2946,10 +2946,53 @@ async fn report_limit(accounts: Arc<accounts::Accounts>, home: PathBuf, links: V
 /// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
 /// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
 /// el límite de uso (ver `Accounts::limit_seen`).
+/// Lo que se dice en el registro al seguir con la cuenta activa en una conversación de otra.
+fn other_account_said(name: &str) -> String {
+    format!("nido: «{name}»: la conversación era de otra cuenta; sigue con la activa")
+}
+
+/// Contesta en la sesión `id` la pregunta de Claude de qué hacer con una conversación de otra
+/// cuenta (ver `prompt::accept_other_account`). Un fallo se dice una vez (`failed`), hasta que
+/// la pregunta se vaya.
+async fn accept_other_account(
+    st: Arc<AppState>,
+    id: String,
+    name: String,
+    failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+) {
+    let hello = Hello {
+        role: Role::Viewer,
+        cols: 80,
+        rows: 24,
+    };
+    let Ok(stream) = holder_connect(&st, &id, hello).await else {
+        return;
+    };
+    let (rd, wr) = crate::ipc::split(stream);
+    let mut scr = prompt::Screen::new(rd, wr);
+    let _one = st.turn(&id).await;
+    match prompt::accept_other_account(&mut scr).await {
+        Ok(true) => {
+            failed.lock().expect("otra cuenta").remove(&id);
+            eprintln!("{}", other_account_said(&name));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            if failed.lock().expect("otra cuenta").insert(id) {
+                eprintln!("nido: «{name}»: {e}");
+            }
+        }
+    }
+}
+
 fn spawn_background(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Las que preguntan de qué cuenta es la conversación y no se han podido contestar (para
+        // decirlo una vez).
+        let account_failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Default::default();
         // Las que tenían el aviso del límite en pantalla la vez anterior (`None` la primera: lo
         // que ya estaba al arrancar nido no es nuevo).
         let mut limited: Option<std::collections::HashSet<String>> = None;
@@ -2983,6 +3026,21 @@ fn spawn_background(state: Arc<AppState>) {
                     seen.insert(s.id.clone(), background_json(&bg));
                 }
                 unread.remove(&s.id);
+                // Tras un cambio de cuenta, Claude pregunta de quién es la conversación y deja la
+                // sesión parada: se sigue con la activa (con o sin cambio automático).
+                match prompt::other_account(&text) {
+                    Some(_) => {
+                        tokio::spawn(accept_other_account(
+                            state.clone(),
+                            s.id.clone(),
+                            s.name.clone(),
+                            account_failed.clone(),
+                        ));
+                    }
+                    None => {
+                        account_failed.lock().expect("otra cuenta").remove(&s.id);
+                    }
+                }
                 if s.claude.as_ref().is_some_and(|c| c.account.is_none())
                     && prompt::limit_on_screen(&text)
                 {
@@ -3944,8 +4002,14 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
         let mut scr = prompt::Screen::new(rd, wr);
         let _one = st.turn(&s.id).await;
         match prompt::resume_after_limit(&mut scr, stopped).await {
-            Ok(true) => resumed.push(s.name.clone()),
-            Ok(false) => {}
+            Ok(r) => {
+                if r.other_account {
+                    eprintln!("{}", other_account_said(&s.name));
+                }
+                if r.resumed {
+                    resumed.push(s.name.clone());
+                }
+            }
             Err(e) => eprintln!("nido: {} no se pudo retomar tras el límite: {e}", s.name),
         }
     }
@@ -5921,7 +5985,12 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                     let text = String::from_utf8_lossy(&b).into_owned();
                     if last_screen.as_deref() != Some(text.as_str()) {
                         // El menú que haya (preguntas, permisos…), para contestarlo con botones.
-                        let mut menu = prompt::parse(&text);
+                        // La pregunta de qué cuenta usar no es para contestarla a mano: la
+                        // contesta nido (ver `accept_other_account`).
+                        let mut menu = prompt::parse(&text).filter(|_| {
+                            !prompt::other_account(&text)
+                                .is_some_and(|o| o != prompt::OtherAccount::Unknown)
+                        });
                         if last_ask.is_none()
                             && !ask_looked
                             && menu.as_ref().is_some_and(|m| m.kind == prompt::Kind::Question)
