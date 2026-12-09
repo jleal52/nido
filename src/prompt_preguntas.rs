@@ -449,6 +449,8 @@ struct Ask {
     keys: Vec<Vec<u8>>,
     /// Un Claude que no atiende Ctrl+U.
     deaf_ctrl_u: bool,
+    /// Líneas de más entre la cabecera de una suelta y su pregunta (para dejarla lejos).
+    filler: usize,
 }
 
 const HEAD: &str = "\
@@ -517,6 +519,7 @@ impl Ask {
             cancelled: None,
             keys: Vec::new(),
             deaf_ctrl_u: false,
+            filler: 0,
         }
     }
 
@@ -560,6 +563,7 @@ impl Ask {
                 "  \x1b[1mAsk\x1b[0m\x1b[38;5;246m · \x1b[39m{}",
                 self.qs[0].header
             ));
+            out.extend((0..self.filler).map(|i| format!("  (texto de antes {i})")));
         }
         let mut tabs = "  \x1b[1mAsk\x1b[0m".to_owned();
         let names = self
@@ -1290,4 +1294,31 @@ fn shown_text_comparison() {
         "y también kiwi, si es de temporada"
     ));
     assert!(!shows_text("y también pera…", "y también kiwi"));
+}
+
+/// En una suelta de varias con la cabecera lejos (fuera de las líneas en que se busca), el campo
+/// de texto sigue siendo la fila de encima de «Submit», escriba lo que escriba: lo ya escrito
+/// («Kiwi») se vacía si no se pide texto.
+#[tokio::test(start_paused = true)]
+async fn alone_multi_with_the_header_far_away() {
+    let c = Arc::new(Mutex::new(Ask::alone(true)));
+    {
+        let mut c = c.lock().unwrap();
+        c.text[0] = "Kiwi".into();
+        c.checked[0][3] = true;
+        c.filler = 12;
+    }
+    let m = parse(&c.lock().unwrap().screen()).unwrap();
+    assert!(!m.arrows(), "la cabecera no se ve");
+    assert_eq!(m.kind, Kind::Question);
+    assert_eq!(m.title.as_deref(), Some(FRUTAS_ALONE));
+    assert_eq!(m.input(), Some(3));
+    assert_eq!(m.options[3].label, "Kiwi");
+    let mut scr = screen_of(&c);
+    let req = ask(FRUTAS_ALONE, &["Pera"], None);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    let c = c.lock().unwrap();
+    assert_eq!(c.submitted, alone_sent(&["Pera"]));
+    assert_eq!(c.text[0], "");
+    assert!(keys_of(&c).contains(&CTRL_U));
 }

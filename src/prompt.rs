@@ -685,17 +685,18 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
         let new = new_style || hint.as_deref().is_some_and(|h| h.contains("to switch"));
         let last_choice = match chat {
             Some(c) if c > 0 => Some(c - 1),
-            // En la versión de ahora (sin «Chat about this») el campo es el último: en las de
-            // varias, el de justo encima de «Next»/«Submit». Con lo escrito ya no dice «Type
-            // something» (y si es largo, sigue en la línea de debajo: su `detail`).
-            None if new && !options.iter().any(|o| o.input) => {
+            // Sin «Chat about this» (la versión de ahora) el campo es el último: en las de varias,
+            // el de justo encima de «Next»/«Submit», aunque no se vea la cabecera; en las de una,
+            // si se sabe que es la versión de ahora. Con lo escrito ya no dice «Type something»
+            // (y si es largo, sigue en la línea de debajo: su `detail`).
+            None if !options.iter().any(|o| o.input) => {
                 match rows.iter().position(|r| matches!(r, Row::Nav { .. })) {
-                    Some(nav) => match nav.checked_sub(1).map(|r| rows[r]) {
+                    Some(nav) if boxes => match nav.checked_sub(1).map(|r| rows[r]) {
                         Some(Row::Opt(i)) => Some(i),
                         _ => None,
                     },
-                    None if !boxes => options.len().checked_sub(1),
-                    None => None,
+                    None if new => options.len().checked_sub(1),
+                    _ => None,
                 }
             }
             _ => None,
