@@ -1148,7 +1148,7 @@ impl IntoResponse for Fail {
 }
 
 /// El error que contestó otro equipo, con su código si es de error (400 a 599); si no, 502.
-fn peer_fail((code, msg): (u16, String)) -> Fail {
+pub(crate) fn peer_fail((code, msg): (u16, String)) -> Fail {
     let code = StatusCode::from_u16(code)
         .ok()
         .filter(|c| c.is_client_error() || c.is_server_error())
@@ -1216,6 +1216,9 @@ async fn run_tool(st: &AppState, me: &Machine, caller: &Caller, tool: &str, args
     match tool {
         "sessions" => tool_sessions(st, me, caller, args).await,
         "send" => tool_send(st, me, caller, args).await,
+        "subscribe" | "unsubscribe" | "subscriptions" => {
+            crate::subscriptions::tool(st, me, caller, tool, args).await
+        }
         "read" => tool_read(st, me, caller, args).await,
         "open" => tool_open(st, me, caller, args).await,
         "answer" => tool_answer(st, me, caller, args).await,
@@ -1242,6 +1245,10 @@ pub async fn peer_call(
     mut params: Value,
 ) -> e2e::PeerResult {
     let code = |f: Fail| (f.0.as_u16(), f.1);
+    // Las suscripciones: sus herramientas y los avisos que vuelven a la suscrita.
+    if let Some(r) = crate::subscriptions::peer_call(st, member, method, &mut params).await {
+        return r.map_err(code);
+    }
     // La memoria de la voz se copia entre los equipos: no es una herramienta ni de una sesión.
     if method == crate::voice_memory::SYNC_METHOD {
         return voice_memory_sync(st, params).await;
@@ -1379,7 +1386,7 @@ pub async fn api_alerts(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 /// Lo que contesta otro equipo en `key` (una lista), o el error de que no se entiende.
-fn list_of<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Vec<T>, Fail> {
+pub(crate) fn list_of<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Vec<T>, Fail> {
     serde_json::from_value(v.get(key).cloned().unwrap_or(Value::Null)).map_err(|_| {
         fail(
             StatusCode::BAD_GATEWAY,
@@ -1389,12 +1396,12 @@ fn list_of<T: DeserializeOwned>(v: &Value, key: &str) -> Result<Vec<T>, Fail> {
 }
 
 /// Un equipo que no contestó: `{machine, machine_id, error}`.
-fn unreachable_entry(m: &Member, f: &Fail) -> Value {
+pub(crate) fn unreachable_entry(m: &Member, f: &Fail) -> Value {
     json!({ "machine": Machine::name_of(m), "machine_id": m.id, "error": i18n::tr(&f.1) })
 }
 
 /// Pide `method` a todos los demás equipos del grupo a la vez, `FAN_OUT` como mucho a cada uno.
-async fn ask_others<'m>(
+pub(crate) async fn ask_others<'m>(
     st: &AppState,
     me: &'m Machine,
     method: &str,
@@ -1419,7 +1426,7 @@ async fn ask_others<'m>(
 
 /// Pide `method` a otro equipo del grupo de parte de `caller` (una sesión de aquí) y devuelve lo
 /// que conteste, con la sesión que traiga escrita como se escribe aquí (`relabel`).
-async fn forward(
+pub(crate) async fn forward(
     st: &AppState,
     me: &Machine,
     caller: &Caller,
@@ -1438,7 +1445,7 @@ async fn forward(
 /// Una sesión de otro equipo (`v`, con `session`) como se ve desde aquí: su dirección con la
 /// etiqueta de ese equipo aquí (`Machine::label_of`), y el equipo por su nombre y su id en el
 /// grupo, no por lo que diga él.
-fn relabel(me: &Machine, m: &Member, mut v: Value) -> Value {
+pub(crate) fn relabel(me: &Machine, m: &Member, mut v: Value) -> Value {
     let Some(o) = v.as_object_mut() else {
         return v;
     };
@@ -1711,7 +1718,11 @@ pub(crate) fn args_of<T: DeserializeOwned>(args: Value) -> Result<T, Fail> {
 /// Dónde está la sesión `address` para quien llama. Para una de aquí, en este equipo o en otro
 /// del grupo; para una de otro equipo, solo en este: lo que pide otro equipo no se pasa a un
 /// tercero.
-fn place<'a>(me: &Machine, caller: &Caller, address: &'a str) -> Result<Where<'a>, Fail> {
+pub(crate) fn place<'a>(
+    me: &Machine,
+    caller: &Caller,
+    address: &'a str,
+) -> Result<Where<'a>, Fail> {
     if caller.local {
         return locate(me, address);
     }
@@ -1721,7 +1732,7 @@ fn place<'a>(me: &Machine, caller: &Caller, address: &'a str) -> Result<Where<'a
 }
 
 /// La sesión de Claude de aquí con ese id.
-async fn session_here(st: &AppState, id: &str) -> Result<Session, Fail> {
+pub(crate) async fn session_here(st: &AppState, id: &str) -> Result<Session, Fail> {
     st.registry
         .lock()
         .await
@@ -1735,7 +1746,7 @@ fn to_json<T: Serialize>(v: &T) -> Reply {
     serde_json::to_value(v).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-fn bad_request(msg: String) -> Fail {
+pub(crate) fn bad_request(msg: String) -> Fail {
     fail(StatusCode::BAD_REQUEST, msg)
 }
 

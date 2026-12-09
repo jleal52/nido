@@ -453,6 +453,30 @@ const TABLE: &[(&str, &str)] = &[
         "no puedes mandarte mensajes a ti misma",
         "you cannot send a message to yourself",
     ),
+    // Las suscripciones.
+    (
+        "evento desconocido «{}» (son: {})",
+        "unknown event “{0}” (they are: {1})",
+    ),
+    ("evento desconocido «{}»", "unknown event “{0}”"),
+    ("falta al menos un evento", "at least one event is needed"),
+    (
+        "no puedes suscribirte a ti misma",
+        "you cannot subscribe to yourself",
+    ),
+    (
+        "ya tienes {} suscripciones en ese equipo: da de baja alguna",
+        "you already have {0} subscriptions on that machine: end some of them",
+    ),
+    (
+        "da id o session, no los dos",
+        "give id or session, not both",
+    ),
+    ("falta id o session", "id or session is missing"),
+    (
+        "no tienes ninguna suscripción con ese id",
+        "you have no subscription with that id",
+    ),
     (
         "«{}» no se puede pedir desde otro equipo",
         "“{0}” cannot be requested from another machine",

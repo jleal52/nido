@@ -83,6 +83,8 @@ pub struct AppState {
     pub(crate) mcp_marks: crate::mcp_api::Marks,
     /// Si vive la sesión madre de otro equipo de una abierta con `open` (un rato).
     pub(crate) mcp_parents: crate::mcp_api::Parents,
+    /// Las suscripciones entre sesiones (ver `subscriptions`).
+    pub subscriptions: crate::subscriptions::Subscriptions,
     /// Los avisos que esperan, callados, a que muera la madre de su sesión: uno por sesión y
     /// tipo (los que lleguen mientras, se juntan con ese).
     quiet: std::sync::Mutex<std::collections::HashSet<(String, AlertKind)>>,
@@ -755,6 +757,8 @@ impl AppState {
         let (launched, launched_rx) = tokio::sync::mpsc::unbounded_channel();
         let paths_config_pair = paths.config.join("pair-demo.json");
         let inbox = crate::inbox::Inbox::load(paths.state.join("inbox.json"));
+        let subscriptions =
+            crate::subscriptions::Subscriptions::load(paths.data.join("subscriptions.json"));
         let identity = e2e::Identity::load_or_create(&paths.config.join("hub.key"))
             .map_err(|e| RegistryError::Io(std::io::Error::other(e)))?;
         let phones = e2e::Phones::load(paths.data.join("phones.json"));
@@ -817,6 +821,7 @@ impl AppState {
             peer_replays: Default::default(),
             mcp_marks: Default::default(),
             mcp_parents: Default::default(),
+            subscriptions,
             quiet: Default::default(),
             peer_link: Default::default(),
             launched,

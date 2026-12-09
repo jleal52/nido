@@ -12,8 +12,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::mcp_api::{
+    Caller, Fail, Machine, Where, args_of, ask_others, bad_request, fail, forward, list_of, place,
+    relabel, session_here, to_self, unreachable_entry,
+};
+use crate::server::AppState;
 
 /// Lo más que puede tener suscrito una sesión (en cada equipo).
 pub const MAX_PER_SUBSCRIBER: usize = 50;
@@ -869,6 +876,389 @@ pub fn notice_msg(
     }
 }
 
+// ---------- La entrega ----------
+
+/// Avisa a las suscritas a la sesión de aquí `target` (que se llama `name`) de lo que le pasó:
+/// `details`, de más a menos concreto (ver `Subscriptions::take`). A las de aquí, a su bandeja;
+/// a las de otro equipo, por el canal entre equipos (a la vez, y esperando a que contesten).
+pub async fn announce(st: &AppState, target: &str, name: &str, details: &[Detail]) {
+    let events: Vec<Event> = details.iter().map(Detail::event).collect();
+    let given = st.subscriptions.take(target, &events);
+    if given.is_empty() {
+        return;
+    }
+    let me = Machine::of(st);
+    let now = crate::registry::now_ms();
+    let mut remote = Vec::new();
+    for (by, event) in given {
+        let Some(d) = details.iter().find(|d| d.event() == event) else {
+            continue;
+        };
+        let body = body(d);
+        if by.machine.is_some() {
+            remote.push((by, event, body));
+            continue;
+        }
+        // Una suscrita de aquí que ya no está: fuera las suyas (la bandeja no es de nadie).
+        if st.registry.lock().await.get(&by.id).is_none() {
+            st.subscriptions.forget_session(&by.id);
+            continue;
+        }
+        let msg = notice_msg(event, name, &me.shown(target), &me.name, &body, now);
+        if st.inbox.push(&by.id, msg).is_err() {
+            eprintln!(
+                "nido: la bandeja de {} está llena: se pierde el aviso {} de {name}",
+                by.id,
+                event.name()
+            );
+        }
+    }
+    futures_util::future::join_all(
+        remote
+            .into_iter()
+            .map(|(by, event, body)| send_remote(st, &me, target, name, by, event, body)),
+    )
+    .await;
+}
+
+/// Un aviso a una suscrita de otro equipo. Si allí dicen que ya no existe (404), o su equipo ya
+/// no es del grupo, se borran sus suscripciones. Si no contesta, el aviso se pierde (y uno de un
+/// solo aviso ya se gastó): se apunta en el registro de nido.
+async fn send_remote(
+    st: &AppState,
+    me: &Machine,
+    target: &str,
+    name: &str,
+    by: Subscriber,
+    event: Event,
+    body: String,
+) {
+    let Some(member) = me
+        .others
+        .iter()
+        .find(|o| by.machine.as_deref() == Some(o.id.as_str()))
+    else {
+        let n = st.subscriptions.forget_subscriber(&by);
+        eprintln!(
+            "nido: el equipo de {} ya no es del grupo: fuera sus {n} suscripciones",
+            by.id
+        );
+        return;
+    };
+    let params = json!({
+        "caller": { "id": target, "name": name },
+        "to": by.id,
+        "event": event.name(),
+        "body": body,
+    });
+    match st.peer_member(member, NOTICE_METHOD, params).await {
+        Ok(_) => {}
+        Err((404, _)) => {
+            let n = st.subscriptions.forget_subscriber(&by);
+            eprintln!(
+                "nido: {} ya no existe en {}: fuera sus {n} suscripciones",
+                by.id,
+                Machine::name_of(member)
+            );
+        }
+        Err((_, e)) => eprintln!(
+            "nido: no se pudo avisar a {} en {} ({} de {name}): {e}",
+            by.id,
+            Machine::name_of(member),
+            event.name()
+        ),
+    }
+}
+
+// ---------- Las herramientas ----------
+
+/// El método entre equipos con el que vuelve un aviso al equipo de la suscrita.
+pub const NOTICE_METHOD: &str = "subscription_notice";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscribeArgs {
+    session: String,
+    events: Vec<String>,
+    #[serde(default)]
+    persistent: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeArgs {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoArgs {}
+
+/// Un aviso que llega de otro equipo para una sesión de aquí.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticeArgs {
+    /// La suscrita (de aquí).
+    to: String,
+    event: String,
+    body: String,
+}
+
+/// Quién llama, como suscrita.
+fn subscriber(caller: &Caller) -> Subscriber {
+    Subscriber {
+        machine: (!caller.local).then(|| caller.machine_key.clone()),
+        id: caller.id.clone(),
+        name: caller.name.clone(),
+    }
+}
+
+/// `subscribe`, `unsubscribe` y `subscriptions`, para una sesión de aquí o de otro equipo.
+pub async fn tool(
+    st: &AppState,
+    me: &Machine,
+    caller: &Caller,
+    tool: &str,
+    args: Value,
+) -> Result<Value, Fail> {
+    match tool {
+        "subscribe" => subscribe(st, me, caller, args).await,
+        "unsubscribe" => unsubscribe(st, me, caller, args).await,
+        _ => list(st, me, caller, args).await,
+    }
+}
+
+/// Lo que pide otro equipo del grupo de las suscripciones (`member`, por su clave ya comprobada):
+/// sus herramientas, de parte de una de sus sesiones (`params.caller`), y los avisos que vuelven
+/// a una suscrita de aquí. `None` si `method` es otra cosa.
+pub async fn peer_call(
+    st: &AppState,
+    member: &crate::group::Member,
+    method: &str,
+    params: &mut Value,
+) -> Option<Result<Value, Fail>> {
+    if !matches!(
+        method,
+        "subscribe" | "unsubscribe" | "subscriptions" | NOTICE_METHOD
+    ) {
+        return None;
+    }
+    let me = Machine::of(st);
+    let caller = params.as_object_mut().and_then(|p| p.remove("caller"));
+    let caller = match Caller::remote(&me, member, caller) {
+        Ok(c) => c,
+        Err(f) => return Some(Err(f)),
+    };
+    let args = std::mem::take(params);
+    Some(match method {
+        NOTICE_METHOD => receive(st, &me, member, &caller, args).await,
+        m => tool(st, &me, &caller, m, args).await,
+    })
+}
+
+/// El id de una suscripción como lo ve quien la pide: `<equipo>/<id>`, con el equipo como se
+/// escribe aquí.
+fn shown_id(label: &str, id: &str) -> String {
+    format!("{label}/{id}")
+}
+
+/// Lo que se cuenta de una suscripción.
+fn entry(sub: &Sub, session: String, name: Option<String>) -> Value {
+    let events: Vec<&str> = sub.events.iter().map(|e| e.name()).collect();
+    let mut v = json!({
+        "id": sub.id,
+        "session": session,
+        "events": events,
+        "persistent": sub.persistent,
+        "since": sub.since,
+    });
+    if let Some(n) = name {
+        v["session_name"] = n.into();
+    }
+    v
+}
+
+async fn subscribe(
+    st: &AppState,
+    me: &Machine,
+    caller: &Caller,
+    args: Value,
+) -> Result<Value, Fail> {
+    let a: SubscribeArgs = args_of(args)?;
+    let events = parse_events(&a.events).map_err(bad_request)?;
+    let persistent = a.persistent.unwrap_or(false);
+    // Antes de buscarla: la que llama puede no ser de Claude.
+    if caller.local && to_self(me, &a.session, &caller.id) {
+        return Err(bad_request("no puedes suscribirte a ti misma".into()));
+    }
+    match place(me, caller, &a.session)? {
+        Where::Here(id) => {
+            let s = session_here(st, id).await?;
+            let sub = st
+                .subscriptions
+                .add(
+                    &s.id,
+                    subscriber(caller),
+                    events,
+                    persistent,
+                    crate::registry::now_ms(),
+                )
+                .map_err(|TooMany| {
+                    fail(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "ya tienes {MAX_PER_SUBSCRIBER} suscripciones en ese equipo: da de \
+                             baja alguna"
+                        ),
+                    )
+                })?;
+            let mut out = entry(&sub, me.shown(&s.id), Some(s.name.clone()));
+            if caller.local {
+                out["id"] = shown_id(&me.label(), &sub.id).into();
+            }
+            Ok(out)
+        }
+        Where::There { machine, id } => {
+            let names: Vec<&str> = events.iter().map(|e| e.name()).collect();
+            let args = json!({ "session": id, "events": names, "persistent": persistent });
+            let mut out = forward(st, me, caller, &machine, "subscribe", args).await?;
+            if let Some(sid) = out["id"].as_str() {
+                out["id"] = shown_id(&me.label_of(&machine), sid).into();
+            }
+            Ok(out)
+        }
+    }
+}
+
+async fn unsubscribe(
+    st: &AppState,
+    me: &Machine,
+    caller: &Caller,
+    args: Value,
+) -> Result<Value, Fail> {
+    let a: UnsubscribeArgs = args_of(args)?;
+    let by = subscriber(caller);
+    fn given(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+    let (id, session) = (given(&a.id), given(&a.session));
+    match (id, session) {
+        (Some(_), Some(_)) => Err(bad_request("da id o session, no los dos".into())),
+        (None, None) => Err(bad_request("falta id o session".into())),
+        (Some(id), None) => match place(me, caller, id)? {
+            Where::Here(sid) => {
+                if st.subscriptions.remove(&by, sid) {
+                    Ok(json!({ "removed": 1 }))
+                } else {
+                    Err(fail(
+                        StatusCode::NOT_FOUND,
+                        "no tienes ninguna suscripción con ese id",
+                    ))
+                }
+            }
+            Where::There { machine, id } => {
+                forward(st, me, caller, &machine, "unsubscribe", json!({ "id": id })).await
+            }
+        },
+        (None, Some(session)) => match place(me, caller, session)? {
+            // Aunque ya no exista: así se quitan las de una que se borró.
+            Where::Here(sid) => Ok(json!({ "removed": st.subscriptions.remove_target(&by, sid) })),
+            Where::There { machine, id } => {
+                let args = json!({ "session": id });
+                forward(st, me, caller, &machine, "unsubscribe", args).await
+            }
+        },
+    }
+}
+
+/// Las suscripciones de quien llama que se guardan aquí.
+async fn local_list(st: &AppState, me: &Machine, caller: &Caller) -> Vec<Value> {
+    let subs = st.subscriptions.of(&subscriber(caller));
+    let reg = st.registry.lock().await;
+    subs.iter()
+        .map(|sub| {
+            let name = reg.get(&sub.target).map(|s| s.name.clone());
+            let mut v = entry(sub, me.shown(&sub.target), name);
+            if caller.local {
+                v["id"] = shown_id(&me.label(), &sub.id).into();
+            }
+            v
+        })
+        .collect()
+}
+
+/// `subscriptions`: las de quien llama. Para una de aquí, las de este equipo y las de los
+/// demás del grupo (las de cada sesión se guardan en el equipo de la observada); para una de
+/// otro equipo, solo las de aquí.
+async fn list(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Result<Value, Fail> {
+    let NoArgs {} = args_of(args)?;
+    if !caller.local {
+        return Ok(json!({ "subscriptions": local_list(st, me, caller).await }));
+    }
+    let who = json!({ "caller": { "id": caller.id, "name": caller.name } });
+    let (mut all, remote) = tokio::join!(
+        local_list(st, me, caller),
+        ask_others(st, me, "subscriptions", who)
+    );
+    let mut unreachable = Vec::new();
+    for (m, r) in remote {
+        match r.and_then(|v| list_of::<Value>(&v, "subscriptions")) {
+            Ok(list) => all.extend(list.into_iter().map(|e| {
+                let mut e = relabel(me, m, e);
+                if let Some(sid) = e["id"].as_str() {
+                    e["id"] = shown_id(&me.label_of(m), sid).into();
+                }
+                e
+            })),
+            Err(f) => unreachable.push(unreachable_entry(m, &f)),
+        }
+    }
+    let mut out = json!({ "subscriptions": all });
+    if !unreachable.is_empty() {
+        out["unreachable"] = unreachable.into();
+    }
+    Ok(out)
+}
+
+/// Un aviso para la sesión de aquí `to`, de una sesión de otro equipo (`caller`, la observada,
+/// con su equipo sacado de su clave). La sesión se escribe como se ve desde aquí.
+async fn receive(
+    st: &AppState,
+    me: &Machine,
+    member: &crate::group::Member,
+    caller: &Caller,
+    args: Value,
+) -> Result<Value, Fail> {
+    let a: NoticeArgs = args_of(args)?;
+    let event = Event::parse(&a.event)
+        .ok_or_else(|| bad_request(format!("evento desconocido «{}»", a.event.trim())))?;
+    // Cualquier sesión de aquí (también una cuyo Claude se fue): la bandeja es suya.
+    let to = st
+        .registry
+        .lock()
+        .await
+        .get(a.to.trim())
+        .cloned()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no existe esa sesión"))?;
+    let body: String = a.body.chars().take(MAX_BODY).collect();
+    let address = format!("{}/{}", me.label_of(member), caller.id);
+    let msg = notice_msg(
+        event,
+        &caller.name,
+        &address,
+        &caller.machine_name,
+        &body,
+        crate::registry::now_ms(),
+    );
+    st.inbox
+        .push(&to.id, msg)
+        .map_err(|_| fail(StatusCode::CONFLICT, "la bandeja de esa sesión está llena"))?;
+    Ok(json!({ "status": "queued" }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,5 +1939,41 @@ mod tests {
         .unwrap();
         assert_eq!(old.notice, None);
         assert!(serde_json::to_value(&old).unwrap().get("notice").is_none());
+    }
+
+    #[test]
+    fn errors_are_translated() {
+        use crate::i18n::english;
+        let e = parse_events(&["nada".into()]).unwrap_err();
+        assert_eq!(
+            english(&e),
+            "unknown event “nada” (they are: turn_done, question, started, stopped, limit, \
+             subagent_done)"
+        );
+        for (es, en) in [
+            ("falta al menos un evento", "at least one event is needed"),
+            (
+                "no puedes suscribirte a ti misma",
+                "you cannot subscribe to yourself",
+            ),
+            (
+                "da id o session, no los dos",
+                "give id or session, not both",
+            ),
+            ("falta id o session", "id or session is missing"),
+            (
+                "no tienes ninguna suscripción con ese id",
+                "you have no subscription with that id",
+            ),
+            ("evento desconocido «x»", "unknown event “x”"),
+        ] {
+            assert_eq!(english(es), en);
+        }
+        assert_eq!(
+            english(&format!(
+                "ya tienes {MAX_PER_SUBSCRIBER} suscripciones en ese equipo: da de baja alguna"
+            )),
+            "you already have 50 subscriptions on that machine: end some of them"
+        );
     }
 }
