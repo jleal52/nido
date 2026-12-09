@@ -254,6 +254,8 @@ pub struct Utebo {
     /// Cambiar la clave y su versión, de uno en uno.
     lock: Mutex<()>,
     changed: watch::Sender<u64>,
+    /// Si ya se registró el MCP de nido en `~/.claude-ia` en este arranque de nido.
+    pub mcp_registered: tokio::sync::Mutex<bool>,
 }
 
 impl Utebo {
@@ -267,6 +269,7 @@ impl Utebo {
             fetching: tokio::sync::Mutex::new(()),
             lock: Mutex::new(()),
             changed: watch::Sender::new(0),
+            mcp_registered: tokio::sync::Mutex::new(false),
         }
     }
 
@@ -579,6 +582,23 @@ pub fn session_env(
         "1".to_owned(),
     ));
     Some(Ok(env))
+}
+
+/// Cambia el modelo de la sesión de utebo/ia que se ve en `scr`: escribe `/model <id>` en su caja
+/// vacía y Enter (el menú de `/model` no tiene los modelos de utebo/ia). Con Claude trabajando, o
+/// un menú o algo escrito en la caja, nada.
+pub async fn type_model<R, W>(scr: &mut crate::prompt::Screen<R, W>, id: &str) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if !valid_model(id) {
+        return Err(BAD_MODEL.into());
+    }
+    if crate::prompt::working(&scr.screen().await?) {
+        return Err("Claude está trabajando: espera a que termine".into());
+    }
+    crate::prompt::send_message(scr, &format!("/model {id}")).await
 }
 
 /// La clave guardada en estos secretos, si la hay.
@@ -894,6 +914,36 @@ mod tests {
         });
         assert!(b.key().is_none());
         assert_eq!(r.at, 300);
+    }
+
+    /// El modelo de utebo/ia se cambia escribiendo `/model <id>` en la caja; trabajando o con un
+    /// menú en pantalla, no se escribe nada.
+    #[tokio::test(start_paused = true)]
+    async fn the_model_is_typed_into_the_box() {
+        use crate::prompt::fake;
+        let c = Arc::new(std::sync::Mutex::new(fake::Claude::default()));
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(type_model(&mut scr, "glm").await, Ok(()));
+        assert!(
+            c.lock().unwrap().log.iter().any(|l| l == "❯ /model glm"),
+            "{:?}",
+            c.lock().unwrap().log
+        );
+        assert_eq!(
+            type_model(&mut scr, "glm; ls").await,
+            Err(BAD_MODEL.to_owned())
+        );
+        for busy in [true, false] {
+            let c = Arc::new(std::sync::Mutex::new(fake::Claude::default()));
+            if busy {
+                c.lock().unwrap().working = true;
+            } else {
+                c.lock().unwrap().permission = true;
+            }
+            let mut scr = fake::screen_of(&c);
+            assert!(type_model(&mut scr, "glm").await.is_err());
+            assert!(c.lock().unwrap().keys.is_empty(), "{busy}");
+        }
     }
 
     /// Lo que se manda entre equipos nunca enseña la clave al depurar.
