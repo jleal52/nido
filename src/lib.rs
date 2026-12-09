@@ -30,6 +30,7 @@ pub mod outbox;
 pub mod plan;
 pub mod prompt;
 pub mod proto;
+pub mod quota_wait;
 pub mod registry;
 pub mod search;
 pub mod secrets;
