@@ -719,6 +719,10 @@ pub struct SessionView {
     /// vuelven a pedirlo (`GET /api/v1/sessions/{id}/plan`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::plan::Summary>,
+    /// Los mensajes de otras sesiones (`send` del MCP) en su bandeja, aún sin entregar (ver
+    /// `Inbox::count`); falta si no hay. La web y la app lo enseñan con la sesión parada.
+    #[serde(skip_serializing_if = "crate::registry::is_zero")]
+    pub pending: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -969,6 +973,7 @@ impl AppState {
                 items_rev: self.outbox.rev(&s.id),
                 secret: self.asks.view_for(&s.id),
                 plan: self.plans.summary(&s.id),
+                pending: self.inbox.count(&s.id) as u64,
                 alive,
                 claude: link.map(|l| ClaudeView {
                     model: self.model_of(&s.id, &l, found.is_some()),
@@ -7984,6 +7989,7 @@ mod tests {
             items_rev: 0,
             secret: None,
             plan: None,
+            pending: 0,
         }
     }
 
@@ -9901,6 +9907,66 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// `pending` de cada sesión en la lista: los mensajes de su bandeja aún sin entregar (falta si
+    /// no hay). Dado a su `nido mcp` no basta; al verse en su transcripción baja, y la lista se
+    /// entera ya (sin esperar al escaneo de cada 2 s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_counts_the_pending_messages() {
+        let _limit = crate::watchdog::limit(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        let line = said_line("user", "u1", "hola", "2026-11-12T10:00:00Z");
+        let (st, addr, id) = with_transcript(tmp.path(), &format!("{line}\n")).await;
+        let pending = |list: &serde_json::Value| list[0].get("pending").cloned();
+        let (_, list) = get_json(addr, "/api/v1/sessions").await;
+        assert_eq!(list[0]["alive"], false, "{list}");
+        assert_eq!(pending(&list), None, "sin mensajes no está: {list}");
+        let msg = |m: &str| crate::inbox::Msg {
+            id: m.into(),
+            from: "padre".into(),
+            from_id: "k1/padre".into(),
+            machine: "Mac".into(),
+            text: format!("texto {m}"),
+            at: 1,
+        };
+        st.inbox.push(&id, msg("m1")).unwrap();
+        st.inbox.push(&id, msg("m2")).unwrap();
+        let (_, list) = get_json(addr, "/api/v1/sessions").await;
+        assert_eq!(pending(&list), Some(json!(2)), "{list}");
+        // Dado a su `nido mcp`: aún no se ha visto en su conversación.
+        assert_eq!(st.inbox.ack(&id, &["m1".into()], true), 1);
+        let (_, list) = get_json(addr, "/api/v1/sessions").await;
+        assert_eq!(pending(&list), Some(json!(2)), "{list}");
+
+        // Sin nada nuevo en la transcripción no se avisa; con m1 en ella, sí.
+        let drain = || tokio::time::timeout(Duration::from_millis(50), st.refresh.notified());
+        let _ = drain().await;
+        crate::mcp_api::check_delivery(&st, &id, None).await;
+        assert!(drain().await.is_err(), "nada entregado: sin aviso");
+        let delivered = json!({
+            "type": "user",
+            "message": {"role": "user",
+                "content": "<channel source=\"nido\" from=\"padre\" msg_id=\"m1\">\ntexto m1\n</channel>"},
+            "origin": {"kind": "channel", "server": "nido"},
+        });
+        let conv = tmp.path().join("claude/projects/-w/conv.jsonl");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&conv)
+            .unwrap();
+        std::io::Write::write_all(&mut f, format!("{delivered}\n").as_bytes()).unwrap();
+        drop(f);
+        crate::mcp_api::check_delivery(&st, &id, None).await;
+        tokio::time::timeout(Duration::from_secs(5), st.refresh.notified())
+            .await
+            .expect("entregado: la lista se entera");
+        let (_, list) = get_json(addr, "/api/v1/sessions").await;
+        assert_eq!(pending(&list), Some(json!(1)), "{list}");
+
+        // Borrada la sesión, su bandeja también.
+        delete_session(&st, &id).await.unwrap();
+        assert_eq!(st.inbox.count(&id), 0);
     }
 
     /// `DELETE …/items/{item}`: fuera para todos (de la lista y su contenido) y sus notas; la

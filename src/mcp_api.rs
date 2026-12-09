@@ -1561,7 +1561,10 @@ pub async fn check_delivery(st: &AppState, id: &str, tick: Option<Duration>) {
             st.inbox.forget_transcript(id);
             return;
         };
-        st.inbox.confirm(id, &path, upto, &found);
+        if st.inbox.confirm(id, &path, upto, &found) > 0 {
+            // Entregados: baja su `pending` en la lista.
+            st.refresh.notify_one();
+        }
         silent = Some(
             SystemTime::now()
                 .duration_since(written)
@@ -2246,6 +2249,8 @@ async fn send_here(st: &AppState, me: &Machine, caller: &Caller, id: &str, text:
     st.inbox
         .push(&s.id, msg)
         .map_err(|_| fail(StatusCode::CONFLICT, "la bandeja de esa sesión está llena"))?;
+    // Su `pending` en la lista (la web y la app lo enseñan con la sesión parada), ya.
+    st.refresh.notify_one();
     let mut out = json!({ "status": d.status, "msg_id": msg_id });
     if let Some(note) = d.note {
         out["note"] = i18n::tr(note).into();
@@ -2918,6 +2923,7 @@ mod tests {
             items_rev: 0,
             secret: None,
             plan: None,
+            pending: 0,
         };
         let secs = Duration::from_secs;
         let quiet = (secs(5), secs(90));

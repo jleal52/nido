@@ -405,6 +405,17 @@ impl Inbox {
             .unwrap_or_default()
     }
 
+    /// Cuántos hay en la cola de `id` (lo que ve la lista: `pending` de la vista). Todo lo de la
+    /// cola está aún sin entregar: lo dado que no se ha visto, o que se dejó, se vuelve a dar al
+    /// lanzarla otra vez (ver `relaunched`). Sin copiar nada: se mira en cada escaneo.
+    pub fn count(&self, id: &str) -> usize {
+        self.queues
+            .lock()
+            .expect("bandeja")
+            .get(id)
+            .map_or(0, Vec::len)
+    }
+
     /// Cómo va el mensaje `msg` de la cola de `id`, si sigue en ella.
     pub fn out(&self, id: &str, msg: &str) -> Option<Option<Out>> {
         self.queues
@@ -1135,6 +1146,39 @@ mod tests {
         assert!(inbox.taken("hija", "m1"), "ya no está");
         inbox.forget("otra");
         assert!(inbox.pending("otra").is_empty());
+    }
+
+    /// `count` (el `pending` de la lista): lo que hay en la cola, dado o no, hasta verse en la
+    /// transcripción o borrarse la sesión; también lo que se dejó (se vuelve a dar al lanzarla).
+    #[test]
+    fn counts_what_is_not_delivered_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        assert_eq!(inbox.count("hija"), 0);
+        for m in ["m1", "m2", "m3"] {
+            inbox.push("hija", msg(m, "x")).unwrap();
+        }
+        inbox.push("otra", msg("m4", "x")).unwrap();
+        assert_eq!((inbox.count("hija"), inbox.count("otra")), (3, 1));
+        // Dado a su `nido mcp`, o dejado tras los intentos: sigue sin entregar.
+        assert_eq!(inbox.ack("hija", &["m1".into(), "m2".into()], true), 2);
+        inbox.set_confirm_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        for _ in 0..MAX_TRIES {
+            inbox.tick("hija", true, Duration::from_secs(1));
+            inbox.ack("hija", &["m2".into()], true);
+        }
+        assert_eq!(inbox.undelivered("hija"), 1);
+        assert_eq!(inbox.count("hija"), 3);
+        // Visto en la transcripción: baja.
+        let path = Path::new("/t.jsonl");
+        inbox.confirm("hija", path, 0, &[(0, Delivered::Id("m1".into()))]);
+        assert_eq!(inbox.count("hija"), 2);
+        // Tras reiniciar nido, lo mismo (se lee al cargar, no en cada vista).
+        let again = Inbox::load(dir.path().join("inbox.json"));
+        assert_eq!((again.count("hija"), again.count("otra")), (2, 1));
+        // Borrada la sesión: nada.
+        inbox.forget("hija");
+        assert_eq!((inbox.count("hija"), inbox.count("otra")), (0, 1));
     }
 
     #[test]
