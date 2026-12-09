@@ -610,7 +610,12 @@ async fn wake(st: &AppState, s: &Snap, q: &Quota, switched: bool) {
                 w.note.as_deref(),
                 crate::oauth::now_ms(),
             );
-            st.inbox.push(&s.id, msg).is_ok()
+            let pushed = st.inbox.push(&s.id, msg).is_ok();
+            if pushed {
+                // Su `pending` en la lista, ya (como al encolar con `send`).
+                st.refresh.notify_one();
+            }
+            pushed
         }
         Route::Later => false,
         Route::Type => match type_here(st, &s.id).await {

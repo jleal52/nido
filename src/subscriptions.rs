@@ -1065,6 +1065,9 @@ async fn dispatch(
                 g.event.name()
             );
             st.subscriptions.restore(g.spent);
+        } else {
+            // Su `pending` en la lista, ya (como al encolar con `send`).
+            st.refresh.notify_one();
         }
     }
     tasks

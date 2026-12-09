@@ -451,7 +451,8 @@ impl Inbox {
             .unwrap_or_default()
     }
 
-    /// Cuántos hay en la cola de `id` (lo que ve la lista: `pending` de la vista). Todo lo de la
+    /// Cuántos hay en la cola de `id` (lo que ve la lista: `pending` de la vista), mensajes de las
+    /// sesiones y avisos de nido, cada uno con su tope (ver `push`). Todo lo de la
     /// cola está aún sin entregar: lo dado que no se ha visto, o que se dejó, se vuelve a dar al
     /// lanzarla otra vez (ver `relaunched`). Sin copiar nada: se mira en cada escaneo.
     pub fn count(&self, id: &str) -> usize {
@@ -1368,6 +1369,8 @@ mod tests {
             Some("n5"),
             "fuera los más viejos"
         );
+        // El `pending` de la lista cuenta los dos, cada uno hasta su tope.
+        assert_eq!(inbox.count("hija"), MAX_QUEUED + MAX_NOTICES);
         assert_eq!(inbox.push("hija", msg("otro", "x")), Err(Full));
         // Uno ya dado (a la espera de ver si llegó) no se tira: el más viejo de los demás.
         inbox.ack("hija", &["n5".into()], true);
