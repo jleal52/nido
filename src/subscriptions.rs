@@ -7,11 +7,13 @@
 //! `<datos>/subscriptions.json`, junto al registro: sobreviven a un reinicio de nido. La suscrita
 //! puede ser de otro equipo del grupo: su aviso vuelve allí por el canal entre equipos.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Lo más que puede tener suscrito una sesión (en cada equipo).
 pub const MAX_PER_SUBSCRIBER: usize = 50;
@@ -414,6 +416,300 @@ pub fn excerpt(text: &str, max: usize) -> String {
     out
 }
 
+// ---------- Lo que dice la transcripción ----------
+
+/// Lo último que dijo Claude en la conversación principal (sin subagentes ni lo que pone Claude
+/// Code en su nombre), si hay algo.
+pub fn last_said(path: &Path) -> Option<String> {
+    let chunk = crate::transcript::read_chunk(path, 0, Some(20)).ok()?;
+    chunk.items.iter().rev().find_map(|i| match i {
+        crate::transcript::ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
+            Some(text.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Por qué se quedó parada a medias una conversación.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// El límite de uso, con cuándo se reinicia si el aviso lo dice («Oct 19, 7am (Europe/…)»).
+    Usage { resets: Option<String> },
+    /// La conversación era de otra cuenta de Claude (tras cambiar de cuenta): no se mandó nada.
+    OtherAccount,
+}
+
+/// Si lo último de la conversación principal es el aviso del límite de uso o el de otra cuenta,
+/// cuál y dónde empieza su línea (lo identifica: así se avisa una vez por parada).
+pub fn stop_of(path: &Path) -> Option<(Stop, u64)> {
+    const TAIL: u64 = 512 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    // Las líneas enteras, de la última a la primera, con dónde empieza cada una.
+    let mut ends: Vec<usize> = buf
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(i, _)| i)
+        .collect();
+    if buf.last().is_some_and(|b| *b != b'\n') {
+        ends.push(buf.len());
+    }
+    let first = if start == 0 {
+        0
+    } else {
+        ends.first().map_or(buf.len(), |e| e + 1)
+    };
+    let mut lines = Vec::new();
+    let mut at = first;
+    for end in ends.into_iter().filter(|e| *e >= first) {
+        lines.push((at, &buf[at..end]));
+        at = end + 1;
+    }
+    for (at, line) in lines.into_iter().rev() {
+        let Ok(d) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if !matches!(
+            d.get("type").and_then(Value::as_str),
+            Some("user" | "assistant")
+        ) || d.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || d.get("isMeta").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let text = d
+            .pointer("/message/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let stop = if d.get("error").and_then(Value::as_str) == Some("rate_limit") {
+            Stop::Usage {
+                resets: text
+                    .split_once("resets ")
+                    .map(|(_, r)| excerpt(r, 80))
+                    .filter(|r| !r.is_empty()),
+            }
+        } else if d.get("apiError").and_then(Value::as_str) == Some("stored_login_refused")
+            || (d.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+                && text.starts_with("This session belongs to another account"))
+        {
+            Stop::OtherAccount
+        } else {
+            return None;
+        };
+        return Some((stop, start + at as u64));
+    }
+    None
+}
+
+/// Un subagente que acabó.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDone {
+    /// Su descripción (la que le dio Claude al lanzarlo).
+    pub description: String,
+    /// Acabó bien (no con error, ni parado, ni a medias).
+    pub ok: bool,
+}
+
+/// Cuántos fines de subagente se recuerdan para no contarlos dos veces.
+const SEEN_AGENTS: usize = 256;
+
+/// Sigue una transcripción para ver acabar sus subagentes: el resultado de la herramienta de
+/// agentes (`Agent`, antes `Task`) en primer plano, y el aviso de una tarea en segundo plano
+/// (`<task-notification>` de un agente, como mensaje o, a mitad de turno, como `queued_command`).
+/// Lee desde donde se quedó; una transcripción nueva, desde su final (lo de antes no es nuevo).
+#[derive(Debug, Default)]
+pub struct AgentWatch {
+    path: Option<PathBuf>,
+    offset: u64,
+    /// Agentes lanzados en primer plano que aún no han acabado: su id de herramienta → su
+    /// descripción.
+    pending: HashMap<String, String>,
+    /// Lo que ya se contó (`task-id` o id de herramienta).
+    seen: VecDeque<String>,
+}
+
+impl AgentWatch {
+    /// Sigue `path`: si es otra que la de antes, desde su final.
+    pub fn follow(&mut self, path: &Path) {
+        if self.path.as_deref() == Some(path) {
+            return;
+        }
+        *self = Self {
+            path: Some(path.to_owned()),
+            offset: std::fs::metadata(path).map_or(0, |m| m.len()),
+            ..Self::default()
+        };
+    }
+
+    /// Lo que acabó desde la última vez (solo líneas enteras: Claude puede estar escribiendo).
+    pub fn poll(&mut self) -> Vec<AgentDone> {
+        let Some(path) = self.path.clone() else {
+            return Vec::new();
+        };
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let len = f.metadata().map_or(0, |m| m.len());
+        // Se rehízo: desde su final.
+        if len < self.offset {
+            self.offset = len;
+            return Vec::new();
+        }
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let complete = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        self.offset += complete as u64;
+        let mut out = Vec::new();
+        for line in buf[..complete].split(|b| *b == b'\n') {
+            if let Ok(d) = serde_json::from_slice::<Value>(line) {
+                self.line(&d, &mut out);
+            }
+        }
+        out
+    }
+
+    fn line(&mut self, d: &Value, out: &mut Vec<AgentDone>) {
+        if d.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        match d.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                for b in blocks(d.pointer("/message/content")) {
+                    let name = b.get("name").and_then(Value::as_str);
+                    if b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && matches!(name, Some("Agent" | "Task"))
+                        && let Some(id) = b.get("id").and_then(Value::as_str)
+                    {
+                        let about = b
+                            .pointer("/input/description")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        self.pending.insert(id.to_owned(), excerpt(about, 200));
+                    }
+                }
+            }
+            Some("user") => match d.pointer("/message/content") {
+                Some(Value::String(s)) => self.notification(s, out),
+                Some(c) => {
+                    for b in blocks(Some(c)) {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("tool_result") => self.result(b, out),
+                            Some("text") => {
+                                let t = b.get("text").and_then(Value::as_str).unwrap_or("");
+                                self.notification(t, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None => {}
+            },
+            Some("attachment") => {
+                let a = d.get("attachment").unwrap_or(&Value::Null);
+                if a.get("type").and_then(Value::as_str) == Some("queued_command")
+                    && let Some(p) = a.get("prompt").and_then(Value::as_str)
+                {
+                    self.notification(p, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// El resultado de una herramienta: si es de un agente en primer plano, acabó. El de uno
+    /// lanzado en segundo plano solo dice que se lanzó: acabará con su aviso.
+    fn result(&mut self, b: &Value, out: &mut Vec<AgentDone>) {
+        let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(description) = self.pending.remove(id) else {
+            return;
+        };
+        let text = match b.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            c => blocks(c)
+                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if text.trim_start().starts_with("Async agent launched") || !self.first(id) {
+            return;
+        }
+        out.push(AgentDone {
+            description,
+            ok: b.get("is_error").and_then(Value::as_bool) != Some(true),
+        });
+    }
+
+    /// Un aviso de tarea en segundo plano: cuenta si es de un agente y dice que acabó (no
+    /// «is waiting on its own background work» ni «was resumed»).
+    fn notification(&mut self, text: &str, out: &mut Vec<AgentDone>) {
+        let text = text.trim_start();
+        if !text.starts_with("<task-notification>") {
+            return;
+        }
+        let Some(summary) = tag(text, "summary") else {
+            return;
+        };
+        let agent = summary.starts_with("Agent \"") || summary.starts_with("Background agent \"");
+        if !agent
+            || summary.contains("is waiting on its own background work")
+            || summary.contains("was resumed")
+        {
+            return;
+        }
+        let key = tag(text, "task-id")
+            .or_else(|| tag(text, "tool-use-id"))
+            .unwrap_or(summary);
+        if !self.first(key) {
+            return;
+        }
+        let description = match (summary.find('"'), summary.rfind('"')) {
+            (Some(a), Some(b)) if b > a => &summary[a + 1..b],
+            _ => summary,
+        };
+        out.push(AgentDone {
+            description: excerpt(description, 200),
+            ok: tag(text, "status") == Some("completed"),
+        });
+    }
+
+    /// ¿Es la primera vez que se ve `key`? Y queda apuntado.
+    fn first(&mut self, key: &str) -> bool {
+        if self.seen.iter().any(|k| k == key) {
+            return false;
+        }
+        if self.seen.len() >= SEEN_AGENTS {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(key.to_owned());
+        true
+    }
+}
+
+/// Los bloques de un contenido que es una lista (si no, ninguno).
+fn blocks(c: Option<&Value>) -> impl Iterator<Item = &Value> {
+    c.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// El contenido de `<tag>…</tag>` dentro de `s`.
+fn tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let i = s.find(&open)? + open.len();
+    let j = s[i..].find(&format!("</{tag}>"))?;
+    Some(s[i..i + j].trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +1032,259 @@ mod tests {
         assert!(cut.ends_with("ñ…"));
         assert_eq!(excerpt("a\nb", 300), "a\nb");
         assert_eq!(excerpt("uno dos", 4), "uno…");
+    }
+
+    fn write_lines(path: &Path, lines: &[Value]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        for l in lines {
+            writeln!(f, "{l}").unwrap();
+        }
+    }
+
+    fn user(text: &str) -> Value {
+        serde_json::json!({"type":"user","uuid":"u","message":{"content":text}})
+    }
+
+    fn said(text: &str) -> Value {
+        serde_json::json!({"type":"assistant","uuid":"a",
+            "message":{"content":[{"type":"text","text":text}]}})
+    }
+
+    #[test]
+    fn what_claude_said_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.jsonl");
+        assert_eq!(last_said(&path), None);
+        write_lines(
+            &path,
+            &[
+                user("hola"),
+                said("primero"),
+                said("lo último"),
+                // Lo de un subagente no cuenta.
+                serde_json::json!({"type":"assistant","isSidechain":true,
+                    "message":{"content":[{"type":"text","text":"subagente"}]}}),
+                serde_json::json!({"type":"system","subtype":"x"}),
+            ],
+        );
+        assert_eq!(last_said(&path).as_deref(), Some("lo último"));
+    }
+
+    #[test]
+    fn stopped_by_the_limit_or_another_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.jsonl");
+        write_lines(&path, &[user("hola"), said("hecho")]);
+        assert_eq!(stop_of(&path), None);
+        let limit = serde_json::json!({"type":"assistant","error":"rate_limit",
+            "isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text",
+            "text":"You've hit your weekly limit · resets Oct 19, 7am (Europe/Madrid)"}]}});
+        let at = std::fs::metadata(&path).unwrap().len();
+        write_lines(
+            &path,
+            &[
+                limit.clone(),
+                // Lo que pone Claude Code detrás no cuenta.
+                serde_json::json!({"type":"system","subtype":"informational"}),
+            ],
+        );
+        assert_eq!(
+            stop_of(&path),
+            Some((
+                Stop::Usage {
+                    resets: Some("Oct 19, 7am (Europe/Madrid)".into())
+                },
+                at
+            ))
+        );
+        // Al seguir la conversación, ya no.
+        write_lines(&path, &[user("continúa")]);
+        assert_eq!(stop_of(&path), None);
+        // Sin la hora de reinicio.
+        let mut bare = limit.clone();
+        bare["message"]["content"][0]["text"] = "You've hit your limit".into();
+        write_lines(&path, &[bare]);
+        assert!(matches!(
+            stop_of(&path),
+            Some((Stop::Usage { resets: None }, _))
+        ));
+        // Otra cuenta: por `apiError` o, sin él, por el texto.
+        let other = serde_json::json!({"type":"assistant","apiError":"stored_login_refused",
+            "error":"invalid_request","isApiErrorMessage":true,"message":{"model":"<synthetic>",
+            "content":[{"type":"text","text":"This session belongs to another account, so \
+            nothing was sent."}]}});
+        write_lines(&path, &[user("sigue"), other.clone()]);
+        assert!(matches!(stop_of(&path), Some((Stop::OtherAccount, _))));
+        let mut no_code = other;
+        no_code.as_object_mut().unwrap().remove("apiError");
+        write_lines(&path, &[user("sigue"), no_code]);
+        assert!(matches!(stop_of(&path), Some((Stop::OtherAccount, _))));
+        // Un texto así de Claude (no un aviso) no.
+        write_lines(
+            &path,
+            &[said(
+                "This session belongs to another account, dice el aviso",
+            )],
+        );
+        assert_eq!(stop_of(&path), None);
+    }
+
+    fn agent_call(id: &str, about: &str, background: bool) -> Value {
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use",
+            "id":id,"name":"Agent","input":{"description":about,"prompt":"…",
+            "run_in_background":background}}]}})
+    }
+
+    fn agent_result(id: &str, text: &str, error: bool) -> Value {
+        serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result",
+            "tool_use_id":id,"is_error":error,"content":[{"type":"text","text":text}]}]}})
+    }
+
+    fn notice(task: &str, status: &str, summary: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>toolu_{task}</tool-use-id>\n\
+             <status>{status}</status>\n<summary>{summary}</summary>\n</task-notification>"
+        )
+    }
+
+    #[test]
+    fn subagents_that_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.jsonl");
+        // Lo de antes de seguirla no es nuevo.
+        write_lines(
+            &path,
+            &[
+                agent_call("t0", "viejo", false),
+                agent_result("t0", "hecho", false),
+            ],
+        );
+        let mut w = AgentWatch::default();
+        w.follow(&path);
+        assert!(w.poll().is_empty());
+        // En primer plano: al llegar su resultado (aunque sea en otra vuelta).
+        write_lines(&path, &[agent_call("t1", "Revisar el código", false)]);
+        assert!(w.poll().is_empty());
+        write_lines(&path, &[agent_result("t1", "Todo bien", false)]);
+        assert_eq!(
+            w.poll(),
+            [AgentDone {
+                description: "Revisar el código".into(),
+                ok: true
+            }]
+        );
+        // Con error.
+        write_lines(
+            &path,
+            &[
+                agent_call("t2", "Buscar", false),
+                agent_result("t2", "falló", true),
+            ],
+        );
+        assert_eq!(
+            w.poll(),
+            [AgentDone {
+                description: "Buscar".into(),
+                ok: false
+            }]
+        );
+        // En segundo plano: lanzarlo no es acabar; su aviso sí, una vez, venga como mensaje o
+        // como `queued_command` a mitad de turno.
+        write_lines(
+            &path,
+            &[
+                agent_call("t3", "Probar en el Mac", true),
+                agent_result(
+                    "t3",
+                    "Async agent launched successfully. (This tool result is internal metadata)",
+                    false,
+                ),
+            ],
+        );
+        assert!(w.poll().is_empty());
+        let done = notice("a3", "completed", "Agent \"Probar en el Mac\" finished");
+        write_lines(
+            &path,
+            &[
+                serde_json::json!({"type":"attachment","attachment":{"type":"queued_command",
+                    "prompt":done,"origin":{"kind":"task-notification"}}}),
+                user(&done),
+            ],
+        );
+        assert_eq!(
+            w.poll(),
+            [AgentDone {
+                description: "Probar en el Mac".into(),
+                ok: true
+            }]
+        );
+        // Ni las órdenes en segundo plano, ni el que espera a lo suyo, ni el retomado; el que se
+        // paró cuenta, y no acabó bien.
+        write_lines(
+            &path,
+            &[
+                user(&notice(
+                    "b4",
+                    "completed",
+                    "Background command \"Esperar CI\" completed (exit code 0)",
+                )),
+                user(&notice(
+                    "a5",
+                    "completed",
+                    "Agent \"Otro\" is waiting on its own background work",
+                )),
+                user(&notice(
+                    "a6",
+                    "completed",
+                    "Agent \"Otro\" was resumed by the user",
+                )),
+                user(&notice(
+                    "a7",
+                    "killed",
+                    "Agent \"Parado\" was stopped by Claude",
+                )),
+            ],
+        );
+        assert_eq!(
+            w.poll(),
+            [AgentDone {
+                description: "Parado".into(),
+                ok: false
+            }]
+        );
+        // Lo de los subagentes (`isSidechain`) no cuenta.
+        let mut nested = agent_call("t8", "dentro", false);
+        nested["isSidechain"] = true.into();
+        let mut nested_result = agent_result("t8", "hecho", false);
+        nested_result["isSidechain"] = true.into();
+        write_lines(&path, &[nested, nested_result]);
+        assert!(w.poll().is_empty());
+        // Una línea a medias espera a estar entera.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let line = user(&notice("a9", "completed", "Agent \"Partido\" finished")).to_string();
+            let (a, b) = line.split_at(20);
+            write!(f, "{a}").unwrap();
+            assert!(w.poll().is_empty());
+            writeln!(f, "{b}").unwrap();
+        }
+        assert_eq!(w.poll().len(), 1);
+        // Otra transcripción (tras `/clear`): desde su final.
+        let other = dir.path().join("d.jsonl");
+        write_lines(
+            &other,
+            &[user(&notice("a10", "completed", "Agent \"X\" finished"))],
+        );
+        w.follow(&other);
+        assert!(w.poll().is_empty());
     }
 }
