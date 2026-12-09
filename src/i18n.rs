@@ -242,6 +242,26 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("proveedor desconocido: «{}»", "unknown provider: «{0}»"),
     (
+        "una sesión de utebo/ia tiene que ser de Claude",
+        "a utebo/ia session must be a Claude one",
+    ),
+    (
+        "la clave de utebo/ia acaba de cambiar desde otro equipo: vuelve a mirarla",
+        "the utebo/ia key has just changed from another machine: check it again",
+    ),
+    (
+        "las sesiones de utebo/ia en marcha ({}) siguen con la clave anterior hasta que se reinicien",
+        "the running utebo/ia sessions ({0}) keep the previous key until they restart",
+    ),
+    (
+        "las sesiones de utebo/ia en marcha ({}) siguen con la clave hasta que se reinicien",
+        "the running utebo/ia sessions ({0}) keep the key until they restart",
+    ),
+    (
+        "«{}» es un modelo de utebo/ia: open abre sesiones de Claude",
+        "«{0}» is a utebo/ia model: open opens Claude sessions",
+    ),
+    (
         "no se pudo comprobar la clave de utebo/ia: {}",
         "could not check the utebo/ia key: {0}",
     ),
@@ -1900,6 +1920,26 @@ mod tests {
         assert_eq!(
             english("proveedor desconocido: «x»"),
             "unknown provider: «x»"
+        );
+        assert_eq!(
+            english(crate::utebo::NO_CLAUDE),
+            "a utebo/ia session must be a Claude one"
+        );
+        assert_eq!(
+            english(crate::utebo::CHANGED_MEANWHILE),
+            "the utebo/ia key has just changed from another machine: check it again"
+        );
+        assert_eq!(
+            english(&crate::utebo::running_notice(true, 2)),
+            "the running utebo/ia sessions (2) keep the previous key until they restart"
+        );
+        assert_eq!(
+            english(&crate::utebo::running_notice(false, 1)),
+            "the running utebo/ia sessions (1) keep the key until they restart"
+        );
+        assert_eq!(
+            english("«glm» es un modelo de utebo/ia: open abre sesiones de Claude"),
+            "«glm» is a utebo/ia model: open opens Claude sessions"
         );
     }
 

@@ -385,8 +385,11 @@ fn utebo_cmd(api: &Api, action: Option<UteboCmd>) -> io::Result<()> {
             println!("Modelos: {}", models.join(", "));
         }
         Some(UteboCmd::Clave { borrar: true }) => {
-            api.call_within("DELETE", "/api/v1/utebo/key", None, &[], wait)?;
+            let v = api.call_within("DELETE", "/api/v1/utebo/key", None, &[], wait)?;
             println!("Clave de utebo/ia quitada; también en los demás equipos del grupo.");
+            if let Some(n) = v["notice"].as_str() {
+                println!("Aviso: {n}.");
+            }
         }
         Some(UteboCmd::Clave { borrar: false }) => {
             let key = read_secret_line("Clave de utebo/ia (sk-utebo-…): ")?;
@@ -394,8 +397,11 @@ fn utebo_cmd(api: &Api, action: Option<UteboCmd>) -> io::Result<()> {
                 return Err(io::Error::other("no se ha escrito ninguna clave"));
             }
             let body = serde_json::json!({ "key": key });
-            api.call_within("PUT", "/api/v1/utebo/key", Some(&body), &[], wait)?;
+            let v = api.call_within("PUT", "/api/v1/utebo/key", Some(&body), &[], wait)?;
             println!("Clave de utebo/ia guardada; se reparte a los demás equipos del grupo.");
+            if let Some(n) = v["notice"].as_str() {
+                println!("Aviso: {n}.");
+            }
         }
     }
     Ok(())
@@ -419,7 +425,8 @@ fn read_secret_line(prompt: &str) -> io::Result<String> {
     Ok(line.trim().to_owned())
 }
 
-/// La terminal sin eco mientras viva (y como estaba al soltarse).
+/// La terminal sin eco mientras viva (y como estaba al soltarse, también si llega Ctrl+C: el
+/// proceso se acaba sin soltarla).
 struct NoEcho {
     #[cfg(unix)]
     saved: Option<libc::termios>,
@@ -435,6 +442,25 @@ impl NoEcho {
             return Self { saved: None };
         }
         let saved = t;
+        // Ctrl+C (o un kill) en medio: el eco, como estaba, y luego lo de siempre.
+        static SAVED: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+        extern "C" fn restore(sig: libc::c_int) {
+            if let Some(t) = SAVED.get() {
+                unsafe {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, t);
+                }
+            }
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+        let _ = SAVED.set(saved);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            unsafe {
+                libc::signal(sig, restore as *const () as libc::sighandler_t);
+            }
+        }
         t.c_lflag &= !libc::ECHO;
         let ok = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) } == 0;
         Self {
@@ -453,6 +479,22 @@ impl NoEcho {
             if GetConsoleMode(h, &mut mode) == 0 {
                 return Self { saved: None };
             }
+            // Ctrl+C en medio: el eco, como estaba, y luego lo de siempre (acabar).
+            static SAVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            unsafe extern "system" fn restore(_ctrl: u32) -> i32 {
+                use windows_sys::Win32::System::Console::{
+                    GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+                };
+                unsafe {
+                    SetConsoleMode(
+                        GetStdHandle(STD_INPUT_HANDLE),
+                        SAVED.load(std::sync::atomic::Ordering::SeqCst),
+                    );
+                }
+                0
+            }
+            SAVED.store(mode, std::sync::atomic::Ordering::SeqCst);
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(restore), 1);
             let ok = SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) != 0;
             Self {
                 saved: ok.then_some(mode),
@@ -653,10 +695,10 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     // no: borrada, no reaparece.
     let _ = std::fs::create_dir_all(paths.session_state(id));
     // Una de utebo/ia sin la clave en este equipo no arranca: que se sepa por qué.
-    if let Some(Err(why)) = nido::utebo::session_env(&paths, &session) {
-        return quit(why.to_owned());
-    }
-    let mut cfg = launch::holder_config(&paths, &session, 120, 40);
+    let mut cfg = match launch::holder_config(&paths, &session, 120, 40) {
+        Ok(cfg) => cfg,
+        Err(why) => return quit(why.to_owned()),
+    };
     cfg.ready_file = Some((launch::ready_path(&paths, id), token.clone()));
     // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.
     let pidfile = paths.pidfile(id);

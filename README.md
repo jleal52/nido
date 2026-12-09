@@ -76,10 +76,15 @@ to the real one).
 Instead of a Claude account, a session can use utebo/ia (like the `claude-ia` script): you choose
 it when creating the session, with its model. Its Claude configuration lives apart
 (`~/.claude-ia`), it does not count towards the accounts' usage and account switching leaves it
-alone. The key (`sk-utebo-…`) is set once (web, app or `nido utebo clave`), kept as a remembered
-secret of the computer and shared, encrypted, with the other computers of the group; a computer
-without it imports `~/.config/claude-ia/clave` once, if it exists. The session only gets it in its
-environment. Another server: `NIDO_UTEBO_URL` (default `https://ia.utebo.net`).
+alone. The key (`sk-utebo-…`) is set once (web, app or `nido utebo clave`), kept in its own file
+(it is not one of the secrets sessions ask for) and shared, encrypted, with the other computers of
+the group; a computer without it imports `~/.config/claude-ia/clave` once, if it exists and
+utebo/ia accepts it (whatever the group has wins over it). The session only gets it in its
+environment, so everything it launches (commands, tools) has it too. Running sessions keep the
+key they started with until they restart. Removing a computer from the group does not take away
+the key it already had: change the key if needed. The context window given to Claude Code is the
+one utebo/ia reports for the model or, if it reports none, 128000 tokens (`NIDO_UTEBO_CONTEXT` for
+another). Another server: `NIDO_UTEBO_URL` (default `https://ia.utebo.net`).
 
 ### From Windows Terminal
 

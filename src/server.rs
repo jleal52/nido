@@ -788,7 +788,6 @@ impl AppState {
         let secrets = Arc::new(crate::secrets::Store::new(secrets_dir));
         let utebo = Arc::new(crate::utebo::Utebo::new(
             &paths.state,
-            secrets.clone(),
             crate::utebo::base_url(),
         ));
         let plans = Arc::new(crate::plan::Plans::new(paths.state.clone()));
@@ -945,7 +944,7 @@ impl AppState {
                 // cambio.
                 if let Some(l) = link
                     .as_ref()
-                    .filter(|l| default_account(l, &self.paths.home))
+                    .filter(|l| s.provider.is_none() && default_account(l, &self.paths.home))
                 {
                     limit_checks.push(l.clone());
                 }
@@ -965,6 +964,10 @@ impl AppState {
                     session: s.id.clone(),
                     kind: AlertKind::Waiting,
                 });
+            }
+            // Se ha quedado esperando: puede ser el aviso del clasificador del modo auto.
+            if alive && status.as_deref() == Some("waiting") && prev.as_deref() != Some("waiting") {
+                self.watch_classifier_notice(&s.id, &s.name);
             }
             // La pregunta de una sesión que ya no vive se cierra: su Claude no puede recibir la
             // ruta.
@@ -1245,6 +1248,38 @@ impl AppState {
         }
     }
 
+    /// La sesión `id` acaba de quedarse esperando: si es por el aviso del clasificador del modo
+    /// auto (`prompt::classifier_notice`), se quita. Se mira unos segundos: la pantalla puede
+    /// llegar después que el estado.
+    fn watch_classifier_notice(&self, id: &str, name: &str) {
+        let Some(st) = self.this.upgrade() else {
+            return;
+        };
+        let (id, name) = (id.to_owned(), name.to_owned());
+        tokio::spawn(async move {
+            let hello = Hello {
+                role: Role::Viewer,
+                cols: 80,
+                rows: 24,
+            };
+            let Ok(stream) = holder_connect(&st, &id, hello).await else {
+                return;
+            };
+            let (rd, wr) = crate::ipc::split(stream);
+            let mut scr = prompt::Screen::new(rd, wr);
+            for _ in 0..10 {
+                let Ok(text) = scr.screen().await else {
+                    return;
+                };
+                if prompt::classifier_notice(&text) {
+                    dismiss_classifier_notice(&st, &id, &name, &mut scr).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
     /// El modelo de la sesión `id` para enseñarlo: el que le puso nido, si Claude no ha
     /// contestado después; si no, el de su última respuesta (lo último que leyó
     /// `refresh_models`; aquí no se lee nada).
@@ -1292,45 +1327,67 @@ pub async fn register_mcp(st: Arc<AppState>) {
             &st.paths.home,
         )
     };
-    // La de utebo/ia, si ya hay clave (aunque aún no haya sesiones con ella).
+    // La de utebo/ia, si ya hay clave (aunque aún no haya sesiones con ella), con su cerrojo:
+    // crear o arrancar una sesión de utebo/ia no la registra a la vez.
     let utebo = Some(crate::utebo::config_dir(&st.paths.home));
     if st.utebo.has_key() && !dirs.contains(&utebo) {
-        dirs.push(utebo);
+        dirs.push(utebo.clone());
     }
-    register_mcp_in(&st, dirs).await;
+    let mut utebo_done = if dirs.contains(&utebo) {
+        Some(st.utebo.mcp_registered.lock().await)
+    } else {
+        None
+    };
+    let ok = register_mcp_in(&st, dirs).await;
+    if let Some(done) = utebo_done.as_mut() {
+        **done = ok.contains(&utebo);
+    }
 }
 
-/// La configuración de Claude de las sesiones de utebo/ia (`~/.claude-ia`), con el MCP de nido:
-/// una vez por arranque de nido (ver `register_mcp`).
-async fn register_utebo_mcp(st: &AppState) {
-    if !launch::mcp_on(&st.paths)
-        || !registers_mcp(
-            std::env::var_os("NIDO_HOME"),
-            std::env::var("NIDO_REGISTER_MCP").ok(),
-        )
-    {
-        return;
-    }
-    let mut done = st.utebo.mcp_registered.lock().await;
-    if *done {
-        return;
-    }
-    register_mcp_in(st, vec![Some(crate::utebo::config_dir(&st.paths.home))]).await;
-    *done = true;
+/// La configuración de Claude de las sesiones de utebo/ia (`~/.claude-ia`), con el MCP de nido
+/// (su channel lo necesita registrado allí), en segundo plano: hasta que salga bien, una vez por
+/// arranque de nido (ver `register_mcp`), y de una en una.
+pub(crate) fn register_utebo_mcp(st: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if !launch::mcp_on(&st.paths)
+            || !registers_mcp(
+                std::env::var_os("NIDO_HOME"),
+                std::env::var("NIDO_REGISTER_MCP").ok(),
+            )
+        {
+            return;
+        }
+        let mut done = st.utebo.mcp_registered.lock().await;
+        if *done {
+            return;
+        }
+        let dir = Some(crate::utebo::config_dir(&st.paths.home));
+        *done = register_mcp_in(&st, vec![dir.clone()]).await.contains(&dir);
+    })
 }
 
-/// Registra `nido mcp` en estas configuraciones de Claude, y dice cómo fue.
-async fn register_mcp_in(st: &AppState, dirs: Vec<Option<PathBuf>>) {
+/// Lo que esperan crear o arrancar una sesión de utebo/ia a que se registre el MCP de nido en
+/// `~/.claude-ia`: si tarda más, sigue en segundo plano y la sesión arranca igual (sin channel
+/// si aún no está).
+const UTEBO_MCP_WAIT: Duration = Duration::from_secs(3);
+
+async fn wait_utebo_mcp(st: &Arc<AppState>) {
+    let _ = tokio::time::timeout(UTEBO_MCP_WAIT, register_utebo_mcp(st.clone())).await;
+}
+
+/// Registra `nido mcp` en estas configuraciones de Claude, y dice cómo fue. Devuelve en cuáles
+/// está (ya estaba, se ha puesto, o hay otro de otro ámbito que no se toca).
+async fn register_mcp_in(st: &AppState, dirs: Vec<Option<PathBuf>>) -> Vec<Option<PathBuf>> {
     let path = std::env::var_os("PATH");
     let Some(program) = claude::find_program(path.as_deref(), &st.paths.home) else {
         eprintln!("nido: no encuentro claude: el MCP de nido no se registra");
-        return;
+        return Vec::new();
     };
     let nido = match launch::nido_exe() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("nido: no se pudo registrar el MCP en Claude: sin la ruta de nido ({e})");
-            return;
+            return Vec::new();
         }
     };
     // En una carpeta neutra: el `.mcp.json` de donde se arrancó nido no cuenta.
@@ -1346,8 +1403,14 @@ async fn register_mcp_in(st: &AppState, dirs: Vec<Option<PathBuf>>) {
         tokio::task::spawn_blocking(move || claude::ensure_mcp_registered(&cli, &nido, &dirs))
             .await
             .unwrap_or_default();
+    let mut ok = Vec::new();
     for (dir, r) in done {
-        let profile = dir.map_or_else(|| "~/.claude".to_owned(), |d| d.display().to_string());
+        let profile = dir
+            .as_ref()
+            .map_or_else(|| "~/.claude".to_owned(), |d| d.display().to_string());
+        if !matches!(r, claude::Registration::Failed(_)) {
+            ok.push(dir);
+        }
         match r {
             claude::Registration::Already => {}
             claude::Registration::Added => {
@@ -1368,6 +1431,7 @@ async fn register_mcp_in(st: &AppState, dirs: Vec<Option<PathBuf>>) {
             }
         }
     }
+    ok
 }
 
 /// ¿Registra este nido su MCP en Claude? No si es uno de pruebas o de demostración (con
@@ -1435,7 +1499,9 @@ pub fn spawn_startup_watch(state: Arc<AppState>) {
             let (channel, old) = {
                 let (paths, s) = (state.paths.clone(), s.clone());
                 tokio::task::spawn_blocking(move || {
-                    let channel = launch::holder_config(&paths, &s, 80, 24).channel;
+                    // Una que no arranca (utebo/ia sin clave) no tiene channel.
+                    let channel =
+                        launch::holder_config(&paths, &s, 80, 24).is_ok_and(|c| c.channel);
                     let old = !channel
                         && launch::channel_launch(&paths, &s.argv)
                             == launch::ChannelLaunch::OldClaude;
@@ -1628,6 +1694,10 @@ async fn watch_held(
                 .max(deadline);
         }
         was_trust = trust;
+        if prompt::classifier_notice(&text) {
+            dismiss_classifier_notice(st, id, &name, s).await;
+            continue;
+        }
         match prompt::startup(&text) {
             Startup::Accept if !accepted => {
                 // De uno en uno, y mirando otra vez ya con el turno: otro que mire la misma
@@ -1720,6 +1790,17 @@ async fn watch_held(
 }
 
 type HolderScreen = prompt::Screen<crate::ipc::ReadHalf, crate::ipc::WriteHalf>;
+
+/// Quita el aviso del clasificador del modo auto de la pantalla de `id` (`scr`), con su turno:
+/// es de Claude Code, no una pregunta para el usuario.
+async fn dismiss_classifier_notice(st: &AppState, id: &str, name: &str, scr: &mut HolderScreen) {
+    let _one = st.turn(id).await;
+    match prompt::dismiss_classifier_notice(scr).await {
+        Ok(0) => {}
+        Ok(_) => eprintln!("nido: {name}: quitado el aviso del clasificador del modo auto"),
+        Err(e) => eprintln!("nido: {name}: no se pudo quitar el aviso del clasificador: {e}"),
+    }
+}
 
 /// Cada cuánto mira `keep_held` (`elapsed`: desde que empezó): cada segundo el primer minuto, y
 /// luego cada cinco (al restaurar puede haber muchas retenidas).
@@ -2965,6 +3046,15 @@ pub fn background_json(bg: &prompt::Background) -> serde_json::Value {
 
 /// La sesión va con la cuenta de Claude que cambia nido: sin perfil propio (`account`) y con la
 /// configuración de siempre (`~/.claude`).
+/// El enlace a Claude de la sesión `s` si es de la cuenta de Claude por defecto: no si es de
+/// utebo/ia (por su marca, aunque su perfil fuera otro).
+fn claude_account(s: &Session, home: &std::path::Path) -> Option<ClaudeLink> {
+    if s.provider.is_some() {
+        return None;
+    }
+    s.claude.clone().filter(|l| default_account(l, home))
+}
+
 fn default_account(link: &ClaudeLink, home: &std::path::Path) -> bool {
     link.account.is_none()
         && link
@@ -3062,8 +3152,10 @@ fn spawn_background(state: Arc<AppState>) {
                 let links: Vec<ClaudeLink> = {
                     let reg = state.registry.lock().await;
                     new.iter()
-                        .filter_map(|id| reg.get(id).and_then(|x| x.claude.clone()))
-                        .filter(|l| default_account(l, &state.paths.home))
+                        .filter_map(|id| {
+                            reg.get(id)
+                                .and_then(|x| claude_account(x, &state.paths.home))
+                        })
                         .collect()
                 };
                 if !links.is_empty() {
@@ -3425,6 +3517,39 @@ fn utebo_view(key: bool, models: &[crate::utebo::Model]) -> Response {
     Json(serde_json::json!({ "key": key, "models": models })).into_response()
 }
 
+/// Lo mismo tras cambiar la clave, con un aviso (`notice`) si hay sesiones de utebo/ia en marcha
+/// en este equipo: siguen con la clave de su arranque hasta que se reinicien.
+async fn utebo_changed(st: &AppState, key: bool) -> Response {
+    let models = st.utebo.models().await;
+    let running = {
+        let reg = st.registry.lock().await;
+        reg.sessions()
+            .iter()
+            .filter(|s| s.provider.is_some() && launch::is_alive(&st.paths, &s.id))
+            .count()
+    };
+    let mut v = serde_json::json!({ "key": key, "models": models });
+    if running > 0 {
+        v["notice"] = crate::utebo::running_notice(key, running).into();
+    }
+    Json(v).into_response()
+}
+
+/// `set_key` o `delete_key` (`key`: la nueva; `None`, borrarla), fuera de los hilos de tokio.
+/// `Ok(false)`: otra versión más nueva llegó a la vez.
+async fn utebo_store(st: &AppState, key: Option<String>) -> std::io::Result<bool> {
+    let utebo = st.utebo.clone();
+    tokio::task::spawn_blocking(move || {
+        let at = utebo.next_at();
+        match key {
+            Some(k) => utebo.set_key(&k, at),
+            None => utebo.delete_key(at),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// `GET /api/v1/utebo`: `{key: bool, models: [{id, name}]}`.
 async fn api_utebo(State(st): State<Arc<AppState>>) -> Response {
     let models = st.utebo.models().await;
@@ -3457,26 +3582,26 @@ async fn api_utebo_key(State(st): State<Arc<AppState>>, body: Bytes) -> Response
             );
         }
     }
-    if let Err(e) = st.utebo.set_key(&key, st.utebo.next_at()) {
-        return error(
+    match utebo_store(&st, Some(key)).await {
+        Ok(true) => utebo_changed(&st, true).await,
+        Ok(false) => error(StatusCode::CONFLICT, crate::utebo::CHANGED_MEANWHILE),
+        Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("no se pudo guardar la clave de utebo/ia: {e}"),
-        );
+        ),
     }
-    let models = st.utebo.models().await;
-    utebo_view(true, &models)
 }
 
 /// `DELETE /api/v1/utebo/key`: la quita aquí y (con el cambio) en los demás equipos del grupo.
 async fn api_utebo_key_delete(State(st): State<Arc<AppState>>) -> Response {
-    if let Err(e) = st.utebo.delete_key(st.utebo.next_at()) {
-        return error(
+    match utebo_store(&st, None).await {
+        Ok(true) => utebo_changed(&st, false).await,
+        Ok(false) => error(StatusCode::CONFLICT, crate::utebo::CHANGED_MEANWHILE),
+        Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("no se pudo quitar la clave de utebo/ia: {e}"),
-        );
+        ),
     }
-    let models = st.utebo.models().await;
-    utebo_view(false, &models)
 }
 
 /// El modelo de una sesión de utebo/ia (`want`, uno de su lista): en marcha, se escribe
@@ -4080,8 +4205,7 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
             .lock()
             .await
             .get(&s.id)
-            .and_then(|x| x.claude.clone())
-            .filter(|l| default_account(l, &st.paths.home));
+            .and_then(|x| claude_account(x, &st.paths.home));
         let stopped = link
             .and_then(|l| {
                 let config = l
@@ -4238,6 +4362,14 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
             if !crate::utebo::valid_model(&model) {
                 return error(StatusCode::BAD_REQUEST, crate::utebo::BAD_MODEL);
             }
+            // Si se sabe qué modelos tiene utebo/ia, uno de ellos.
+            if st
+                .utebo
+                .listed_models()
+                .is_some_and(|l| !l.iter().any(|m| m.id == model))
+            {
+                return error(StatusCode::BAD_REQUEST, crate::utebo::BAD_MODEL);
+            }
             // Solo un Claude nuevo: su conversación vive en `~/.claude-ia`.
             if !req.command.is_empty() || req.claude_session_id.is_some() {
                 return error(
@@ -4303,7 +4435,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
     };
     // Su configuración de Claude, con el MCP de nido (su channel lo necesita registrado allí).
     if session.provider.is_some() {
-        register_utebo_mcp(&st).await;
+        wait_utebo_mcp(&st).await;
     }
     let created = match st.registry.lock().await.add(session) {
         Ok(s) => s,
@@ -5102,7 +5234,7 @@ async fn api_start(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> R
         if !st.utebo.has_key() {
             return error(StatusCode::CONFLICT, crate::utebo::MISSING_KEY);
         }
-        register_utebo_mcp(&st).await;
+        wait_utebo_mcp(&st).await;
     }
     match start_session(&st, &s.id).await {
         Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
@@ -6138,6 +6270,11 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                     screen_pending = false;
                     let text = String::from_utf8_lossy(&b).into_owned();
                     if last_screen.as_deref() != Some(text.as_str()) {
+                        // El aviso del clasificador del modo auto no se enseña como pregunta: se
+                        // quita (por si su Claude no dijo que esperaba, ver `scan`).
+                        if prompt::classifier_notice(&text) {
+                            st.watch_classifier_notice(&id, &id);
+                        }
                         // El menú que haya (preguntas, permisos…), para contestarlo con botones.
                         let mut menu = prompt::parse(&text);
                         if last_ask.is_none()
@@ -6228,6 +6365,29 @@ mod tests {
             &link(Some(crate::utebo::config_dir(home))),
             home
         ));
+        // Por su marca, aunque su perfil fuera el de siempre.
+        let mut s = Session {
+            id: "aaaa1111".into(),
+            name: "ia".into(),
+            cwd: "/w".into(),
+            argv: vec!["claude".into()],
+            env: vec![],
+            autostart: false,
+            created: 0,
+            claude: Some(link(None)),
+            folder: None,
+            finished: 0,
+            stopped: 0,
+            seen: 0,
+            opened_by: None,
+            alerts: vec![],
+            provider: None,
+        };
+        assert_eq!(claude_account(&s, home), Some(link(None)));
+        s.provider = Some(crate::utebo::Provider::Utebo {
+            model: "glm".into(),
+        });
+        assert_eq!(claude_account(&s, home), None);
     }
 
     /// Lo que corre en `apply_group` entre la primera mirada a `board_kids` y la baja en

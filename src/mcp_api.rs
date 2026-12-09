@@ -2301,6 +2301,14 @@ async fn tool_open(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
             "el modelo pasa de {MAX_MODEL} caracteres"
         )));
     }
+    // La hija es de Claude: un modelo de utebo/ia no lo conoce.
+    if let Some(m) = model.as_deref()
+        && st.utebo.is_model(m)
+    {
+        return Err(bad_request(format!(
+            "«{m}» es un modelo de utebo/ia: open abre sesiones de Claude"
+        )));
+    }
     if a.prompt.trim().is_empty() {
         return Err(bad_request("falta el mensaje".into()));
     }

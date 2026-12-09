@@ -4,10 +4,12 @@
 //!
 //! - **La marca:** cada sesión lleva `Session::provider` con su modelo; su `ClaudeLink` apunta a
 //!   `~/.claude-ia` (así no cuenta como de la cuenta de Claude: ver `server::default_account`).
-//! - **La clave:** un secreto recordado del equipo (`equipo/utebo-ia`, ver `secrets.rs`), que solo
-//!   lee el guardián al arrancar la sesión y le pone en su entorno (`session_env`): nunca en la
-//!   orden, el registro, la vista ni los errores. Su versión (`{at, set}`, sin la clave) va aparte
-//!   en `<state>/utebo.json`; borrarla deja la hora del borrado (lápida).
+//! - **La clave:** en su propio fichero (`<state>/secrets/utebo/clave`, 0600), fuera de los
+//!   secretos que piden las sesiones (ni `secret`, ni `nido secrets run`, ni la lista la ven), pero
+//!   dentro de la carpeta que ningún Claude de nido puede leer. Solo la lee el guardián al arrancar
+//!   la sesión y le pone en su entorno (`session_env`): nunca en la orden, el registro, la vista ni
+//!   los errores. Su versión (`{at, set, fp}`, sin la clave) va aparte en `<state>/utebo.json`;
+//!   borrarla deja la hora del borrado (lápida).
 //! - **El reparto:** entre los equipos del grupo, por el canal cifrado entre nidos
 //!   (`e2e::MODE_PEER`, método [`SYNC_METHOD`]). Primero solo la versión; la clave viaja solo a
 //!   quien va por detrás, y gana la más nueva (también un borrado). Ver [`Utebo::sync_with`].
@@ -32,10 +34,14 @@ pub const DEFAULT_MODEL: &str = "coder";
 pub const FAST_MODEL: &str = "chat-fast";
 /// Cómo empiezan las claves de utebo/ia.
 pub const KEY_PREFIX: &str = "sk-utebo-";
-/// El nombre del secreto recordado del equipo con la clave.
-pub const KEY_SECRET: &str = "utebo-ia";
-/// Quién la guardó, en la lista de secretos recordados.
-const KEY_BY: &str = "utebo/ia";
+/// La ventana de contexto que Claude Code da a los modelos de utebo/ia si `/v1/models` no la
+/// dice (Claude Code no los conoce y supondría 1M): una prudente, que se cambia con
+/// [`CONTEXT_ENV`].
+pub const DEFAULT_CONTEXT: u64 = 128_000;
+/// Otra ventana de contexto por defecto (en tokens).
+pub const CONTEXT_ENV: &str = "NIDO_UTEBO_CONTEXT";
+/// Lo que se acepta como ventana de contexto (de `/v1/models` o de [`CONTEXT_ENV`]).
+const CONTEXT_RANGE: std::ops::RangeInclusive<u64> = 8_000..=10_000_000;
 /// La configuración de Claude Code de estas sesiones, en la carpeta del usuario.
 pub const CONFIG_DIR: &str = ".claude-ia";
 /// El método del canal entre nidos con el que se reparte la clave.
@@ -59,6 +65,43 @@ pub const MISSING_KEY: &str = "falta la clave de utebo/ia: ponla en el panel de 
 pub const BAD_KEY: &str = "la clave de utebo/ia no es válida";
 pub const BAD_FORMAT: &str = "la clave de utebo/ia tiene que empezar por sk-utebo-";
 pub const BAD_MODEL: &str = "ese modelo de utebo/ia no existe";
+pub const NO_CLAUDE: &str = "una sesión de utebo/ia tiene que ser de Claude";
+pub const CHANGED_MEANWHILE: &str =
+    "la clave de utebo/ia acaba de cambiar desde otro equipo: vuelve a mirarla";
+
+/// El aviso tras cambiar la clave (`set`: puesta; si no, quitada) con `n` sesiones de utebo/ia en
+/// marcha en este equipo.
+pub fn running_notice(set: bool, n: usize) -> String {
+    if set {
+        format!(
+            "las sesiones de utebo/ia en marcha ({n}) siguen con la clave anterior hasta que se reinicien"
+        )
+    } else {
+        format!(
+            "las sesiones de utebo/ia en marcha ({n}) siguen con la clave hasta que se reinicien"
+        )
+    }
+}
+
+/// Dónde guarda este equipo la clave (`state`: la carpeta de estado de nido).
+pub fn key_file(state: &Path) -> PathBuf {
+    state.join("secrets").join("utebo").join("clave")
+}
+
+/// La huella corta de una clave (8 cifras hex de su SHA-256): para desempatar dos versiones con
+/// la misma hora sin enseñar la clave.
+pub fn fingerprint(key: &str) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(key.as_bytes());
+    d[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// La ventana de contexto por defecto: la de [`CONTEXT_ENV`] si vale, o [`DEFAULT_CONTEXT`].
+pub fn default_context_from(v: Option<String>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| CONTEXT_RANGE.contains(n))
+        .unwrap_or(DEFAULT_CONTEXT)
+}
 
 /// De quién es la IA de una sesión de Claude que no usa una cuenta de Claude.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +166,34 @@ pub fn clean_key(raw: &str) -> Result<String, &'static str> {
 pub struct Model {
     pub id: String,
     pub name: String,
+    /// Su ventana de contexto (tokens), si `/v1/models` la dice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+}
+
+/// El cliente HTTP para utebo/ia: sin seguir redirecciones (la clave va en una cabecera, y a
+/// otro sitio no tiene que ir).
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("nido/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CHECK_TIMEOUT)
+        .build()
+        .expect("cliente HTTP")
+}
+
+/// La ventana de contexto que dice `/v1/models` de un modelo (según el servidor, con un nombre u
+/// otro), si es razonable.
+fn context_of(m: &serde_json::Value) -> Option<u64> {
+    [
+        "max_input_tokens",
+        "context_window",
+        "context_length",
+        "max_model_len",
+    ]
+    .iter()
+    .find_map(|k| m[*k].as_u64())
+    .filter(|n| CONTEXT_RANGE.contains(n))
 }
 
 /// Por qué no se tiene la lista de modelos.
@@ -187,6 +258,7 @@ pub async fn fetch_models(
                     Some(Model {
                         id: id.to_owned(),
                         name: name.chars().take(80).collect(),
+                        context: context_of(m),
                     })
                 })
                 .collect()
@@ -195,11 +267,26 @@ pub async fn fetch_models(
     Ok(models)
 }
 
-/// La versión de la clave en este equipo: cuándo cambió (ms; 0: nunca supo nada) y si hay.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// La versión de la clave en este equipo: cuándo cambió (ms; 0: nunca supo nada), si hay y su
+/// huella ([`fingerprint`]; vacía sin clave).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     pub at: u64,
     pub set: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fp: String,
+}
+
+impl Version {
+    /// Con qué se comparan: la hora; a la misma hora, un borrado gana a una clave, y de dos claves
+    /// la de huella mayor. Así dos equipos que la cambian a la vez acaban con la misma.
+    fn rank(&self) -> (u64, bool, &str) {
+        (self.at, !self.set, &self.fp)
+    }
+
+    pub fn newer_than(&self, other: &Version) -> bool {
+        self.rank() > other.rank()
+    }
 }
 
 /// Lo que se cuentan dos equipos ([`SYNC_METHOD`]): su versión y, solo si el otro va por detrás,
@@ -209,6 +296,8 @@ pub struct KeyMsg {
     pub at: u64,
     #[serde(default)]
     pub set: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -221,6 +310,7 @@ impl std::fmt::Debug for KeyMsg {
         f.debug_struct("KeyMsg")
             .field("at", &self.at)
             .field("set", &self.set)
+            .field("fp", &self.fp)
             .field("key", &self.key.as_ref().map(|_| "…"))
             .field("need", &self.need)
             .finish()
@@ -228,12 +318,25 @@ impl std::fmt::Debug for KeyMsg {
 }
 
 impl KeyMsg {
-    fn of(v: Version) -> Self {
+    fn of(v: &Version) -> Self {
         KeyMsg {
             at: v.at,
             set: v.set,
+            fp: v.fp.clone(),
             key: None,
             need: false,
+        }
+    }
+
+    fn version(&self) -> Version {
+        Version {
+            at: self.at,
+            set: self.set,
+            fp: if self.set {
+                self.fp.clone()
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -245,10 +348,24 @@ struct Models {
     next: Option<Instant>,
 }
 
+/// Cómo fue importar la clave del script `claude-ia` ([`Utebo::import_legacy`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Import {
+    /// Importada.
+    Done,
+    /// Nada que importar (ya hay versión aquí, no hay fichero, no es una clave o utebo/ia no la
+    /// acepta): no se vuelve a intentar.
+    Nothing,
+    /// No se pudo comprobar con utebo/ia: más tarde.
+    Later,
+}
+
 /// La clave y los modelos de utebo/ia de este equipo.
 pub struct Utebo {
-    secrets: Arc<crate::secrets::Store>,
     state_dir: PathBuf,
+    key_file: PathBuf,
+    /// Si hay clave (para no leer el fichero en cada vista); `None`: aún no se ha mirado.
+    has: Mutex<Option<bool>>,
     base_url: Mutex<String>,
     http: reqwest::Client,
     models: Mutex<Models>,
@@ -257,17 +374,20 @@ pub struct Utebo {
     /// Cambiar la clave y su versión, de uno en uno.
     lock: Mutex<()>,
     changed: watch::Sender<u64>,
-    /// Si ya se registró el MCP de nido en `~/.claude-ia` en este arranque de nido.
+    /// Si ya está registrado el MCP de nido en `~/.claude-ia` en este arranque de nido (y, con el
+    /// cerrojo, que se registra de uno en uno: ver `server::register_utebo_mcp`).
     pub mcp_registered: tokio::sync::Mutex<bool>,
 }
 
 impl Utebo {
-    pub fn new(state_dir: &Path, secrets: Arc<crate::secrets::Store>, base_url: String) -> Self {
+    /// `state_dir`: la carpeta de estado de nido (la clave va en [`key_file`]).
+    pub fn new(state_dir: &Path, base_url: String) -> Self {
         Utebo {
-            secrets,
             state_dir: state_dir.to_owned(),
+            key_file: key_file(state_dir),
+            has: Mutex::new(None),
             base_url: Mutex::new(base_url),
-            http: crate::oauth::client(),
+            http: http_client(),
             models: Mutex::new(Models::default()),
             fetching: tokio::sync::Mutex::new(()),
             lock: Mutex::new(()),
@@ -301,11 +421,15 @@ impl Utebo {
 
     /// La clave, si este equipo la tiene.
     pub fn key(&self) -> Option<String> {
-        read_key(&self.secrets)
+        let key = read_key(&self.key_file);
+        *self.has.lock().expect("utebo") = Some(key.is_some());
+        key
     }
 
+    /// Si este equipo tiene la clave (sin leerla cada vez).
     pub fn has_key(&self) -> bool {
-        self.key().is_some()
+        let known = *self.has.lock().expect("utebo");
+        known.unwrap_or_else(|| self.key().is_some())
     }
 
     fn stored_version(&self) -> Version {
@@ -315,35 +439,44 @@ impl Utebo {
             .unwrap_or_default()
     }
 
-    /// La versión de la clave aquí. Si se olvidó el secreto por otro lado (`nido secrets forget`),
-    /// la misma: es un borrado solo de este equipo, sin lápida (no llega a los demás como
-    /// borrado; aquí no hay clave que darles, y una más nueva del grupo sí entra).
+    /// La versión de la clave aquí.
     pub fn version(&self) -> Version {
         self.stored_version()
     }
 
-    fn write_version(&self, v: Version) -> io::Result<()> {
+    fn write_version(&self, v: &Version) -> io::Result<()> {
         std::fs::create_dir_all(&self.state_dir)?;
-        let json = serde_json::to_vec(&v).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(v).map_err(io::Error::other)?;
         crate::secrets::write_private(&self.version_file(), &json)
     }
 
+    /// La clave en su fichero, con sus carpetas solo para el usuario.
+    fn write_key(&self, key: &str) -> io::Result<()> {
+        let dir = self.key_file.parent().expect("carpeta de la clave");
+        crate::sys::create_private_dir_all(dir)?;
+        if let Some(secrets) = dir.parent() {
+            crate::sys::private_dir(secrets)?;
+        }
+        crate::sys::private_dir(dir)?;
+        crate::sys::write_private_atomic(&self.key_file, key.as_bytes())
+    }
+
     /// Guarda la clave (ya limpia) con la versión `at`, si es más nueva que la de aquí.
-    /// Devuelve si se guardó.
+    /// Devuelve si se guardó. Toca el disco: fuera de los hilos de tokio.
     pub fn set_key(&self, key: &str, at: u64) -> io::Result<bool> {
         let key = clean_key(key).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let _one = self.lock.lock().expect("utebo");
-        if at <= self.stored_version().at {
+        let new = Version {
+            at,
+            set: true,
+            fp: fingerprint(&key),
+        };
+        if !new.newer_than(&self.stored_version()) {
             return Ok(false);
         }
-        self.secrets.save_team(
-            KEY_SECRET,
-            key.as_bytes(),
-            crate::secrets::Remember::Always,
-            KEY_BY,
-            crate::registry::now_ms(),
-        )?;
-        self.write_version(Version { at, set: true })?;
+        self.write_key(&key)?;
+        self.write_version(&new)?;
+        *self.has.lock().expect("utebo") = Some(true);
         self.changed.send_modify(|n| *n += 1);
         Ok(true)
     }
@@ -351,11 +484,20 @@ impl Utebo {
     /// Borra la clave con la versión `at` (la lápida), si es más nueva que la de aquí.
     pub fn delete_key(&self, at: u64) -> io::Result<bool> {
         let _one = self.lock.lock().expect("utebo");
-        if at <= self.stored_version().at {
+        let new = Version {
+            at,
+            set: false,
+            fp: String::new(),
+        };
+        if !new.newer_than(&self.stored_version()) {
             return Ok(false);
         }
-        self.secrets.forget(KEY_SECRET)?;
-        self.write_version(Version { at, set: false })?;
+        match std::fs::remove_file(&self.key_file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        self.write_version(&new)?;
+        *self.has.lock().expect("utebo") = Some(false);
         self.changed.send_modify(|n| *n += 1);
         Ok(true)
     }
@@ -365,38 +507,39 @@ impl Utebo {
         crate::registry::now_ms().max(self.stored_version().at + 1)
     }
 
-    /// La clave del script `claude-ia` (`file`, `~/.config/claude-ia/clave`), una vez: si este
-    /// equipo aún no sabe nada de la clave. Con la fecha del fichero como versión: una clave
-    /// puesta (o borrada) después en el grupo le gana.
-    pub fn import_legacy(&self, file: &Path) -> bool {
+    /// La clave del script `claude-ia` (`file`, `~/.config/claude-ia/clave`), si este equipo aún
+    /// no sabe nada de la clave y utebo/ia la acepta. Con la versión más vieja posible (1): una
+    /// clave puesta (o borrada) en el grupo le gana siempre.
+    pub async fn import_legacy(&self, file: &Path) -> Import {
         if self.stored_version().at != 0 || self.has_key() {
-            return false;
+            return Import::Nothing;
         }
         let Ok(meta) = std::fs::metadata(file) else {
-            return false;
+            return Import::Nothing;
         };
         if !meta.is_file() || meta.len() > 2 * MAX_KEY as u64 {
-            return false;
+            return Import::Nothing;
         }
         let Some(key) = std::fs::read_to_string(file)
             .ok()
             .and_then(|raw| clean_key(&raw).ok())
         else {
-            return false;
+            return Import::Nothing;
         };
-        let now = crate::registry::now_ms();
-        let at = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(1, |d| d.as_millis() as u64)
-            .clamp(1, now.max(1));
-        self.set_key(&key, at).unwrap_or(false)
+        match self.check(&key).await {
+            Ok(_) => {}
+            Err(CheckError::Unauthorized) => return Import::Nothing,
+            Err(CheckError::Other(_)) => return Import::Later,
+        }
+        // Mientras se comprobaba, pudo llegar otra del grupo: `set_key` solo la guarda si gana.
+        match self.set_key(&key, 1) {
+            Ok(true) => Import::Done,
+            _ => Import::Nothing,
+        }
     }
 
-    /// La lista que se conoce (la última que se trajo, también de antes de arrancar); sin
-    /// ninguna, el modelo por defecto.
-    pub fn known_models(&self) -> Vec<Model> {
+    /// La lista que se trajo de utebo/ia la última vez (también de antes de arrancar), si hay.
+    pub fn listed_models(&self) -> Option<Vec<Model>> {
         let mut m = self.models.lock().expect("utebo");
         if m.list.is_none() {
             m.list = std::fs::read(self.models_file())
@@ -404,12 +547,23 @@ impl Utebo {
                 .and_then(|b| serde_json::from_slice::<Vec<Model>>(&b).ok())
                 .filter(|l| !l.is_empty());
         }
-        m.list.clone().unwrap_or_else(|| {
+        m.list.clone()
+    }
+
+    /// La lista que se conoce ([`Utebo::listed_models`]); sin ninguna, el modelo por defecto.
+    pub fn known_models(&self) -> Vec<Model> {
+        self.listed_models().unwrap_or_else(|| {
             vec![Model {
                 id: DEFAULT_MODEL.into(),
                 name: DEFAULT_MODEL.into(),
+                context: None,
             }]
         })
+    }
+
+    /// ¿Es `id` un modelo de utebo/ia (de la lista que se conoce)?
+    pub fn is_model(&self, id: &str) -> bool {
+        self.known_models().iter().any(|m| m.id == id)
     }
 
     fn remember_models(&self, list: &[Model]) {
@@ -437,6 +591,7 @@ impl Utebo {
                 .is_none_or(|n| Instant::now() >= n)
         };
         if due(self)
+            && self.has_key()
             && let Some(key) = self.key()
         {
             let _one = self.fetching.lock().await;
@@ -462,31 +617,33 @@ impl Utebo {
 
     /// Lo que contesta este equipo a otro que le cuenta su versión (`msg`): si la suya es más
     /// nueva, la toma (si es un borrado, ya; si no, con la clave, o pidiéndola con `need`); si es
-    /// más vieja, le da la de aquí (con la clave, si hay).
+    /// más vieja, le da la de aquí (con la clave, si hay). Toca el disco: fuera de los hilos de
+    /// tokio.
     pub fn answer(&self, msg: KeyMsg) -> KeyMsg {
         let mine = self.version();
         if msg.at > crate::registry::now_ms() + FUTURE_MS {
-            return KeyMsg::of(mine);
+            return KeyMsg::of(&mine);
         }
-        if msg.at > mine.at {
+        let theirs = msg.version();
+        if theirs.newer_than(&mine) {
             if !msg.set {
                 return match self.delete_key(msg.at) {
-                    Ok(_) => KeyMsg::of(self.version()),
-                    Err(_) => KeyMsg::of(mine),
+                    Ok(_) => KeyMsg::of(&self.version()),
+                    Err(_) => KeyMsg::of(&mine),
                 };
             }
             if let Some(key) = msg.key.as_deref().and_then(|k| clean_key(k).ok())
                 && self.set_key(&key, msg.at).is_ok()
             {
-                return KeyMsg::of(self.version());
+                return KeyMsg::of(&self.version());
             }
             return KeyMsg {
                 need: true,
-                ..KeyMsg::of(mine)
+                ..KeyMsg::of(&mine)
             };
         }
-        let mut out = KeyMsg::of(mine);
-        if msg.at < mine.at && mine.set {
+        let mut out = KeyMsg::of(&mine);
+        if mine.newer_than(&theirs) && mine.set {
             out.key = self.key();
         }
         out
@@ -494,7 +651,9 @@ impl Utebo {
 
     /// Lo que se aprende de una respuesta: su versión, si es más nueva. `true` si cambió algo.
     fn adopt(&self, reply: &KeyMsg) -> bool {
-        if reply.at <= self.version().at || reply.at > crate::registry::now_ms() + FUTURE_MS {
+        if reply.at > crate::registry::now_ms() + FUTURE_MS
+            || !reply.version().newer_than(&self.version())
+        {
             return false;
         }
         if !reply.set {
@@ -506,56 +665,83 @@ impl Utebo {
         }
     }
 
+    /// [`Utebo::adopt`], fuera de los hilos de tokio.
+    async fn adopt_blocking(self: &Arc<Self>, reply: KeyMsg) -> bool {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.adopt(&reply))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Se pone de acuerdo con otro equipo (`call` le manda un mensaje y trae su respuesta):
     /// primero solo la versión; si el otro dice que le falta, la clave. Devuelve si aquí cambió
     /// algo.
-    pub async fn sync_with<F, Fut>(&self, call: F) -> Result<bool, String>
+    pub async fn sync_with<F, Fut>(self: &Arc<Self>, call: F) -> Result<bool, String>
     where
         F: Fn(KeyMsg) -> Fut,
         Fut: std::future::Future<Output = Result<KeyMsg, String>>,
     {
         let mine = self.version();
-        let reply = call(KeyMsg::of(mine)).await?;
+        let reply = call(KeyMsg::of(&mine)).await?;
         if reply.need && mine.set {
             if let Some(key) = self.key() {
                 let second = call(KeyMsg {
                     key: Some(key),
-                    ..KeyMsg::of(mine)
+                    ..KeyMsg::of(&mine)
                 })
                 .await?;
-                return Ok(self.adopt(&second));
+                return Ok(self.adopt_blocking(second).await);
             }
             return Ok(false);
         }
-        Ok(self.adopt(&reply))
+        Ok(self.adopt_blocking(reply).await)
     }
 }
 
-/// Lo que se quita del entorno de una sesión de utebo/ia: la clave de la API de Anthropic que
-/// tuviera el usuario ganaría a la de utebo/ia (el script hace `unset`).
-pub const UNSET: [&str; 1] = ["ANTHROPIC_API_KEY"];
+/// Lo que se quita del entorno de una sesión de utebo/ia: lo que haría que Claude Code fuera a
+/// otro sitio en vez de a utebo/ia (la clave de la API de Anthropic que tuviera el usuario, que
+/// ganaría a la de utebo/ia, como hace `unset` el script; Bedrock, Vertex, Foundry; el token de
+/// la cuenta de Claude).
+pub const UNSET: [&str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// Cómo empiezan las copias del entorno de utebo/ia que la shell de login vuelve a poner después
+/// de leer el perfil del usuario (ver [`shell_prefix`]).
+pub const COPY_PREFIX: &str = "NIDO_UTEBO_ENV_";
 
 /// El entorno con el que arranca una sesión de utebo/ia (`None`: no es de utebo/ia), como el
-/// script `claude-ia`, con la clave leída ahora del secreto; sin clave, por qué no arranca. Solo
-/// para el entorno del proceso: la clave no va nunca en la orden.
+/// script `claude-ia`, con la clave leída ahora de su fichero; sin clave (o si no es de Claude),
+/// por qué no arranca. Solo para el entorno del proceso: la clave no va nunca en la orden.
 pub fn session_env(
     paths: &crate::launch::Paths,
     session: &crate::registry::Session,
 ) -> Option<Result<Vec<(String, String)>, &'static str>> {
     let provider = session.provider.as_ref()?;
-    session.claude.as_ref()?;
-    let secrets = crate::secrets::Store::new(paths.state.join("secrets"));
-    let Some(key) = read_key(&secrets) else {
+    let Some(link) = session.claude.as_ref() else {
+        return Some(Err(NO_CLAUDE));
+    };
+    let Some(key) = read_key(&key_file(&paths.state)) else {
         return Some(Err(MISSING_KEY));
     };
-    let dir = session
-        .claude
-        .as_ref()
-        .and_then(|l| l.config_dir.clone())
+    let dir = link
+        .config_dir
+        .clone()
         .unwrap_or_else(|| config_dir(&paths.home));
     let model = Some(provider.model())
         .filter(|m| valid_model(m))
         .unwrap_or(DEFAULT_MODEL);
+    // La ventana de contexto del modelo, si utebo/ia la dijo; si no, la de por defecto.
+    let context = std::fs::read(paths.state.join("utebo-models.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Model>>(&b).ok())
+        .and_then(|l| l.into_iter().find(|m| m.id == model))
+        .and_then(|m| m.context)
+        .unwrap_or_else(|| default_context_from(std::env::var(CONTEXT_ENV).ok()));
     let mut env = vec![
         (
             "CLAUDE_CONFIG_DIR".to_owned(),
@@ -581,7 +767,37 @@ pub fn session_env(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
         "1".to_owned(),
     ));
+    // Claude Code no conoce estos modelos: sin esto supone 1M y no compacta a tiempo.
+    env.push((
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS".to_owned(),
+        context.to_string(),
+    ));
     Some(Ok(env))
+}
+
+/// Las copias de `env` (el de [`session_env`]) con [`COPY_PREFIX`] delante del nombre.
+pub fn copies(env: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .map(|(k, v)| (format!("{COPY_PREFIX}{k}"), v.clone()))
+        .collect()
+}
+
+/// Lo que corre la shell de login antes de la orden (tras leer el perfil del usuario, que podría
+/// cambiar cualquiera de esas variables): las de `env` otra vez, desde sus copias ([`copies`]);
+/// fuera las copias y lo de [`UNSET`]. Solo nombres, nunca valores: la orden se ve en
+/// `/proc/<pid>/cmdline`.
+pub fn shell_prefix(env: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (k, _) in env {
+        out.push_str(&format!("export {k}=\"${COPY_PREFIX}{k}\"; "));
+    }
+    let gone: Vec<String> = env
+        .iter()
+        .map(|(k, _)| format!("{COPY_PREFIX}{k}"))
+        .chain(UNSET.iter().map(|k| (*k).to_owned()))
+        .collect();
+    out.push_str(&format!("unset {}; ", gone.join(" ")));
+    out
 }
 
 /// Cambia el modelo de la sesión de utebo/ia que se ve en `scr`: escribe `/model <id>` en su caja
@@ -670,25 +886,61 @@ fn jitter() -> Duration {
     Duration::from_millis(u64::from_le_bytes(b) % (SYNC_JITTER_MS + 1))
 }
 
+/// Las sesiones de utebo/ia que no arrancaron por falta de clave (su guardián lo dejó dicho al
+/// salir) y siguen paradas.
+pub async fn waiting_for_key(st: &crate::server::AppState) -> Vec<String> {
+    let ids: Vec<String> = st
+        .registry
+        .lock()
+        .await
+        .sessions()
+        .iter()
+        .filter(|s| s.provider.is_some())
+        .map(|s| s.id.clone())
+        .collect();
+    ids.into_iter()
+        .filter(|id| {
+            !crate::launch::is_alive(&st.paths, id)
+                && crate::launch::exit_reason(&st.paths, id).as_deref() == Some(MISSING_KEY)
+        })
+        .collect()
+}
+
+/// Con clave nueva en este equipo: el MCP de nido en `~/.claude-ia` (si aún no está, en segundo
+/// plano) y otra vez las sesiones de utebo/ia que no arrancaron por falta de clave.
+async fn key_arrived(st: Arc<crate::server::AppState>) {
+    drop(crate::server::register_utebo_mcp(st.clone()));
+    for id in waiting_for_key(&st).await {
+        match crate::server::start_session(&st, &id).await {
+            Ok(_) => eprintln!("nido: {id}: arrancada con la clave nueva de utebo/ia"),
+            Err(e) => eprintln!("nido: {id}: no arrancó con la clave nueva de utebo/ia: {e}"),
+        }
+    }
+}
+
+/// La clave del script `claude-ia`: si aún no se pudo comprobar, se intenta otra vez.
+async fn try_import(st: &crate::server::AppState) -> Import {
+    let file = st
+        .paths
+        .home
+        .join(".config")
+        .join("claude-ia")
+        .join("clave");
+    let r = st.utebo.import_legacy(&file).await;
+    if r == Import::Done {
+        eprintln!("nido: importada la clave de utebo/ia del script claude-ia");
+    }
+    r
+}
+
 /// La clave de utebo/ia en todos los equipos del grupo: al arrancar, importa la del script
-/// `claude-ia` (una vez; no en un nido de pruebas, con `NIDO_HOME`), y se pone de acuerdo con los
-/// demás con cada cambio de aquí (enseguida), al conectar con el hub y cuando entra o sale un
-/// equipo del grupo (tras una espera al azar) y cada 5 min.
+/// `claude-ia` (una vez, comprobada con utebo/ia; no en un nido de pruebas, con `NIDO_HOME`), y se
+/// pone de acuerdo con los demás con cada cambio de aquí (enseguida), al conectar con el hub y
+/// cuando entra o sale un equipo del grupo (tras una espera al azar) y cada 5 min. Con clave
+/// nueva, lo que la esperaba ([`key_arrived`]).
 pub fn spawn(st: Arc<crate::server::AppState>) {
     tokio::spawn(async move {
-        if std::env::var_os("NIDO_HOME").is_none() {
-            let file = st
-                .paths
-                .home
-                .join(".config")
-                .join("claude-ia")
-                .join("clave");
-            let utebo = st.utebo.clone();
-            if let Ok(true) = tokio::task::spawn_blocking(move || utebo.import_legacy(&file)).await
-            {
-                eprintln!("nido: importada la clave de utebo/ia del script claude-ia");
-            }
-        }
+        let mut import = std::env::var_os("NIDO_HOME").is_none();
         let mut tick = tokio::time::interval(Duration::from_secs(300));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut changes = st.utebo.subscribe();
@@ -700,6 +952,7 @@ pub fn spawn(st: Arc<crate::server::AppState>) {
         let mut members = ids(&st);
         let mut connected = st.hub.status.borrow().connected;
         loop {
+            let mut changed = false;
             tokio::select! {
                 _ = tick.tick() => {}
                 r = changes.changed() => {
@@ -709,6 +962,7 @@ pub fn spawn(st: Arc<crate::server::AppState>) {
                     // Por si vienen varios juntos.
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     changes.borrow_and_update();
+                    changed = true;
                 }
                 r = status.changed() => {
                     if r.is_err() {
@@ -733,17 +987,22 @@ pub fn spawn(st: Arc<crate::server::AppState>) {
                     tokio::time::sleep(jitter()).await;
                 }
             }
+            if import {
+                import = try_import(&st).await == Import::Later;
+            }
             if st.hub.status.borrow().connected && !st.group.others().is_empty() {
                 sync(&st).await;
+            }
+            if changed && st.utebo.has_key() {
+                tokio::spawn(key_arrived(st.clone()));
             }
         }
     });
 }
 
-/// La clave guardada en estos secretos, si la hay.
-fn read_key(secrets: &crate::secrets::Store) -> Option<String> {
-    let path = secrets.remembered(KEY_SECRET, crate::registry::now_ms())?;
-    let raw = std::fs::read_to_string(path).ok()?;
+/// La clave guardada en `file`, si la hay.
+fn read_key(file: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(file).ok()?;
     clean_key(&raw).ok()
 }
 
@@ -796,8 +1055,13 @@ mod tests {
     }
 
     fn utebo(dir: &std::path::Path, url: &str) -> Utebo {
-        let secrets = Arc::new(crate::secrets::Store::new(dir.join("secrets")));
-        Utebo::new(dir, secrets, url.to_owned())
+        Utebo::new(dir, url.to_owned())
+    }
+
+    /// La versión `(at, set)` (sin la huella).
+    fn at_set(u: &Utebo) -> (u64, bool) {
+        let v = u.version();
+        (v.at, v.set)
     }
 
     #[test]
@@ -893,96 +1157,133 @@ mod tests {
         assert_eq!(ids(&again.known_models()), ["coder", "glm", "chat-fast"]);
     }
 
-    /// La clave, como secreto recordado del equipo; su versión aparte y sin ella. Borrar deja
-    /// lápida: una clave más vieja ya no entra.
+    /// La clave, en su fichero (0600, fuera de los secretos recordados); su versión aparte y
+    /// sin ella. Borrar deja lápida: una clave más vieja ya no entra.
     #[test]
     fn the_key_and_its_version() {
         let tmp = tempfile::tempdir().unwrap();
         let u = utebo(tmp.path(), "http://127.0.0.1:9");
-        assert_eq!(u.version(), Version { at: 0, set: false });
-        assert!(u.key().is_none());
+        assert_eq!(u.version(), Version::default());
+        assert!(u.key().is_none() && !u.has_key());
         assert!(u.set_key(KEY, 100).unwrap());
         assert_eq!(u.key().as_deref(), Some(KEY));
-        assert_eq!(u.version(), Version { at: 100, set: true });
+        assert!(u.has_key());
+        assert_eq!(
+            u.version(),
+            Version {
+                at: 100,
+                set: true,
+                fp: fingerprint(KEY)
+            }
+        );
+        assert_eq!(fingerprint(KEY).len(), 8);
         let state = std::fs::read_to_string(tmp.path().join("utebo.json")).unwrap();
         assert!(!state.contains(KEY), "{state}");
-        let file = tmp.path().join("secrets/equipo").join(KEY_SECRET);
+        let file = tmp.path().join("secrets/utebo/clave");
+        assert_eq!(key_file(tmp.path()), file);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), KEY);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+            assert_eq!(mode(&file) & 0o777, 0o600);
+            assert_eq!(mode(file.parent().unwrap()) & 0o777, 0o700);
+            assert_eq!(mode(&tmp.path().join("secrets")) & 0o777, 0o700);
         }
+        // Ni la herramienta `secret`, ni `nido secrets run`, ni la lista la ven, y olvidar desde
+        // la lista no la toca.
+        let secrets = crate::secrets::Store::new(tmp.path().join("secrets"));
+        assert!(secrets.list(crate::registry::now_ms()).is_empty());
+        for name in ["utebo", "clave", "utebo-ia"] {
+            assert!(secrets.usable(None, name, 1).is_err(), "{name}");
+            assert!(!secrets.forget(name).unwrap_or(false), "{name}");
+        }
+        assert_eq!(u.key().as_deref(), Some(KEY));
         // Más vieja: no.
         assert!(!u.set_key("sk-utebo-vieja", 50).unwrap());
         assert_eq!(u.key().as_deref(), Some(KEY));
         assert!(u.delete_key(200).unwrap());
-        assert!(u.key().is_none());
-        assert_eq!(
-            u.version(),
-            Version {
-                at: 200,
-                set: false
-            }
-        );
+        assert!(u.key().is_none() && !u.has_key());
+        assert!(!file.exists());
+        assert_eq!(at_set(&u), (200, false));
         assert!(!u.set_key(KEY, 150).unwrap());
         assert!(u.key().is_none());
-        // Olvidada desde `nido secrets forget`: aquí no hay clave, sin lápida (la versión es la
-        // misma: no se reparte como un borrado); una más nueva sí entra.
-        assert!(u.set_key(KEY, 300).unwrap());
-        let secrets = crate::secrets::Store::new(tmp.path().join("secrets"));
-        assert!(secrets.forget(KEY_SECRET).unwrap());
-        assert!(u.key().is_none());
-        assert_eq!(u.version(), Version { at: 300, set: true });
-        let behind = utebo(&tmp.path().join("otro"), "http://127.0.0.1:9");
-        behind.set_key(KEY, 250).unwrap();
-        let reply = u.answer(KeyMsg {
-            at: 250,
-            set: true,
-            key: None,
-            need: false,
-        });
-        assert!(reply.set && reply.key.is_none(), "{reply:?}");
-        assert!(!behind.adopt(&reply));
-        assert_eq!(behind.key().as_deref(), Some(KEY));
         assert!(u.set_key(KEY, 400).unwrap());
         assert_eq!(u.key().as_deref(), Some(KEY));
     }
 
-    /// `~/.config/claude-ia/clave` entra una vez, con la fecha del fichero, si este equipo no
-    /// sabía nada de la clave.
+    /// Dos versiones con la misma hora: un borrado gana a una clave, y de dos claves, la de huella
+    /// mayor (así dos equipos que la cambian a la vez acaban con la misma).
     #[test]
-    fn the_script_key_is_imported_once() {
+    fn ties_are_broken_the_same_everywhere() {
+        let (a, b) = ("sk-utebo-aaaa", "sk-utebo-bbbb");
+        let (lo, hi) = if fingerprint(a) < fingerprint(b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
         let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("config/claude-ia/clave");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let u = utebo(tmp.path(), "http://127.0.0.1:9");
-        // Sin fichero, o con uno que no es una clave: nada.
-        assert!(!u.import_legacy(&file));
-        std::fs::write(&file, "otra cosa\n").unwrap();
-        assert!(!u.import_legacy(&file));
+        assert!(u.set_key(lo, 7).unwrap());
+        assert!(!u.set_key(lo, 7).unwrap());
+        assert!(u.set_key(hi, 7).unwrap());
+        assert!(!u.set_key(lo, 7).unwrap());
+        assert_eq!(u.key().as_deref(), Some(hi));
+        assert!(u.delete_key(7).unwrap());
+        assert!(!u.set_key(hi, 7).unwrap());
+        assert!(!u.delete_key(7).unwrap());
+    }
+
+    fn write_script_key(file: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    /// `~/.config/claude-ia/clave` entra una vez, si este equipo no sabía nada de la clave y
+    /// utebo/ia la acepta, con la versión más vieja (1), aunque el fichero sea de ahora: lo que
+    /// haya en el grupo, también un borrado, le gana.
+    #[tokio::test]
+    async fn the_script_key_is_imported_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, hits) = fake_models(the_list()).await;
+        let file = tmp.path().join("config/claude-ia/clave");
+        let u = Arc::new(utebo(&tmp.path().join("a"), &url));
+        // Sin fichero, o con uno que no es una clave: nada, sin preguntar.
+        assert_eq!(u.import_legacy(&file).await, Import::Nothing);
+        write_script_key(&file, "otra cosa\n");
+        assert_eq!(u.import_legacy(&file).await, Import::Nothing);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Una que utebo/ia no acepta: tampoco.
+        write_script_key(&file, "sk-utebo-que-no-vale\n");
+        assert_eq!(u.import_legacy(&file).await, Import::Nothing);
         assert!(u.key().is_none());
-        std::fs::write(&file, format!("{KEY}\n")).unwrap();
-        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        std::fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        assert!(u.import_legacy(&file));
+        // Sin poder comprobarla: más tarde.
+        let offline = utebo(&tmp.path().join("b"), "http://127.0.0.1:9");
+        write_script_key(&file, &format!("{KEY}\n"));
+        assert_eq!(offline.import_legacy(&file).await, Import::Later);
+        assert!(offline.key().is_none());
+        assert_eq!(at_set(&offline), (0, false));
+        // Reciente y buena: entra, con la versión 1.
+        assert_eq!(u.import_legacy(&file).await, Import::Done);
         assert_eq!(u.key().as_deref(), Some(KEY));
-        assert_eq!(
-            u.version(),
-            Version {
-                at: 1_700_000_000_000,
-                set: true
+        assert_eq!(at_set(&u), (1, true));
+        // Una vez.
+        assert_eq!(u.import_legacy(&file).await, Import::Nothing);
+        // Cualquier cosa del grupo le gana, también un borrado de hace mucho.
+        let group = Arc::new(utebo(&tmp.path().join("c"), &url));
+        group.delete_key(5).unwrap();
+        let to = |g: Arc<Utebo>| {
+            move |m: KeyMsg| {
+                let g = g.clone();
+                async move { Ok::<_, String>(g.answer(m)) }
             }
-        );
-        // Borrada después: no vuelve.
-        u.delete_key(crate::registry::now_ms()).unwrap();
-        assert!(!u.import_legacy(&file));
+        };
+        assert!(u.sync_with(to(group.clone())).await.unwrap());
+        assert!(u.key().is_none());
+        assert_eq!(at_set(&u), (5, false));
+        assert!(group.key().is_none());
+        // Con lápida aquí, el fichero ya no entra.
+        assert_eq!(u.import_legacy(&file).await, Import::Nothing);
         assert!(u.key().is_none());
     }
 
@@ -1012,7 +1313,7 @@ mod tests {
         sent.lock().unwrap().clear();
         a.sync_with(to_b(b.clone(), sent.clone())).await.unwrap();
         assert_eq!(b.key().as_deref(), Some(KEY));
-        assert_eq!(b.version(), Version { at: 100, set: true });
+        assert_eq!(at_set(&b), (100, true));
         {
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), 2);
@@ -1035,13 +1336,7 @@ mod tests {
         sent.lock().unwrap().clear();
         a.sync_with(to_b(b.clone(), sent.clone())).await.unwrap();
         assert!(b.key().is_none());
-        assert_eq!(
-            b.version(),
-            Version {
-                at: 300,
-                set: false
-            }
-        );
+        assert_eq!(at_set(&b), (300, false));
         assert!(sent.lock().unwrap().iter().all(|m| m.key.is_none()));
 
         // Un equipo que se une después, aunque tuviera la del script (más vieja), la recibe… y
@@ -1057,7 +1352,7 @@ mod tests {
             at: far,
             set: true,
             key: Some(KEY.into()),
-            need: false,
+            ..Default::default()
         });
         assert!(b.key().is_none());
         assert_eq!(r.at, 300);
@@ -1100,7 +1395,7 @@ mod tests {
             at: 1,
             set: true,
             key: Some(KEY.into()),
-            need: false,
+            ..Default::default()
         };
         assert!(!format!("{m:?}").contains(KEY));
     }

@@ -52,7 +52,10 @@ struct Nido {
 
 async fn nido(root: &Path) -> Nido {
     // Ni el `HOME` de verdad ni registrar el MCP en un Claude de verdad (con `NIDO_HOME`, no).
-    unsafe { std::env::set_var("NIDO_HOME", root.join("nido")) };
+    unsafe {
+        std::env::set_var("NIDO_HOME", root.join("nido"));
+        std::env::set_var("NIDO_NAME", "Prueba");
+    }
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let paths = Paths {
@@ -227,6 +230,44 @@ async fn utebo_sessions_are_created_and_change_model() {
     assert_eq!(v["claude"]["config_dir"], json!(dir));
     assert_eq!(v["argv"][0], "claude");
     let id = v["id"].as_str().unwrap().to_owned();
+    // Con la lista de utebo/ia ya traída, solo uno de ella.
+    let (code, _) = call(n.addr, "GET", "/api/v1/utebo", None).await;
+    assert_eq!(code, 200);
+    let (code, v) = call(
+        n.addr,
+        "POST",
+        "/api/v1/sessions",
+        Some(new("ia3", json!({"kind": "utebo", "model": "inexistente"}))),
+    )
+    .await;
+    assert_eq!(code, 400, "{v}");
+    assert_eq!(v["error"], nido::utebo::BAD_MODEL);
+    // `open` abre sesiones de Claude: con un modelo de utebo/ia, no.
+    let (code, v) = {
+        let (addr, id) = (n.addr, id.clone());
+        let args = json!({"machine": "Prueba", "folder": cwd, "prompt": "di hola", "model": "glm"});
+        tokio::task::spawn_blocking(move || {
+            Api {
+                addr,
+                token: Some(TOKEN.into()),
+            }
+            .request_with(
+                "POST",
+                "/api/v1/mcp/open",
+                Some(&args),
+                &[("X-Nido-Session", id.as_str())],
+                Some(Duration::from_secs(30)),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(code, 400, "{v}");
+    assert!(
+        v.to_string().contains("utebo/ia") && v.to_string().contains("glm"),
+        "{v}"
+    );
     // Sin modelo, `coder`.
     let (code, v) = call(
         n.addr,

@@ -1,7 +1,7 @@
 //! Arrancar una sesión de utebo/ia de punta a punta, con el guardián de verdad (`nido holder`) en
 //! un directorio temporal y una «shell» falsa que apunta lo que recibe: la clave llega en el
 //! entorno del proceso, nunca en su orden (`/proc/<pid>/cmdline`), y sin ella no arranca y se
-//! dice por qué.
+//! dice por qué. Luego con bash de verdad y un perfil que pone lo suyo: lo de utebo/ia gana.
 
 // Con sh y /proc: solo en Linux.
 #![cfg(target_os = "linux")]
@@ -138,10 +138,8 @@ async fn the_key_goes_only_in_the_environment() {
     let cmdline = read(&cwd, "cmdline");
     assert!(cmdline.contains("claude"), "{cmdline:?}");
     assert!(!cmdline.contains(KEY), "{cmdline:?}");
-    assert!(
-        cmdline.contains("unset ANTHROPIC_API_KEY; exec \"$@\""),
-        "{cmdline:?}"
-    );
+    assert!(cmdline.contains("unset "), "{cmdline:?}");
+    assert!(cmdline.contains("; exec \"$@\""), "{cmdline:?}");
     assert_eq!(read(&cwd, "token"), KEY);
     assert_eq!(read(&cwd, "api_key"), "nada");
     assert_eq!(
@@ -153,5 +151,77 @@ async fn the_key_goes_only_in_the_environment() {
     // Ni en el registro.
     let reg = std::fs::read_to_string(paths.registry()).unwrap();
     assert!(!reg.contains(KEY));
+    launch::stop(&paths, Launcher::Detached, &id).unwrap();
+    for _ in 0..100 {
+        if !launch::is_alive(&paths, &id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Con bash de verdad y un perfil que pone otro servidor, otra clave, otra configuración,
+    // otro proveedor…: lo de utebo/ia gana, y lo que la mandaría a otro sitio no está.
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".bash_profile"),
+        format!(
+            "export PATH=\"{}:$PATH\"\n\
+             export ANTHROPIC_BASE_URL=http://otro.servidor\n\
+             export ANTHROPIC_AUTH_TOKEN=sk-del-perfil\n\
+             export CLAUDE_CONFIG_DIR=/tmp/otra-configuracion\n\
+             export ANTHROPIC_MODEL=otro\n\
+             export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1\n\
+             export ANTHROPIC_API_KEY=sk-ant-del-perfil\n\
+             export CLAUDE_CODE_USE_BEDROCK=1\n\
+             export CLAUDE_CODE_USE_VERTEX=1\n\
+             export CLAUDE_CODE_OAUTH_TOKEN=token-del-perfil\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    // El `claude` de mentira: apunta su orden y su entorno.
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\ncat /proc/$$/cmdline > claude_cmdline\nenv > env.tmp && mv env.tmp env\nexec sleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    unsafe { std::env::set_var("SHELL", "/bin/bash") };
+    launch::start(&paths, Launcher::Detached, &id, None).unwrap();
+    assert!(wait_file(&cwd.join("env")).await, "no arrancó con bash");
+    let env: std::collections::HashMap<String, String> = read(&cwd, "env")
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let get = |k: &str| env.get(k).map(String::as_str);
+    assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some(KEY));
+    assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://utebo.prueba:1234"));
+    assert_eq!(
+        get("CLAUDE_CONFIG_DIR").map(str::to_owned),
+        Some(
+            nido::utebo::config_dir(&paths.home)
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert_eq!(get("ANTHROPIC_MODEL"), Some("glm"));
+    assert_eq!(
+        get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+        Some(nido::utebo::DEFAULT_CONTEXT.to_string().as_str())
+    );
+    for k in nido::utebo::UNSET {
+        assert_eq!(get(k), None, "{k}");
+    }
+    // Las copias, tampoco: solo estaban para la shell.
+    assert!(
+        !env.keys().any(|k| k.starts_with(nido::utebo::COPY_PREFIX)),
+        "{env:?}"
+    );
+    let cmdline = read(&cwd, "claude_cmdline");
+    assert!(cmdline.contains("claude"), "{cmdline:?}");
+    assert!(!cmdline.contains(KEY), "{cmdline:?}");
     launch::stop(&paths, Launcher::Detached, &id).unwrap();
 }
