@@ -112,6 +112,7 @@ fn session(name: &str, cwd: &Path, argv: &[&str]) -> Session {
         seen: 0,
         opened_by: None,
         alerts: vec![],
+        provider: None,
     }
 }
 

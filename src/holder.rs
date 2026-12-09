@@ -22,6 +22,8 @@ pub struct HolderConfig {
     /// Orden y argumentos; no pasa por una shell.
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Variables que el programa no hereda (del entorno del guardián).
+    pub env_remove: Vec<String>,
     pub socket: PathBuf,
     pub history_file: Option<PathBuf>,
     pub history_max: usize,
@@ -217,6 +219,9 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("NIDO_SESSION", &cfg.id);
+    for k in &cfg.env_remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }

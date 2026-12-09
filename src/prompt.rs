@@ -2718,6 +2718,90 @@ async fn say_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
+/// El aviso de Claude Code sobre el clasificador del modo auto en una sesión cuyas peticiones van
+/// a otro servidor (como las de utebo/ia): «We're changing auto mode to no longer charge for
+/// classifier requests in Claude Code. However, this session isn't eligible because your
+/// requests go through … These classifier requests will end by … Enter to continue · Esc to
+/// cancel». Sale con la primera acción que necesita el clasificador y para la sesión hasta que
+/// se pulsa Enter: en las sesiones de utebo/ia, nido lo pulsa (ver
+/// [`dismiss_classifier_notice`]) y no es una pregunta para el usuario. Abajo en la pantalla, en
+/// lugar de la caja de Claude: lo mismo citado en la conversación (con la caja debajo) no cuenta.
+/// Desde la primera fila que habla del modo auto hasta su ayuda, tiene que hablar de las
+/// peticiones al clasificador y decir que esta sesión no entra («isn't eligible») o que dejan de
+/// cobrarse («no longer charge»).
+pub fn classifier_notice(screen: &str) -> bool {
+    let plain = strip_sgr(screen);
+    let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
+    let filled: Vec<usize> = (0..lines.len())
+        .filter(|&i| !lines[i].trim().is_empty())
+        .collect();
+    // Su ayuda, entre las últimas filas con algo.
+    let Some(hint) =
+        filled.iter().rev().take(3).copied().find(|&i| {
+            lines[i].contains("Enter to continue") && lines[i].contains("Esc to cancel")
+        })
+    else {
+        return false;
+    };
+    // Debajo, nada de la caja de Claude.
+    if lines[hint..]
+        .iter()
+        .any(|l| l.trim_start().starts_with('❯'))
+    {
+        return false;
+    }
+    // Encima, su texto: desde la caja de Claude (si se ve) o desde 30 filas más arriba, a partir
+    // de la primera fila que habla del modo auto (su título). Partido en varias filas si la
+    // terminal es estrecha: se junta.
+    let from = hint.saturating_sub(30);
+    let above = &lines[from..hint];
+    let after_box = above
+        .windows(2)
+        .rposition(|w| is_rule(w[0]) && w[1].trim_start().starts_with('❯'))
+        .map_or(0, |i| i + 2);
+    let Some(start) =
+        (after_box..above.len()).find(|&i| above[i].to_ascii_lowercase().contains("auto mode"))
+    else {
+        return false;
+    };
+    let text = above[start..]
+        .iter()
+        .map(|l| l.trim().trim_matches(|c: char| "│╭╮╰╯".contains(c)).trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text
+        .replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.contains("classifier requests")
+        && (text.contains("isn't eligible") || text.contains("no longer charge"))
+}
+
+/// Quita el aviso del clasificador del modo auto ([`classifier_notice`]) con Enter: tras cada
+/// pulsación espera a que se vaya y, si sale otra vez (o no se fue), vuelve a pulsar, hasta 3
+/// veces. Devuelve cuántas pulsó (0: no estaba).
+pub async fn dismiss_classifier_notice<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+) -> Result<usize, String> {
+    let mut pressed = 0;
+    for _ in 0..3 {
+        if !classifier_notice(&scr.read().await?) {
+            break;
+        }
+        scr.keys(b"\r").await?;
+        pressed += 1;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            tokio::time::sleep(STEP).await;
+            if !classifier_notice(&scr.read().await?) || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+    Ok(pressed)
+}
+
 /// Tras cambiar de cuenta: si la sesión se quedó parada por el límite (`stopped`, según su
 /// transcripción: la pantalla sola no basta), quita el aviso que haya en pantalla (su menú o la
 /// espera, en cualquier sitio) y le dice a Claude que siga (ver [`resume`]).
@@ -7440,5 +7524,122 @@ pub(crate) mod fake {
         tokio::spawn(serve(b, claude.clone()));
         let (rd, wr) = tokio::io::split(a);
         Screen::new(rd, wr)
+    }
+}
+
+#[cfg(test)]
+mod classifier_tests {
+    use super::*;
+
+    /// El aviso, como lo saca Claude Code 2.1.340 en una sesión con utebo/ia.
+    const NOTICE: &str = "\
+● Voy a mirar la carpeta.
+
+● Bash(ls -la)
+  ⎿  Running…
+
+ Auto mode
+
+ We're changing auto mode to no longer charge for classifier requests in Claude Code.
+ However, this session isn't eligible because your requests go through ia.utebo.net, so
+ auto mode will keep sending classifier requests. These classifier requests will end by
+ January 15, 2027.
+
+ Enter to continue · Esc to cancel
+";
+
+    #[test]
+    fn the_classifier_notice_is_recognized() {
+        assert!(classifier_notice(NOTICE));
+        // Con colores, y en una terminal estrecha (partido en más filas).
+        assert!(classifier_notice(&format!("\x1b[1m{NOTICE}\x1b[0m")));
+        let narrow = NOTICE
+            .replace("classifier requests in", "classifier\n requests in")
+            .replace("auto mode to", "auto\n mode to");
+        assert!(classifier_notice(&narrow));
+        // Con opciones numeradas, también.
+        let with_options = NOTICE.replace(
+            " Enter to continue",
+            " ❯ 1. Continue\n   2. Cancel\n\n Enter to continue",
+        );
+        assert!(classifier_notice(&with_options));
+        // Con el apóstrofo tipográfico, también.
+        assert!(classifier_notice(&NOTICE.replace("isn't", "isn’t")));
+        // Sin decir que no entra ni que deja de cobrarse: no.
+        let other = NOTICE
+            .replace("isn't eligible", "is fine")
+            .replace("no longer charge", "charge");
+        assert!(!classifier_notice(&other));
+        // Sin la fila del modo auto: no.
+        assert!(!classifier_notice(
+            &NOTICE
+                .replace("auto mode", "something")
+                .replace("Auto mode", "Something")
+        ));
+        // Citado en la conversación, con la caja de Claude debajo: no.
+        let quoted = format!(
+            "{NOTICE}\n● Eso es lo que salió.\n\n────────────\n❯ \n────────────\n  ⏵⏵ auto mode on\n"
+        );
+        assert!(!classifier_notice(&quoted));
+        // Otra cosa con la misma ayuda: no.
+        assert!(!classifier_notice(
+            " Something else happened.\n\n Enter to continue · Esc to cancel\n"
+        ));
+        assert!(!classifier_notice(""));
+    }
+
+    /// Una sesión de mentira que enseña el aviso `left` veces: cada Enter quita uno.
+    async fn notice_session(
+        left: usize,
+    ) -> (
+        Screen<
+            tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        >,
+        std::sync::Arc<std::sync::Mutex<(usize, Vec<Vec<u8>>)>>,
+    ) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new((left, Vec::new())));
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let st = state.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(f)) = proto::read_frame(&mut b).await {
+                match f {
+                    Frame::HistoryRequest(_) => {
+                        let text = if st.lock().unwrap().0 > 0 {
+                            NOTICE.to_owned()
+                        } else {
+                            "● Hecho.\n\n────────────\n❯ \n────────────\n".to_owned()
+                        };
+                        if proto::write_frame(&mut b, &Frame::History(text.into_bytes()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Frame::Input(k) => {
+                        let mut s = st.lock().unwrap();
+                        if k == b"\r" {
+                            s.0 = s.0.saturating_sub(1);
+                        }
+                        s.1.push(k);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (rd, wr) = tokio::io::split(a);
+        (Screen::new(rd, wr), state)
+    }
+
+    /// Se quita con Enter, también si sale dos veces seguidas; sin aviso, no se pulsa nada.
+    #[tokio::test(start_paused = true)]
+    async fn the_classifier_notice_is_dismissed_with_enter() {
+        for left in [0, 1, 2] {
+            let (mut scr, state) = notice_session(left).await;
+            assert_eq!(dismiss_classifier_notice(&mut scr).await, Ok(left));
+            let keys = state.lock().unwrap().1.clone();
+            assert_eq!(keys, vec![b"\r".to_vec(); left]);
+        }
     }
 }

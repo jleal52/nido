@@ -1246,6 +1246,10 @@ pub async fn peer_call(
     if method == crate::voice_memory::SYNC_METHOD {
         return voice_memory_sync(st, params).await;
     }
+    // La clave de utebo/ia, también (va cifrada de punta a punta por este canal).
+    if method == crate::utebo::SYNC_METHOD {
+        return crate::utebo::peer_answer(st, params).await;
+    }
     if !PEER_TOOLS.contains(&method) {
         return Err(code(bad_request(format!(
             "«{method}» no se puede pedir desde otro equipo"
@@ -1766,10 +1770,15 @@ async fn status_of(st: &AppState, v: &SessionView) -> (Status, Option<Menu>) {
     if !v.alive {
         return (Status::Stopped, None);
     }
-    let menu = screen_of(st, &v.id)
-        .await
-        .as_deref()
-        .and_then(prompt::parse);
+    // El aviso del clasificador del modo auto de una de utebo/ia no es una pregunta: nido lo
+    // quita (ver `prompt::classifier_notice`).
+    let menu = screen_of(st, &v.id).await.as_deref().and_then(|t| {
+        if v.provider.is_some() && prompt::classifier_notice(t) {
+            None
+        } else {
+            prompt::parse(t)
+        }
+    });
     let c = v.claude.as_ref();
     let running = c.is_some_and(|c| c.running);
     let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));
@@ -2302,6 +2311,14 @@ async fn tool_open(st: &AppState, me: &Machine, caller: &Caller, args: Value) ->
             "el modelo pasa de {MAX_MODEL} caracteres"
         )));
     }
+    // La hija es de Claude: un modelo de utebo/ia no lo conoce.
+    if let Some(m) = model.as_deref()
+        && st.utebo.is_model(m)
+    {
+        return Err(bad_request(format!(
+            "«{m}» es un modelo de utebo/ia: open abre sesiones de Claude"
+        )));
+    }
     if a.prompt.trim().is_empty() {
         return Err(bad_request("falta el mensaje".into()));
     }
@@ -2410,6 +2427,7 @@ fn opened_session(
         seen: 0,
         opened_by: Some(opened_by),
         alerts: vec![],
+        provider: None,
     }
 }
 
@@ -2928,6 +2946,7 @@ mod tests {
             secret: None,
             plan: None,
             pending: 0,
+            provider: None,
         };
         let secs = Duration::from_secs;
         let quiet = (secs(5), secs(90));
@@ -3214,6 +3233,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            provider: None,
         };
         let s = st.registry.lock().await.add(s).unwrap();
         (st, s)

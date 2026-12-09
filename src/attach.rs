@@ -175,6 +175,7 @@ mod tests {
             cwd: dir.path().to_owned(),
             argv: vec!["bash".into(), "--norc".into(), "--noprofile".into()],
             env: vec![("PS1".into(), "$ ".into())],
+            env_remove: vec![],
             socket: socket.clone(),
             history_file: None,
             history_max: 1 << 20,

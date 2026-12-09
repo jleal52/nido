@@ -110,6 +110,14 @@ enum Cmd {
     /// (Interno) el guardián de una sesión.
     #[command(hide = true)]
     Holder { id: String },
+    /// (Interno) la orden de una sesión de utebo/ia, con su entorno (la clave, leída ahora), ya
+    /// pasado el perfil de la shell de login.
+    #[command(hide = true, name = "utebo-exec")]
+    UteboExec {
+        id: String,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// El MCP de nido en las sesiones de Claude: `on` u `off` (sin más, el servidor por stdio,
     /// que lanza Claude Code).
     Mcp {
@@ -210,11 +218,28 @@ enum Cmd {
         /// Nombre de la sesión; sin él, se elige de una lista.
         name: Option<String>,
     },
+    /// utebo/ia (sesiones de Claude con utebo/ia en vez de una cuenta de Claude): sin más, si
+    /// este equipo tiene la clave y los modelos.
+    Utebo {
+        #[command(subcommand)]
+        action: Option<UteboCmd>,
+    },
     /// En Windows: que nido arranque solo al iniciar sesión (una tarea programada).
     #[cfg(windows)]
     Service {
         #[command(subcommand)]
         action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UteboCmd {
+    /// Pone la clave de utebo/ia (`sk-utebo-…`, se pide sin eco o se lee de la entrada estándar)
+    /// después de comprobarla, y la reparte a los demás equipos del grupo.
+    Clave {
+        /// Quitarla, aquí y en los demás equipos del grupo.
+        #[arg(long)]
+        borrar: bool,
     },
 }
 
@@ -288,6 +313,50 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `nido utebo-exec <id> -- <orden>…`: la orden de la sesión de utebo/ia `id` en su lugar (exec),
+/// con el entorno de utebo/ia (`utebo::session_env`, con la clave leída ahora de su fichero) y
+/// sin lo que la mandaría a otro sitio (`utebo::UNSET`). Lo lanza la shell de login de su
+/// guardián, después del perfil del usuario: así el perfil no puede cambiar ese entorno, y la
+/// clave no pasa por la shell ni por ninguna orden.
+fn utebo_exec(paths: &Paths, id: &str, argv: &[String]) -> ExitCode {
+    let registry = match Registry::load(&paths.registry()) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("registro: {e}")),
+    };
+    let Some(session) = registry.get(id) else {
+        return fail(format!("no hay ninguna sesión {id}"));
+    };
+    let env = match nido::utebo::session_env(paths, session) {
+        Some(Ok(env)) => env,
+        Some(Err(why)) => {
+            // Para la nota de salida del guardián, que solo vería el código.
+            launch::write_exec_note(paths, id, why);
+            return fail(why);
+        }
+        None => return fail("no es una sesión de utebo/ia"),
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return fail("falta la orden");
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    for k in nido::utebo::UNSET {
+        cmd.env_remove(k);
+    }
+    cmd.envs(env);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        fail(format!("no se pudo lanzar {program}: {e}"))
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+        Err(e) => fail(format!("no se pudo lanzar {program}: {e}")),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = Paths::from_env();
@@ -298,6 +367,7 @@ fn main() -> ExitCode {
             no_restore,
         } => serve(paths, bind, no_auth, no_restore),
         Cmd::Holder { id } => run_holder(paths, &id),
+        Cmd::UteboExec { id, argv } => utebo_exec(&paths, &id, &argv),
         Cmd::Mcp { action: Some(a) } => match mcp_switch(&paths, a) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(e),
@@ -341,6 +411,166 @@ fn main() -> ExitCode {
             match client_cmd(&api, &paths, cmd) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
+            }
+        }
+    }
+}
+
+/// `nido utebo [clave [--borrar]]`. La clave va al gestor por la API local y no sale nunca por
+/// la salida.
+fn utebo_cmd(api: &Api, action: Option<UteboCmd>) -> io::Result<()> {
+    // Comprobarla con utebo/ia puede tardar (el gestor espera hasta 20 s).
+    let wait = std::time::Duration::from_secs(45);
+    match action {
+        None => {
+            let v = api.call("GET", "/api/v1/utebo", None)?;
+            if v["key"] == true {
+                println!("utebo/ia: con clave");
+            } else {
+                println!("utebo/ia: sin clave (ponla con `nido utebo clave`)");
+            }
+            let models: Vec<&str> = v["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            println!("Modelos: {}", models.join(", "));
+        }
+        Some(UteboCmd::Clave { borrar: true }) => {
+            let v = api.call_within("DELETE", "/api/v1/utebo/key", None, &[], wait)?;
+            println!("Clave de utebo/ia quitada; también en los demás equipos del grupo.");
+            if let Some(n) = v["notice"].as_str() {
+                println!("Aviso: {n}.");
+            }
+        }
+        Some(UteboCmd::Clave { borrar: false }) => {
+            let key = read_secret_line("Clave de utebo/ia (sk-utebo-…): ")?;
+            if key.trim().is_empty() {
+                return Err(io::Error::other("no se ha escrito ninguna clave"));
+            }
+            let body = serde_json::json!({ "key": key });
+            let v = api.call_within("PUT", "/api/v1/utebo/key", Some(&body), &[], wait)?;
+            println!("Clave de utebo/ia guardada; se reparte a los demás equipos del grupo.");
+            if let Some(n) = v["notice"].as_str() {
+                println!("Aviso: {n}.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Una línea sin enseñarla: en una terminal, la pide sin eco; si no, la lee de la entrada
+/// estándar (`nido utebo clave < fichero`).
+fn read_secret_line(prompt: &str) -> io::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = io::stdin();
+    let mut line = String::new();
+    if !stdin.is_terminal() {
+        stdin.lock().read_line(&mut line)?;
+        return Ok(line.trim().to_owned());
+    }
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let _quiet = NoEcho::enable();
+    stdin.lock().read_line(&mut line)?;
+    eprintln!();
+    Ok(line.trim().to_owned())
+}
+
+/// La terminal sin eco mientras viva (y como estaba al soltarse, también si llega Ctrl+C: el
+/// proceso se acaba sin soltarla).
+struct NoEcho {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+    #[cfg(windows)]
+    saved: Option<u32>,
+}
+
+impl NoEcho {
+    #[cfg(unix)]
+    fn enable() -> Self {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } != 0 {
+            return Self { saved: None };
+        }
+        let saved = t;
+        // Ctrl+C (o un kill) en medio: el eco, como estaba, y luego lo de siempre.
+        static SAVED: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+        extern "C" fn restore(sig: libc::c_int) {
+            if let Some(t) = SAVED.get() {
+                unsafe {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, t);
+                }
+            }
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+        let _ = SAVED.set(saved);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            unsafe {
+                libc::signal(sig, restore as *const () as libc::sighandler_t);
+            }
+        }
+        t.c_lflag &= !libc::ECHO;
+        let ok = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) } == 0;
+        Self {
+            saved: ok.then_some(saved),
+        }
+    }
+
+    #[cfg(windows)]
+    fn enable() -> Self {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0u32;
+            if GetConsoleMode(h, &mut mode) == 0 {
+                return Self { saved: None };
+            }
+            // Ctrl+C en medio: el eco, como estaba, y luego lo de siempre (acabar).
+            static SAVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            unsafe extern "system" fn restore(_ctrl: u32) -> i32 {
+                use windows_sys::Win32::System::Console::{
+                    GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+                };
+                unsafe {
+                    SetConsoleMode(
+                        GetStdHandle(STD_INPUT_HANDLE),
+                        SAVED.load(std::sync::atomic::Ordering::SeqCst),
+                    );
+                }
+                0
+            }
+            SAVED.store(mode, std::sync::atomic::Ordering::SeqCst);
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(restore), 1);
+            let ok = SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) != 0;
+            Self {
+                saved: ok.then_some(mode),
+            }
+        }
+    }
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(t) = self.saved {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(mode) = self.saved {
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+            };
+            unsafe {
+                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
             }
         }
     }
@@ -517,11 +747,17 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     // la ha creado en una sesión que nunca arrancó). La de una sesión que no está en el registro,
     // no: borrada, no reaparece.
     let _ = std::fs::create_dir_all(paths.session_state(id));
-    let mut cfg = launch::holder_config(&paths, &session, 120, 40);
+    // Una de utebo/ia sin la clave en este equipo no arranca: que se sepa por qué.
+    let mut cfg = match launch::holder_config(&paths, &session, 120, 40) {
+        Ok(cfg) => cfg,
+        Err(why) => return quit(why.to_owned()),
+    };
     cfg.ready_file = Some((launch::ready_path(&paths, id), token.clone()));
     // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.
     let pidfile = paths.pidfile(id);
     cfg.pidfile = Some(pidfile.clone());
+    // La de un arranque anterior no cuenta.
+    let _ = launch::take_exec_note(&paths, id);
     eprintln!(
         "nido holder {} ({}): {:?} en {}",
         session.name,
@@ -532,13 +768,16 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     let res = holder::run(cfg).await;
     // La nota, antes de soltar el pidfile: quien espera a que este guardián acabe (al reiniciar)
     // deja de esperar al no verlo, y la nota ya tiene que estar.
-    let why = match &res {
-        Ok(Some(code)) => format!(
+    // Si `nido utebo-exec` no lanzó el programa, su motivo, como si lo hubiera dicho el guardián.
+    let exec_note = launch::take_exec_note(&paths, id);
+    let why = match (&res, exec_note) {
+        (Ok(_), Some(why)) => why.to_owned(),
+        (Ok(Some(code)), None) => format!(
             "el programa terminó con el código {}",
             exit_code_text(*code)
         ),
-        Ok(None) => "el programa terminó".to_owned(),
-        Err(e) => e.to_string(),
+        (Ok(None), None) => "el programa terminó".to_owned(),
+        (Err(e), _) => e.to_string(),
     };
     launch::write_exit_note(&paths, id, &token, &why);
     // Solo si es el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo (y si
@@ -1110,8 +1349,10 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
         Cmd::Attach { name } => return attach_cmd(api, paths, name),
         Cmd::Clip { file, title } => return clip_cmd(api, file, title),
         Cmd::Mcp { action: None } => nido::mcp::run(api.clone()),
+        Cmd::Utebo { action } => utebo_cmd(api, action)?,
         Cmd::Serve { .. }
         | Cmd::Holder { .. }
+        | Cmd::UteboExec { .. }
         | Cmd::Mcp { .. }
         | Cmd::Voice { .. }
         | Cmd::Secrets {

@@ -218,6 +218,75 @@ fn fill(template: &str, caps: &[String]) -> String {
 /// (mensaje en español, como lo escribe el código con `{}` donde va algo variable; inglés con
 /// `{0}`, `{1}`… en el orden que pida la frase).
 const TABLE: &[(&str, &str)] = &[
+    // utebo.rs
+    (
+        "falta la clave de utebo/ia: ponla en el panel de cuentas",
+        "the utebo/ia key is missing: set it in the accounts panel",
+    ),
+    (
+        "la clave de utebo/ia no es válida",
+        "the utebo/ia key is not valid",
+    ),
+    (
+        "la clave de utebo/ia tiene que empezar por sk-utebo-",
+        "the utebo/ia key must start with sk-utebo-",
+    ),
+    (
+        "ese modelo de utebo/ia no existe",
+        "utebo/ia has no such model",
+    ),
+    ("falta la clave de utebo/ia", "the utebo/ia key is missing"),
+    (
+        "una sesión de utebo/ia es siempre un Claude nuevo",
+        "a utebo/ia session is always a new Claude",
+    ),
+    ("proveedor desconocido: «{}»", "unknown provider: «{0}»"),
+    (
+        "una sesión de utebo/ia tiene que ser de Claude",
+        "a utebo/ia session must be a Claude one",
+    ),
+    (
+        "no se encuentra el ejecutable de nido",
+        "the nido executable cannot be found",
+    ),
+    (
+        "la clave de utebo/ia acaba de cambiar desde otro equipo: vuelve a mirarla",
+        "the utebo/ia key has just changed from another machine: check it again",
+    ),
+    (
+        "las sesiones de utebo/ia en marcha ({}) siguen con la clave anterior hasta que se reinicien",
+        "the running utebo/ia sessions ({0}) keep the previous key until they restart",
+    ),
+    (
+        "las sesiones de utebo/ia en marcha ({}) siguen con la clave hasta que se reinicien",
+        "the running utebo/ia sessions ({0}) keep the key until they restart",
+    ),
+    (
+        "«{}» es un modelo de utebo/ia: open abre sesiones de Claude",
+        "«{0}» is a utebo/ia model: open opens Claude sessions",
+    ),
+    (
+        "no se pudo comprobar la clave de utebo/ia: {}",
+        "could not check the utebo/ia key: {0}",
+    ),
+    (
+        "no se pudo guardar la clave de utebo/ia: {}",
+        "could not save the utebo/ia key: {0}",
+    ),
+    (
+        "no se pudo quitar la clave de utebo/ia: {}",
+        "could not remove the utebo/ia key: {0}",
+    ),
+    ("utebo/ia no contesta", "utebo/ia does not answer"),
+    (
+        "no se pudo conectar con utebo/ia",
+        "could not connect to utebo/ia",
+    ),
+    ("utebo/ia contestó HTTP {}", "utebo/ia answered HTTP {0}"),
+    (
+        "utebo/ia contestó algo que no se entiende",
+        "utebo/ia answered something that cannot be understood",
+    ),
     // server.rs
     ("no existe la carpeta {}", "folder {0} does not exist"),
     ("no se pudo arrancar: {}", "could not start: {0}"),
@@ -1819,6 +1888,66 @@ mod tests {
         assert_eq!(
             english("no se pudo arrancar: systemd-run: Failed to start transient service"),
             "could not start: systemd-run: Failed to start transient service"
+        );
+    }
+
+    /// Lo de utebo/ia, entero (también dentro de por qué no arrancó una sesión).
+    #[test]
+    fn utebo() {
+        assert_eq!(
+            english(&format!(
+                "la sesión no arrancó: {}",
+                crate::utebo::MISSING_KEY
+            )),
+            "the session did not start: the utebo/ia key is missing: set it in the accounts panel"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_KEY),
+            "the utebo/ia key is not valid"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_FORMAT),
+            "the utebo/ia key must start with sk-utebo-"
+        );
+        assert_eq!(
+            english(crate::utebo::BAD_MODEL),
+            "utebo/ia has no such model"
+        );
+        assert_eq!(
+            english("no se pudo comprobar la clave de utebo/ia: utebo/ia contestó HTTP 500"),
+            "could not check the utebo/ia key: utebo/ia answered HTTP 500"
+        );
+        assert_eq!(
+            english("no se pudo comprobar la clave de utebo/ia: no se pudo conectar con utebo/ia"),
+            "could not check the utebo/ia key: could not connect to utebo/ia"
+        );
+        assert_eq!(
+            english("proveedor desconocido: «x»"),
+            "unknown provider: «x»"
+        );
+        assert_eq!(
+            english(crate::utebo::NO_CLAUDE),
+            "a utebo/ia session must be a Claude one"
+        );
+        assert_eq!(
+            english(crate::utebo::NO_EXE),
+            "the nido executable cannot be found"
+        );
+        assert_eq!(
+            english(crate::utebo::CHANGED_MEANWHILE),
+            "the utebo/ia key has just changed from another machine: check it again"
+        );
+        assert_eq!(
+            english(&crate::utebo::running_notice(true, 2)),
+            "the running utebo/ia sessions (2) keep the previous key until they restart"
+        );
+        assert_eq!(
+            english(&crate::utebo::running_notice(false, 1)),
+            "the running utebo/ia sessions (1) keep the key until they restart"
+        );
+        assert_eq!(
+            english("«glm» es un modelo de utebo/ia: open abre sesiones de Claude"),
+            "«glm» is a utebo/ia model: open opens Claude sessions"
         );
     }
 
