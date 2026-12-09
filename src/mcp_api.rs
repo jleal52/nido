@@ -1148,7 +1148,7 @@ impl IntoResponse for Fail {
 }
 
 /// El error que contestó otro equipo, con su código si es de error (400 a 599); si no, 502.
-pub(crate) fn peer_fail((code, msg): (u16, String)) -> Fail {
+fn peer_fail((code, msg): (u16, String)) -> Fail {
     let code = StatusCode::from_u16(code)
         .ok()
         .filter(|c| c.is_client_error() || c.is_server_error())
