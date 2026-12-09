@@ -5118,6 +5118,7 @@ async fn api_history(
                     all: q.all,
                     screen: q.screen,
                     launch: None,
+                    cursor: false,
                 }),
             )
             .await?;
@@ -5901,6 +5902,7 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                         all: false,
                         screen: true,
                         launch: None,
+                        cursor: false,
                     });
                     if proto::write_frame(wr, &req).await.is_err() {
                         holder = None;

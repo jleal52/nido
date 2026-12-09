@@ -69,6 +69,8 @@ enum Cmd {
         screen: bool,
         /// Solo lo de este arranque, hasta tantos bytes (ver `HistoryRequest::launch`).
         launch: Option<usize>,
+        /// Con `screen`: el cursor delante (`proto::with_cursor`).
+        cursor: bool,
         reply: oneshot::Sender<String>,
     },
     /// Un cliente que se quedó atrás: pantalla entera otra vez y suscripción nueva.
@@ -364,9 +366,11 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
                     all,
                     screen,
                     launch,
+                    cursor,
                     reply,
                 } => {
                     let text = match (screen, launch) {
+                        (true, _) if cursor => proto::with_cursor(&emu.screen_text(), emu.cursor()),
                         (true, _) => emu.screen_text(),
                         (false, Some(cap)) => emu.launch_text(cap),
                         (false, None) => emu.history_text(all),
@@ -461,6 +465,7 @@ async fn serve_client(client: u64, stream: ipc::Stream, cmds: mpsc::Sender<Cmd>)
                             all: req.all,
                             screen: req.screen,
                             launch: req.launch,
+                            cursor: req.cursor,
                             reply,
                         })
                         .await

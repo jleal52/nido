@@ -265,7 +265,7 @@ fn norm(s: &str) -> String {
 }
 
 /// Sin los colores (la pantalla llega con secuencias SGR).
-fn strip_sgr(s: &str) -> String {
+pub(crate) fn strip_sgr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1725,6 +1725,14 @@ pub enum Unread {
 /// historiales enteros.
 pub const LAUNCH_CAP: usize = 256 * 1024;
 
+fn unread(e: Unread) -> String {
+    match e {
+        Unread::Slow => "la sesión no contesta",
+        Unread::Closed => "la sesión se ha cerrado",
+    }
+    .into()
+}
+
 /// La pantalla de una sesión, a través de su guardián: leerla y teclear.
 pub struct Screen<R, W> {
     rd: R,
@@ -1747,12 +1755,41 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
         self.read().await
     }
 
+    /// La pantalla tal cual y dónde está el cursor (fila y columna, desde 1): `None` con un
+    /// guardián de antes, que no lo sabe dar.
+    pub async fn screen_cursor(&mut self) -> Result<(String, Option<(u16, u16)>), String> {
+        let t = self
+            .request(HistoryRequest {
+                all: false,
+                screen: true,
+                launch: None,
+                cursor: true,
+            })
+            .await
+            .map_err(unread)?;
+        let (at, text) = proto::split_cursor(&t);
+        Ok((text.to_owned(), at))
+    }
+
+    /// El historial desde la última vez que el programa lo mandó borrar, con la pantalla al final.
+    pub async fn history(&mut self) -> Result<String, String> {
+        self.request(HistoryRequest {
+            all: false,
+            screen: false,
+            launch: None,
+            cursor: false,
+        })
+        .await
+        .map_err(unread)
+    }
+
     /// La pantalla, diciendo si la sesión se cerró o solo tardó (ver `Unread`).
     pub async fn look(&mut self) -> Result<String, Unread> {
         self.request(HistoryRequest {
             all: false,
             screen: true,
             launch: None,
+            cursor: false,
         })
         .await
     }
@@ -1764,13 +1801,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
     }
 
     async fn read(&mut self) -> Result<String, String> {
-        self.look().await.map_err(|e| {
-            match e {
-                Unread::Slow => "la sesión no contesta",
-                Unread::Closed => "la sesión se ha cerrado",
-            }
-            .into()
-        })
+        self.look().await.map_err(unread)
     }
 
     async fn request(&mut self, req: HistoryRequest) -> Result<String, Unread> {

@@ -51,6 +51,35 @@ pub struct HistoryRequest {
     /// según `all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<usize>,
+    /// Con `screen`: delante de la pantalla, dónde está el cursor (ver [`with_cursor`]). Un
+    /// guardián de antes no lo conoce: da la pantalla sola.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor: bool,
+}
+
+/// Lo que va delante de la pantalla cuando se pide con `cursor`: no puede salir en ella (la
+/// pantalla no lleva NUL).
+const CURSOR_MARK: &str = "\0cursor ";
+
+/// La pantalla con el cursor delante (fila y columna, desde 1): `\0cursor <fila> <columna>\n`.
+pub fn with_cursor(screen: &str, (row, col): (u16, u16)) -> String {
+    format!("{CURSOR_MARK}{row} {col}\n{screen}")
+}
+
+/// El cursor (si lo trae: un guardián de antes no) y la pantalla de lo que contesta el guardián
+/// a una petición con `cursor`.
+pub fn split_cursor(text: &str) -> (Option<(u16, u16)>, &str) {
+    let Some(rest) = text.strip_prefix(CURSOR_MARK) else {
+        return (None, text);
+    };
+    let Some((pos, screen)) = rest.split_once('\n') else {
+        return (None, text);
+    };
+    let mut n = pos.split(' ').map(|x| x.parse::<u16>().ok());
+    match (n.next().flatten(), n.next().flatten(), n.next()) {
+        (Some(r), Some(c), None) => (Some((r, c)), screen),
+        _ => (None, text),
+    }
 }
 
 impl HistoryRequest {
@@ -61,6 +90,7 @@ impl HistoryRequest {
             all: true,
             screen: false,
             launch: Some(cap),
+            cursor: false,
         }
     }
 }
@@ -196,6 +226,13 @@ mod tests {
                 all: true,
                 screen: false,
                 launch: None,
+                cursor: false,
+            }),
+            Frame::HistoryRequest(HistoryRequest {
+                all: false,
+                screen: true,
+                launch: None,
+                cursor: true,
             }),
             Frame::HistoryRequest(HistoryRequest::launch(1024)),
             Frame::History(Vec::new()),
@@ -219,6 +256,7 @@ mod tests {
             all: false,
             screen: true,
             launch: None,
+            cursor: false,
         };
         assert_eq!(
             serde_json::to_string(&old).unwrap(),
@@ -238,6 +276,25 @@ mod tests {
         // Y uno de ahora entiende las de antes.
         let r: HistoryRequest = serde_json::from_str(r#"{"all":true}"#).unwrap();
         assert_eq!(r.launch, None);
+        assert!(!r.cursor);
+    }
+
+    #[test]
+    fn the_cursor_goes_in_front_of_the_screen() {
+        let t = with_cursor("fila 1\nfila 2", (2, 5));
+        assert_eq!(split_cursor(&t), (Some((2, 5)), "fila 1\nfila 2"));
+        // Un guardián de antes da la pantalla sola.
+        assert_eq!(split_cursor("fila 1"), (None, "fila 1"));
+        assert_eq!(split_cursor(""), (None, ""));
+        // Algo raro: tal cual, sin cursor.
+        for odd in [
+            "\0cursor 1\nx",
+            "\0cursor a b\nx",
+            "\0cursor 1 2 3\nx",
+            "\0cursor 1 2",
+        ] {
+            assert_eq!(split_cursor(odd), (None, odd), "{odd:?}");
+        }
     }
 
     #[tokio::test]
