@@ -2611,11 +2611,15 @@ const OTHER_ACCOUNT_AFTER: Duration = Duration::from_secs(3);
 /// antes de volver a escribirlo.
 const RESEND_AFTER: Duration = Duration::from_secs(3);
 
+/// Lo que escribe nido para que Claude siga.
+const CONTINUE: &str = "continúa";
+
 /// Tras seguir con la cuenta activa: lo que no se mandó, ¿lo ha mandado Claude? Si se pone a
-/// trabajar, sí; si lo deja en la caja, se manda con Enter. Si en `RESEND_AFTER` no ha hecho
-/// nada, no (y hay que volver a escribirlo).
+/// trabajar, sí. Si lo escribió nido (`typed`) y Claude lo deja en la caja, se manda con Enter
+/// (otra cosa en la caja es un borrador: no se toca). Si en `RESEND_AFTER` no ha hecho nada, no.
 async fn sent_itself<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
+    typed: Option<&str>,
 ) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + RESEND_AFTER;
     loop {
@@ -2623,7 +2627,9 @@ async fn sent_itself<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if working(&t) {
             return Ok(true);
         }
-        if input_box(&t).is_some_and(|b| !b.is_empty()) {
+        if let Some(typed) = typed
+            && input_box(&t).is_some_and(|b| b.trim_end().ends_with(typed))
+        {
             no_menu_over_box(&t)?;
             scr.keys(b"\r").await?;
             return Ok(true);
@@ -2643,7 +2649,8 @@ async fn say_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Err(format!("hay otro menú en pantalla ({:?})", m.kind));
     }
     no_menu(&scr.read().await?)?;
-    scr.keys("\x1b[200~continúa\x1b[201~".as_bytes()).await?;
+    scr.keys(format!("\x1b[200~{CONTINUE}\x1b[201~").as_bytes())
+        .await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     scr.keys(b"\r").await
 }
@@ -2661,8 +2668,19 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if !stopped {
         return Ok(done);
     }
+    // Antes que nada (con ella, Esc saldría de Claude): si ya estaba preguntando de qué cuenta
+    // es la conversación (p. ej. por un mensaje del channel, que Claude guarda y manda al
+    // seguir), se contesta; si al seguir se pone a trabajar, ya ha seguido.
+    done.other_account = accept_other_account(scr).await?;
+    if done.other_account && sent_itself(scr, None).await? {
+        done.resumed = true;
+        return Ok(done);
+    }
     let text = scr.read().await?;
     if limit_anywhere(&text) {
+        if other_account(&text).is_some() {
+            return Err("Claude pregunta de qué cuenta es la conversación: no se pulsa Esc".into());
+        }
         scr.keys(b"\x1b").await?;
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
@@ -2677,13 +2695,6 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // Ya estaba preguntando (p. ej. por un mensaje del channel, que Claude guarda y manda al
-    // seguir): si al contestar se pone a trabajar, ya ha seguido.
-    done.other_account = accept_other_account(scr).await?;
-    if done.other_account && sent_itself(scr).await? {
-        done.resumed = true;
-        return Ok(done);
-    }
     say_continue(scr).await?;
     done.resumed = true;
     // Al mandarlo puede preguntar: entonces no lo ha mandado, y se vuelve a escribir.
@@ -2694,7 +2705,7 @@ pub async fn resume_after_limit<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if other_account(&t).is_some() {
             accept_other_account(scr).await?;
             done.other_account = true;
-            if !sent_itself(scr).await? {
+            if !sent_itself(scr, Some(CONTINUE)).await? {
                 say_continue(scr).await?;
             }
             break;
@@ -5794,6 +5805,64 @@ Compound command contains cd with write operation - manual approval required to 
         let shown = format!("❯ {channel}");
         assert_eq!(c.log.iter().filter(|l| **l == shown).count(), 1);
         assert!(c.input.is_empty());
+    }
+
+    /// Con la pregunta de la cuenta en pantalla y la espera del límite encima, en la
+    /// conversación: Esc saldría de Claude. Se contesta la pregunta antes de quitar la espera.
+    #[tokio::test(start_paused = true)]
+    async fn resume_after_limit_never_presses_esc_on_the_account_question() {
+        let c = claude(|c| {
+            c.log = vec![
+                "● Hecho el paso 3.".into(),
+                "  Claude Code will continue automatically at 3pm. Press esc to cancel the wait."
+                    .into(),
+            ];
+            c.account_ask = Some((false, 2));
+        });
+        let mut scr = fake::screen_of(&c);
+        // (En el falso la espera no se va con Esc: puede acabar en error; da igual.)
+        let _ = resume_after_limit(&mut scr, true).await;
+        let c = c.lock().unwrap();
+        // Un Esc con la pregunta en pantalla saldría como «esc».
+        assert_eq!(c.account_picked, ["don't ask again", "continue"]);
+        // Y si hay Esc (para quitar la espera), después de contestar las dos.
+        let enters: Vec<usize> = (0..c.keys.len()).filter(|&i| c.keys[i] == b"\r").collect();
+        assert!(enters.len() >= 2, "{:?}", c.keys);
+        if let Some(e) = c.keys.iter().position(|k| k == b"\x1b") {
+            assert!(e > enters[1], "{:?}", c.keys);
+        }
+    }
+
+    /// Lo que hay en la caja tras seguir solo se manda si es lo que escribió nido: un borrador
+    /// no se toca.
+    #[tokio::test(start_paused = true)]
+    async fn after_the_account_question_a_draft_is_not_sent() {
+        for (input, typed, sent) in [
+            ("borrador", None, false),
+            ("borrador", Some(CONTINUE), false),
+            ("continúa", None, false),
+            ("continúa", Some(CONTINUE), true),
+        ] {
+            let c = claude(|c| c.input = input.into());
+            let mut scr = fake::screen_of(&c);
+            assert_eq!(
+                sent_itself(&mut scr, typed).await,
+                Ok(sent),
+                "{input} {typed:?}"
+            );
+            // Una lectura más: así ya le ha llegado todo lo escrito.
+            scr.read().await.unwrap();
+            assert_eq!(
+                keys(&c).contains(&b"\r".to_vec()),
+                sent,
+                "{input} {typed:?}"
+            );
+        }
+        // Trabajando: ya lo ha mandado él.
+        let c = claude(|c| c.working = true);
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(sent_itself(&mut scr, None).await, Ok(true));
+        assert!(keys(&c).is_empty());
     }
 
     /// La espera del límite, como la pinta Claude: la frase partida en filas de 80 columnas y,
