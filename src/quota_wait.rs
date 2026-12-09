@@ -487,8 +487,13 @@ pub async fn type_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if crate::prompt::working(&t) {
         return Ok(Typed::Working);
     }
-    // La pregunta de la cuenta tapa la caja: esa la contesta lo de abajo.
-    if crate::prompt::other_account(&t).is_none()
+    // La pregunta de la cuenta tapa la caja: esa la contesta lo de abajo. Si no se reconocen sus
+    // opciones no se toca (la contesta el usuario): en la vuelta siguiente, sin dar error.
+    let account = crate::prompt::other_account(&t);
+    if matches!(account, Some(crate::prompt::OtherAccount::Unknown)) {
+        return Ok(Typed::NotNow);
+    }
+    if account.is_none()
         && (crate::prompt::parse(&t).is_some()
             || crate::prompt::input_box(&t).is_none_or(|b| !b.is_empty()))
     {
