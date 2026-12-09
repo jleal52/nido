@@ -200,14 +200,15 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   `<datos>/subscriptions.json`), como mucho 50 por sesión suscrita en cada equipo.
 - `wait_quota`: una sesión que va a pararse porque se le acaba el uso de Claude lo dice antes (con
   una `note` opcional), y nido la despierta una vez cuando la cuenta activa de su equipo vuelve a
-  tener uso: se reinicia su ventana (5 h o semanal) y el uso medido baja del umbral del cambio
-  automático, o nido o tú pasáis a una cuenta con uso. Si ya tenía uso al llamarla, nido espera a
-  uno de esos cambios o, como mucho, a una medida de 10 minutos después que lo confirme. Se la
-  despierta con un mensaje de nido por el channel (`event="quota_available"`, con la nota) o, sin
-  channel, con el mismo «continúa» escrito que usa nido tras cambiar de cuenta (solo con la caja
-  vacía y Claude sin trabajar). Se olvida si la sesión se borra o si antes vuelve a trabajar sola.
-  Una por sesión, en `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración
-  de Claude.
+  tener uso (por debajo del umbral del cambio automático) y además: nido o tú pasáis a otra cuenta,
+  la ventana que estaba más gastada al llamarla (5 h, semanal o la de un modelo) se reinicia y una
+  medida nueva lo refleja, o el uso medido baja al menos 10 puntos desde el de entonces. Con el
+  mismo uso no: una sesión que se paró al 95 % no se despierta para volver a pararse. Se la
+  despierta con un mensaje de nido por el channel (`event="quota_available"`, con la nota y el
+  alias de la cuenta o su número, nunca su correo) o, sin channel, con el mismo «continúa» escrito
+  que usa nido tras cambiar de cuenta (solo con la caja vacía y Claude sin trabajar). Se olvida si
+  la sesión se borra o si antes vuelve a trabajar sola. Una por sesión, en
+  `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración de Claude.
 
 Lo que nido cambia en tu configuración de Claude:
 

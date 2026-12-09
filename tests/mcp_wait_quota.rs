@@ -90,12 +90,21 @@ fn snap(id: &str, alive: bool, status: Option<&str>, finished: u64) -> Snap {
     }
 }
 
-fn quota(number: u32, room: Option<bool>, measured_s: u64) -> Quota {
+/// La cuenta `number` medida a `measured_s` (s), con lo más gastado y cuándo se reinicia (s).
+fn quota(
+    number: u32,
+    room: Option<bool>,
+    measured_s: u64,
+    used: Option<f64>,
+    resets_s: u64,
+) -> Quota {
     Quota {
         number,
-        name: format!("c{number}@example.com"),
+        alias: None,
         room,
         measured_at: Some(measured_s),
+        used,
+        resets_at: used.map(|_| resets_s as f64),
     }
 }
 
@@ -139,7 +148,8 @@ async fn wait_quota_wakes_a_session_once() {
     let since = (now_s - 5) * 1000;
 
     // Al límite al apuntarla; aún en el turno en el que la llamó.
-    let full = quota(1, Some(false), now_s - 5);
+    // Al límite al apuntarla, con la ventana a punto de reiniciarse.
+    let full = quota(1, Some(false), now_s - 5, Some(100.0), now_s - 2);
     st.quota_waits.put(Wait::new(
         &obra,
         Some("sigue con el paso 3"),
@@ -147,7 +157,8 @@ async fn wait_quota_wakes_a_session_once() {
         Some(&full),
     ));
     let all = ids(&st).await;
-    let room = quota(1, Some(true), now_s);
+    // Una medida de después del reinicio, con cupo.
+    let room = quota(1, Some(true), now_s, Some(10.0), now_s + 18000);
     quota_wait::step(
         &st,
         &[snap(&obra, true, Some("busy"), 10)],
@@ -168,13 +179,29 @@ async fn wait_quota_wakes_a_session_once() {
     assert_eq!(got[0].0, "quota_available");
     assert_eq!(
         got[0].1,
-        "[nido] Usage is available again (account 1, c1@example.com): continue with what you \
-         were doing. This answers your own earlier wait_quota call. Your note from then: sigue \
-         con el paso 3"
+        "[nido] Usage is available again (account 1): continue with what you were doing. This \
+         answers your own earlier wait_quota call. Your note from then: sigue con el paso 3"
     );
     assert_eq!(st.quota_waits.get(&obra), None, "un solo aviso");
     quota_wait::step(&st, &stopped, &all, Some(&room)).await;
     assert_eq!(notices(&st, &obra).len(), 1);
+    // Se para otra vez al 95 % (con cupo según el cambio automático): con el mismo uso, ni a los
+    // 10 min ni después; solo tras el reinicio de esa ventana.
+    let at95 = |at: u64| quota(1, Some(true), at, Some(95.0), now_s + 3600);
+    st.quota_waits
+        .put(Wait::new(&obra, None, now_s * 1000, Some(&at95(now_s))));
+    for at in [now_s + 600, now_s + 1200, now_s + 3599] {
+        quota_wait::step(&st, &stopped, &all, Some(&at95(at))).await;
+    }
+    assert_eq!(
+        notices(&st, &obra).len(),
+        1,
+        "no se la despierta para volver a pararse"
+    );
+    let after = quota(1, Some(true), now_s + 3660, Some(4.0), now_s + 21600);
+    quota_wait::step(&st, &stopped, &all, Some(&after)).await;
+    assert_eq!(notices(&st, &obra).len(), 2);
+    assert_eq!(st.quota_waits.get(&obra), None);
 
     // Viva, sin channel y recién arrancada (aún puede tenerlo): se espera a la vuelta siguiente.
     st.quota_waits
@@ -183,10 +210,10 @@ async fn wait_quota_wakes_a_session_once() {
     quota_wait::step(&st, &alive, &all, Some(&room)).await;
     assert!(notices(&st, &otra).is_empty());
     let w = st.quota_waits.get(&otra).expect("sigue esperando");
-    assert!(w.full && w.stopped());
+    assert!(w.used == Some(100.0) && w.stopped());
     // Sin saber el cupo, o sin él, nada.
     quota_wait::step(&st, &alive, &all, None).await;
-    quota_wait::step(&st, &alive, &all, Some(&quota(1, None, now_s))).await;
+    quota_wait::step(&st, &alive, &all, Some(&quota(1, None, now_s, None, 0))).await;
     assert!(st.quota_waits.get(&otra).is_some());
     // Vuelve a trabajar sola (la retomó el usuario): se olvida.
     quota_wait::step(

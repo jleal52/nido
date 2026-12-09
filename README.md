@@ -208,14 +208,16 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   at most 50 per subscribed session on each computer.
 - `wait_quota`: a session that is about to stop because its Claude usage is running out says so
   first (with an optional `note`), and nido wakes it once when the active account of its
-  computer has usage again: its window resets (5 h or weekly) and the measured usage drops below
-  the automatic switch's threshold, or nido or you switch to an account with usage. If it already
-  had usage when it called, nido waits for one of those changes or, at most, for a measurement
-  10 minutes later that confirms it. The wake-up is a message from nido through the channel
-  (`event="quota_available"`, with the note) or, without a channel, the same typed «continúa»
-  nido uses after switching accounts (only with an empty input box and Claude not working). It is
-  forgotten if the session is deleted or starts working again on its own first. One per session,
-  in `<data>/quota_waits.json`; it doesn't apply to sessions with another Claude configuration.
+  computer has usage again (below the automatic switch's threshold) and also: nido or you switch
+  to another account, the window that was the most used when it called (5 h, weekly or a model's)
+  resets and a new measurement shows it, or the measured usage drops at least 10 points from
+  then. Not with the same usage: a session that stopped at 95% isn't woken just to stop again.
+  The wake-up is a message from nido through the channel (`event="quota_available"`, with the
+  note and the account's alias or number, never its email) or, without a channel, the same typed
+  «continúa» nido uses after switching accounts (only with an empty input box and Claude not
+  working). It is forgotten if the session is deleted or starts working again on its own first.
+  One per session, in `<data>/quota_waits.json`; it doesn't apply to sessions with another Claude
+  configuration.
 
 What nido changes in your Claude setup:
 

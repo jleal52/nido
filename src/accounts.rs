@@ -1704,13 +1704,18 @@ fn spent(u: &Usage, now: f64) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Quota {
     pub number: u32,
-    /// Su alias, o si no tiene, su correo.
-    pub name: String,
+    /// Su alias, si tiene (el correo no: no sale de nido).
+    pub alias: Option<String>,
     /// Tiene cupo con el criterio del cambio automático (lo más gastado por debajo del
     /// [`AUTO_PCT`]); `None` si no se sabe (sin medida reciente, o hay que volver a entrar).
     pub room: Option<bool>,
     /// Cuándo se midió (segundos desde 1970).
     pub measured_at: Option<u64>,
+    /// Con una medida reciente: lo más gastado según esa medida (de la ventana de 5 h, de la
+    /// semanal o de la semanal de un modelo, aunque se haya reiniciado después) y cuándo se
+    /// reinicia esa ventana (segundos desde 1970).
+    pub used: Option<f64>,
+    pub resets_at: Option<f64>,
 }
 
 /// El cupo de la cuenta `active`: sin él si una sesión la vio agotada (hasta su reinicio) o si
@@ -1732,11 +1737,21 @@ fn quota_of(
             .filter(|_| fresh && !a.relogin)
             .map(|u| spent(u, now).is_none_or(|p| p < AUTO_PCT))
     };
+    let top = a.usage.as_ref().filter(|_| fresh).and_then(|u| {
+        [&u.five_hour, &u.seven_day]
+            .into_iter()
+            .flatten()
+            .chain(&u.models)
+            .filter_map(|w| Some((w.pct?, w)))
+            .reduce(|x, y| if y.0 > x.0 { y } else { x })
+    });
     Some(Quota {
         number: a.number,
-        name: a.alias.clone().unwrap_or_else(|| a.email.clone()),
+        alias: a.alias.clone(),
         room,
         measured_at: a.usage_at,
+        used: top.map(|(p, _)| p),
+        resets_at: top.and_then(|(_, w)| w.resets_at.as_deref().and_then(oauth::ts)),
     })
 }
 
@@ -2445,12 +2460,26 @@ mod tests {
             q(1, &none),
             Some(Quota {
                 number: 1,
-                name: "trabajo".into(),
+                alias: Some("trabajo".into()),
                 room: Some(true),
                 measured_at: Some(now - 60),
+                used: Some(50.0),
+                resets_at: Some(now as f64 + 7200.0),
             })
         );
-        assert_eq!(q(2, &none).unwrap().name, "c2@example.com");
+        assert_eq!(
+            q(2, &none).unwrap().alias,
+            None,
+            "sin alias; el correo, nunca"
+        );
+        assert_eq!(q(2, &none).unwrap().used, Some(99.5));
+        // Lo medido, aunque la ventana ya se haya reiniciado (lo dirá la medida siguiente).
+        let r = q(3, &none).unwrap();
+        assert_eq!(
+            (r.used, r.resets_at),
+            (Some(100.0), Some(now as f64 - 3600.0))
+        );
+        assert_eq!(q(4, &none).unwrap().used, None, "medida vieja");
         assert_eq!(q(2, &none).unwrap().room, Some(false), "al límite");
         assert_eq!(
             q(3, &none).unwrap().room,

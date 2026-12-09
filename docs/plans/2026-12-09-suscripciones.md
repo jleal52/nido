@@ -57,9 +57,11 @@ y `claude.rs`.
    nombre (alias o correo), si tiene cupo (medida reciente, lo más gastado por debajo de
    `AUTO_PCT`, sin volver a entrar y sin estar agotada según una sesión) y cuándo se midió.
 10. **Almacén y decisión** (`quota_wait.rs`): una espera por sesión en `<datos>/quota_waits.json`
-    (llamarla otra vez la reemplaza), con la cuenta y si estaba sin cupo al apuntarla. Toca
-    despertar cuando hay cupo y: la cuenta activa es otra, o estuvo sin cupo desde que se apuntó
-    (reinicio de ventana), o una medida de al menos 10 min después de apuntarla lo confirma. Se
+    (llamarla otra vez la reemplaza), con la cuenta y su uso al apuntarla (lo más gastado y cuándo
+    se reinicia esa ventana). Toca despertar cuando hay cupo y: la cuenta activa es otra, o hay
+    una medida de después del reinicio de esa ventana, o lo más gastado ha bajado al menos 10
+    puntos. Con el mismo uso no (una sesión que se paró al 95 % no se despierta cada poco para
+    volver a pararse). El aviso dice el alias de la cuenta o su número, nunca su correo. Se
     olvida si la sesión se borra o si, tras verla parada, vuelve a trabajar sola.
 11. **Despertar**: parada (proceso) o con channel, un mensaje de nido en su bandeja
     (`event="quota_available"`, con la nota); viva sin channel, «continúa» escrito solo con la caja

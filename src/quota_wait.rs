@@ -18,9 +18,9 @@ use crate::inbox::{Msg, Notice, Refusal};
 use crate::server::AppState;
 use crate::subscriptions::Snap;
 
-/// Si al apuntarla ya había cupo (la sesión se equivocó), se espera a que una medida de al menos
-/// esto después lo confirme (ms).
-pub const RECHECK_MS: u64 = 10 * 60 * 1000;
+/// Sin cambiar de cuenta ni reiniciarse su ventana, se despierta si lo más gastado baja al menos
+/// esto (puntos) desde lo que se midió al apuntarla.
+pub const DROP_PCT: f64 = 10.0;
 /// Lo más largo que se guarda de la nota de la sesión (caracteres).
 pub const NOTE_MAX: usize = 1000;
 
@@ -36,9 +36,12 @@ pub struct Wait {
     /// La cuenta activa al apuntarla (o la primera que se supo después).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<u32>,
-    /// Esa cuenta ha estado sin cupo desde que se apuntó.
-    #[serde(default)]
-    pub full: bool,
+    /// Lo más gastado de esa cuenta al apuntarla (o en su primera medida después) y cuándo se
+    /// reiniciaba esa ventana (segundos desde 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<f64>,
     /// El fin de turno (`finished` del registro) de cuando se la vio parada por primera vez tras
     /// apuntarla: el turno en el que llamó a `wait_quota` acaba después, y no cuenta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,33 +59,40 @@ impl Wait {
             note,
             since,
             account: q.map(|q| q.number),
-            full: q.is_some_and(|q| q.room == Some(false)),
+            used: q.and_then(|q| q.used),
+            resets_at: q.and_then(|q| q.used.and(q.resets_at)),
             idle_at: None,
         }
     }
 
     /// Apunta lo que se sabe ahora de la cuenta activa (`q`) y dice si toca despertarla: con
-    /// cupo, y la cuenta es otra que al apuntarla, o ha estado sin cupo desde entonces, o una
-    /// medida de al menos [`RECHECK_MS`] después de apuntarla lo confirma. Sin saber la cuenta
-    /// al apuntarla, la primera que se sepa hace de la de entonces.
+    /// cupo, y la cuenta es otra que al apuntarla, o la ventana que estaba más gastada se ha
+    /// reiniciado (hay una medida de después de su reinicio), o lo más gastado ha bajado al
+    /// menos [`DROP_PCT`]. Con el mismo uso, no: una sesión que se paró al 95 % no se despierta
+    /// para volver a pararse. Sin saber la cuenta o su uso al apuntarla, la primera medida que
+    /// se sepa hace de la de entonces.
     pub fn check(&mut self, q: Option<&Quota>) -> bool {
         let Some(q) = q else { return false };
         let account = *self.account.get_or_insert(q.number);
-        match q.room {
-            Some(false) => {
-                if account == q.number {
-                    self.full = true;
-                }
-                false
-            }
-            None => false,
-            Some(true) => {
-                account != q.number
-                    || self.full
-                    || q.measured_at
-                        .is_some_and(|t| t.saturating_mul(1000) >= self.since + RECHECK_MS)
-            }
+        if account != q.number {
+            return q.room == Some(true);
         }
+        let Some(used) = self.used else {
+            if q.used.is_some() {
+                self.used = q.used;
+                self.resets_at = q.resets_at;
+            }
+            return false;
+        };
+        if q.room != Some(true) {
+            return false;
+        }
+        let reset = self
+            .resets_at
+            .zip(q.measured_at)
+            .is_some_and(|(r, m)| m as f64 >= r);
+        let dropped = q.used.is_some_and(|now| now <= used - DROP_PCT);
+        reset || dropped
     }
 
     /// ¿Ha vuelto a trabajar sola (la retomó el usuario) desde que se paró tras apuntarla?
@@ -253,10 +263,13 @@ pub fn route(
 /// Lo que le dice nido (en inglés, lo lee el modelo): la respuesta a su propio `wait_quota`, con
 /// la nota que dejó.
 pub fn wake_text(q: &Quota, note: Option<&str>) -> String {
+    let account = match &q.alias {
+        Some(a) => format!("account \"{a}\""),
+        None => format!("account {}", q.number),
+    };
     let mut t = format!(
-        "[nido] Usage is available again (account {}, {}): continue with what you were doing. \
-         This answers your own earlier wait_quota call.",
-        q.number, q.name
+        "[nido] Usage is available again ({account}): continue with what you were doing. This \
+         answers your own earlier wait_quota call."
     );
     if let Some(n) = note {
         t.push_str(&format!(" Your note from then: {n}"));
@@ -460,62 +473,137 @@ mod tests {
 
     const T0: u64 = 1_800_000_000_000; // ms
 
-    fn q(number: u32, room: Option<bool>, measured_s: u64) -> Quota {
+    /// La cuenta `number` medida a `measured_s` (s), con lo más gastado y su reinicio (s).
+    fn q(
+        number: u32,
+        room: Option<bool>,
+        measured_s: u64,
+        used: Option<f64>,
+        resets_s: u64,
+    ) -> Quota {
         Quota {
             number,
-            name: format!("c{number}@example.com"),
+            alias: None,
             room,
             measured_at: Some(measured_s),
+            used,
+            resets_at: used.map(|_| resets_s as f64),
         }
     }
 
     #[test]
-    fn a_wait_starts_with_the_account_and_a_trimmed_note() {
-        let full = q(1, Some(false), T0 / 1000);
+    fn a_wait_starts_with_the_account_its_usage_and_a_trimmed_note() {
+        let now_s = T0 / 1000;
+        let full = q(1, Some(false), now_s, Some(100.0), now_s + 600);
         let w = Wait::new("s1", Some("  sigue con el paso 3 \n"), T0, Some(&full));
         assert_eq!(w.note.as_deref(), Some("sigue con el paso 3"));
         assert_eq!(w.account, Some(1));
-        assert!(w.full);
+        assert_eq!(
+            (w.used, w.resets_at),
+            (Some(100.0), Some((now_s + 600) as f64))
+        );
         let long = "x".repeat(NOTE_MAX + 50);
         let w = Wait::new("s1", Some(&long), T0, None);
         assert_eq!(w.note.unwrap().chars().count(), NOTE_MAX);
-        let w = Wait::new("s1", Some("   "), T0, Some(&q(2, Some(true), 0)));
-        assert_eq!((w.note, w.account, w.full), (None, Some(2), false));
+        let w = Wait::new("s1", Some("   "), T0, Some(&q(2, None, 0, None, 0)));
+        assert_eq!((w.note, w.account, w.used), (None, Some(2), None));
+    }
+
+    #[test]
+    fn stopping_at_95_percent_does_not_wake_it_with_the_same_usage() {
+        let now_s = T0 / 1000;
+        let reset = now_s + 3600;
+        let q1 = |room, at, used| q(1, Some(room), at, Some(used), reset);
+        let mut w = Wait::new("s", None, T0, Some(&q1(true, now_s - 10, 95.0)));
+        // Con cupo según el cambio automático, pero con el mismo uso: ni a los 10 min ni después.
+        for at in [now_s + 600, now_s + 1200, now_s + 3000] {
+            assert!(!w.check(Some(&q1(true, at, 95.0))), "{at}");
+        }
+        assert!(!w.check(Some(&q1(true, now_s + 3100, 96.0))));
+        assert!(
+            !w.check(Some(&q1(true, now_s + 3200, 85.5))),
+            "9,5 puntos menos: aún no"
+        );
+        // Diez puntos menos (se reinició otra ventana más gastada que no se veía, un ajuste...).
+        assert!(w.clone().check(Some(&q1(true, now_s + 3300, 85.0))));
+        // Una medida de después del reinicio de esa ventana.
+        assert!(!w.check(Some(&q(1, Some(true), reset - 1, Some(95.0), reset))));
+        assert!(w.check(Some(&q(
+            1,
+            Some(true),
+            reset + 30,
+            Some(2.0),
+            reset + 18000
+        ))));
     }
 
     #[test]
     fn it_wakes_when_the_window_resets_or_the_account_changes() {
         let now_s = T0 / 1000;
-        // Al límite al apuntarla: con cupo de nuevo (la ventana se reinició), enseguida.
-        let mut w = Wait::new("s", None, T0, Some(&q(1, Some(false), now_s)));
-        assert!(!w.check(Some(&q(1, Some(false), now_s + 30))));
-        assert!(!w.check(Some(&q(1, None, now_s + 30))), "sin saberlo, nada");
+        let reset = now_s + 600;
+        // Al límite al apuntarla: con una medida de después del reinicio, con cupo.
+        let mut w = Wait::new(
+            "s",
+            None,
+            T0,
+            Some(&q(1, Some(false), now_s, Some(100.0), reset)),
+        );
+        assert!(!w.check(Some(&q(1, Some(false), now_s + 30, Some(100.0), reset))));
+        assert!(
+            !w.check(Some(&q(1, None, reset + 30, None, 0))),
+            "sin saberlo, nada"
+        );
         assert!(!w.check(None));
-        assert!(w.check(Some(&q(1, Some(true), now_s + 60))));
-        // Con cupo al apuntarla (se equivocó): no enseguida...
-        let mut w = Wait::new("s", None, T0, Some(&q(1, Some(true), now_s - 10)));
-        assert!(!w.check(Some(&q(1, Some(true), now_s + 60))));
-        // ...sí si luego se queda sin él y vuelve a tenerlo...
-        let mut x = w.clone();
-        assert!(!x.check(Some(&q(1, Some(false), now_s + 120))));
-        assert!(x.check(Some(&q(1, Some(true), now_s + 180))));
-        // ...o con una medida de 10 min después de apuntarla (no la hora de ahora).
-        assert!(!w.check(Some(&q(1, Some(true), now_s + 599))));
-        assert!(w.check(Some(&q(1, Some(true), now_s + 600))));
-        // Otra cuenta con cupo (cambio automático o a mano): enseguida; sin cupo, no.
-        let mut w = Wait::new("s", None, T0, Some(&q(1, Some(false), now_s)));
-        assert!(!w.check(Some(&q(2, Some(false), now_s + 30))));
-        assert!(!w.check(Some(&q(2, None, now_s + 30))), "sin medir aún");
-        assert!(w.check(Some(&q(2, Some(true), now_s + 40))));
-        // Una cuenta sin cupo que no es la suya no la da por llena.
-        let mut w = Wait::new("s", None, T0, Some(&q(1, Some(true), now_s)));
-        assert!(!w.check(Some(&q(2, Some(false), now_s + 30))));
-        assert!(!w.full);
-        // Sin saber la cuenta al apuntarla: la primera que se sepa es la de entonces.
+        assert!(w.check(Some(&q(
+            1,
+            Some(true),
+            reset + 60,
+            Some(30.0),
+            reset + 18000
+        ))));
+        // Al límite de la semanal aunque la de 5 h se reinicie: sin cupo, nada.
+        let mut w = Wait::new(
+            "s",
+            None,
+            T0,
+            Some(&q(1, Some(false), now_s, Some(100.0), reset)),
+        );
+        assert!(!w.check(Some(&q(
+            1,
+            Some(false),
+            reset + 60,
+            Some(100.0),
+            reset + 86400
+        ))));
+        // Otra cuenta con cupo (cambio automático o a mano): enseguida; sin cupo o sin medir, no.
+        let mut w = Wait::new(
+            "s",
+            None,
+            T0,
+            Some(&q(1, Some(false), now_s, Some(100.0), reset)),
+        );
+        assert!(!w.check(Some(&q(2, Some(false), now_s + 30, Some(99.5), reset))));
+        assert!(
+            !w.check(Some(&q(2, None, now_s + 30, None, 0))),
+            "sin medir aún"
+        );
+        assert!(w.check(Some(&q(2, Some(true), now_s + 40, Some(95.0), reset))));
+        // Sin saber la cuenta al apuntarla: la primera que se sepa (y su uso) es la de entonces.
         let mut w = Wait::new("s", None, T0, None);
-        assert!(!w.check(Some(&q(3, Some(true), now_s + 30))));
-        assert_eq!(w.account, Some(3));
-        assert!(w.check(Some(&q(4, Some(true), now_s + 40))));
+        assert!(!w.check(Some(&q(3, Some(true), now_s + 30, Some(95.0), reset))));
+        assert_eq!((w.account, w.used), (Some(3), Some(95.0)));
+        assert!(!w.check(Some(&q(3, Some(true), now_s + 60, Some(95.0), reset))));
+        assert!(
+            w.clone()
+                .check(Some(&q(3, Some(true), reset + 1, Some(5.0), reset + 18000))),
+            "tras el reinicio de su ventana"
+        );
+        assert!(w.check(Some(&q(4, Some(true), now_s + 40, Some(95.0), reset))));
+        // Con la cuenta pero sin medida reciente al apuntarla: la primera medida es la base.
+        let mut w = Wait::new("s", None, T0, Some(&q(1, None, now_s, None, 0)));
+        assert!(!w.check(Some(&q(1, Some(true), now_s + 60, Some(95.0), reset))));
+        assert!(!w.check(Some(&q(1, Some(true), now_s + 120, Some(95.0), reset))));
+        assert!(w.check(Some(&q(1, Some(true), now_s + 180, Some(80.0), reset))));
     }
 
     #[test]
@@ -604,19 +692,25 @@ mod tests {
 
     #[test]
     fn the_wake_message_answers_its_own_call() {
-        let m = wake_msg("s1", "obra", &q(2, Some(true), 0), Some("paso 3"), T0);
+        let mut q2 = q(2, Some(true), 0, None, 0);
+        let m = wake_msg("s1", "obra", &q2, Some("paso 3"), T0);
         assert_eq!((m.from.as_str(), m.from_id.as_str()), ("nido", "nido"));
         assert_eq!(
             m.text,
-            "[nido] Usage is available again (account 2, c2@example.com): continue with what \
-             you were doing. This answers your own earlier wait_quota call. Your note from \
-             then: paso 3"
+            "[nido] Usage is available again (account 2): continue with what you were doing. \
+             This answers your own earlier wait_quota call. Your note from then: paso 3"
+        );
+        q2.alias = Some("trabajo".into());
+        assert!(
+            wake_text(&q2, None)
+                .starts_with("[nido] Usage is available again (account \"trabajo\"):")
         );
         let n = m.notice.unwrap();
         assert_eq!((n.event.as_str(), n.session.as_str()), (EVENT, "s1"));
         assert_eq!(n.session_name, "obra");
         assert_eq!(n.time, crate::subscriptions::time(T0));
-        assert!(!wake_text(&q(2, Some(true), 0), None).contains("note"));
+        assert!(!wake_text(&q2, None).contains("note"));
+        assert!(!m.text.contains('@'), "nunca el correo");
     }
 
     fn fake(
