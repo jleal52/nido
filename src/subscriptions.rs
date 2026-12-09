@@ -1875,6 +1875,8 @@ async fn receive(
     st.inbox
         .push(&to.id, msg)
         .map_err(|_| fail(StatusCode::CONFLICT, "la bandeja de esa sesión está llena"))?;
+    // Su `pending` en la lista, ya (como al encolar con `send`).
+    st.refresh.notify_one();
     Ok(json!({ "status": "queued" }))
 }
 

@@ -697,11 +697,12 @@ current?, rev}` (`done` counts `done` and `skipped`; `current` is the name of th
 name, status, note?, by?, started?, finished?}]}], updated}`, with times in milliseconds since
 1970; `404` if the session has no plan. When `rev` changes, ask for it again.
 
-Messages other sessions sent with `send` that are still waiting in a session's inbox (queued while
-it is stopped or starting, or handed to its Claude but not yet seen in its conversation): each
-session in `GET /api/v1/sessions` (and in `/api/v1/events`) that has any carries `pending: <n>`;
-absent when there are none. It changes as soon as a message is queued or delivered, or the session
-is deleted. The web and the app show it next to a stopped session (the messages arrive when it
+Messages other sessions sent with `send`, and nido's own notices (from subscriptions and
+`wait_quota`), that are still waiting in a session's inbox (queued while it is stopped or
+starting, or handed to its Claude but not yet seen in its conversation): each session in `GET
+/api/v1/sessions` (and in `/api/v1/events`) that has any carries `pending: <n>`; absent when there
+are none. It changes as soon as a message or a notice is queued or delivered, or the session is
+deleted. The web and the app show it next to a stopped session (the messages arrive when it
 starts).
 
 ### Searching conversations

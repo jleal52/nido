@@ -558,6 +558,14 @@ detrás del `#`: `<hub>/app#nido=<uri codificado como encodeURIComponent>` (por 
 `https://hub.example.org/app#nido=nido%3A%2F%2Fpair%3F…`); sin hub, no va `link`.
 `DELETE /api/v1/pair` retira el código reutilizable.
 
+Los mensajes que otras sesiones mandaron con `send`, y los avisos del propio nido (de las
+suscripciones y de `wait_quota`), que aún esperan en la bandeja de una sesión (encolados mientras
+está parada o arrancando, o dados a su Claude pero aún no vistos en su conversación): cada sesión
+de `GET /api/v1/sessions` (y de `/api/v1/events`) que tenga alguno lleva `pending: <n>`; sin
+ninguno, no va. Cambia en cuanto se encola o se entrega un mensaje o un aviso, o se borra la
+sesión. La web y la app lo enseñan junto a una sesión parada (los mensajes le llegan al
+arrancar).
+
 ### Buscar en las conversaciones
 
 `GET /api/v1/search?q=<texto>&limit=50` busca en la conversación actual de cada sesión con Claude

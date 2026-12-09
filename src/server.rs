@@ -729,8 +729,9 @@ pub struct SessionView {
     /// vuelven a pedirlo (`GET /api/v1/sessions/{id}/plan`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::plan::Summary>,
-    /// Los mensajes de otras sesiones (`send` del MCP) en su bandeja, aún sin entregar (ver
-    /// `Inbox::count`); falta si no hay. La web y la app lo enseñan con la sesión parada.
+    /// Lo que espera en su bandeja, aún sin entregar (ver `Inbox::count`): los mensajes de otras
+    /// sesiones (`send` del MCP) y los avisos de nido (de las suscripciones y de `wait_quota`);
+    /// falta si no hay. La web y la app lo enseñan con la sesión parada.
     #[serde(skip_serializing_if = "crate::registry::is_zero")]
     pub pending: u64,
     /// Una sesión de utebo/ia y su modelo (`{kind: "utebo", model}`); sin él, de Claude.

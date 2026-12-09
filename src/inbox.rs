@@ -122,7 +122,8 @@ impl Drop for Hold {
 /// Lo más que se encola para una sesión (sin contar los avisos de nido).
 pub const MAX_QUEUED: usize = 100;
 /// Lo más que se guarda de avisos de nido (los que llevan `notice`) para una sesión, aparte:
-/// con más, se tira el más viejo que aún no se le ha dado.
+/// con más, se tira el más viejo que aún no se le ha dado. El de `wait_quota` no se tira nunca
+/// (ver `push`): con él, puede haber uno más.
 pub const MAX_NOTICES: usize = 20;
 /// Cuánto espera `GET /api/v1/mcp/inbox` a que llegue algo.
 pub const POLL_WAIT: Duration = Duration::from_secs(25);
@@ -451,9 +452,10 @@ impl Inbox {
             .unwrap_or_default()
     }
 
-    /// Cuántos hay en la cola de `id` (lo que ve la lista: `pending` de la vista), mensajes de las
-    /// sesiones y avisos de nido, cada uno con su tope (ver `push`). Todo lo de la
-    /// cola está aún sin entregar: lo dado que no se ha visto, o que se dejó, se vuelve a dar al
+    /// Cuántos hay en la cola de `id` (lo que ve la lista: `pending` de la vista): mensajes de las
+    /// sesiones (hasta [`MAX_QUEUED`]) y avisos de nido (hasta [`MAX_NOTICES`], salvo los de
+    /// `wait_quota`, que no se tiran nunca y pueden pasar de ahí: uno por sesión, porque cada una
+    /// espera cupo una vez). Todo lo de la cola está aún sin entregar: lo dado que no se ha visto, o que se dejó, se vuelve a dar al
     /// lanzarla otra vez (ver `relaunched`). Sin copiar nada: se mira en cada escaneo.
     pub fn count(&self, id: &str) -> usize {
         self.queues
