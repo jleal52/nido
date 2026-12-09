@@ -1,4 +1,4 @@
-//! Sesiones de Claude Code con utebo/ia (la IA de ia.utebo.info) en vez de una cuenta de Claude,
+//! Sesiones de Claude Code con utebo/ia en vez de una cuenta de Claude,
 //! como el script `claude-ia`: su propia configuración (`~/.claude-ia`), el servidor de utebo/ia
 //! como API de Anthropic y una clave `sk-utebo-…`.
 //!
@@ -47,8 +47,10 @@ const MAX_KEY: usize = 512;
 /// Cuánto vale la lista de modelos antes de volver a pedirla; si falló, cuándo se reintenta.
 const MODELS_TTL: Duration = Duration::from_secs(5 * 60);
 const MODELS_RETRY: Duration = Duration::from_secs(30);
-/// Lo más que se espera al servidor (la app espera 40 s a que se guarde la clave).
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Lo más que se espera al servidor al comprobar una clave (la app espera 40 s a que se guarde)
+/// y al pedir la lista para enseñarla (la app y la web esperan 20 s a `GET /api/v1/utebo`).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const LIST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Lo más que se acepta por delante de nuestro reloj en una versión que llega: con una del futuro
 /// lejano, esa clave ganaría siempre.
 const FUTURE_MS: u64 = 24 * 3600 * 1000;
@@ -138,13 +140,14 @@ pub async fn fetch_models(
     http: &reqwest::Client,
     base: &str,
     key: &str,
+    timeout: Duration,
 ) -> Result<Vec<Model>, CheckError> {
     let url = format!("{}/v1/models", base.trim_end_matches('/'));
     let resp = http
         .get(url)
         .header("x-api-key", key)
         .header("anthropic-version", ANTHROPIC_VERSION)
-        .timeout(HTTP_TIMEOUT)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|e| {
@@ -313,13 +316,10 @@ impl Utebo {
     }
 
     /// La versión de la clave aquí. Si se olvidó el secreto por otro lado (`nido secrets forget`),
-    /// sin clave y con la misma hora: ni la pide a los demás ni les manda un borrado.
+    /// la misma: es un borrado solo de este equipo, sin lápida (no llega a los demás como
+    /// borrado; aquí no hay clave que darles, y una más nueva del grupo sí entra).
     pub fn version(&self) -> Version {
-        let mut v = self.stored_version();
-        if v.set && !self.has_key() {
-            v.set = false;
-        }
-        v
+        self.stored_version()
     }
 
     fn write_version(&self, v: Version) -> io::Result<()> {
@@ -441,7 +441,7 @@ impl Utebo {
         {
             let _one = self.fetching.lock().await;
             if due(self) {
-                match fetch_models(&self.http, &self.base_url(), &key).await {
+                match fetch_models(&self.http, &self.base_url(), &key, LIST_TIMEOUT).await {
                     Ok(list) if !list.is_empty() => self.remember_models(&list),
                     _ => {
                         self.models.lock().expect("utebo").next =
@@ -455,7 +455,7 @@ impl Utebo {
 
     /// Comprueba una clave con el servidor (y, si vale, se queda con su lista de modelos).
     pub async fn check(&self, key: &str) -> Result<Vec<Model>, CheckError> {
-        let list = fetch_models(&self.http, &self.base_url(), key).await?;
+        let list = fetch_models(&self.http, &self.base_url(), key, CHECK_TIMEOUT).await?;
         self.remember_models(&list);
         Ok(list)
     }
@@ -849,7 +849,7 @@ mod tests {
     async fn the_models_come_from_the_server_without_embeddings() {
         let (url, hits) = fake_models(the_list()).await;
         let http = crate::oauth::client();
-        let models = fetch_models(&http, &url, KEY).await.unwrap();
+        let models = fetch_models(&http, &url, KEY, LIST_TIMEOUT).await.unwrap();
         assert_eq!(ids(&models), ["coder", "glm", "chat-fast"]);
         assert_eq!(models[1].name, "GLM");
         // Sin nombre, el id.
@@ -857,11 +857,11 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         // Otra clave: no vale.
         assert!(matches!(
-            fetch_models(&http, &url, "sk-utebo-otra").await,
+            fetch_models(&http, &url, "sk-utebo-otra", LIST_TIMEOUT).await,
             Err(CheckError::Unauthorized)
         ));
         // Sin red: el error no lleva ni la clave ni la dirección.
-        match fetch_models(&http, "http://127.0.0.1:9", KEY).await {
+        match fetch_models(&http, "http://127.0.0.1:9", KEY, LIST_TIMEOUT).await {
             Err(CheckError::Other(e)) => {
                 assert!(!e.contains(KEY) && !e.contains("127.0.0.1"), "{e}")
             }
@@ -928,18 +928,26 @@ mod tests {
         );
         assert!(!u.set_key(KEY, 150).unwrap());
         assert!(u.key().is_none());
-        // Olvidada desde `nido secrets forget`: aquí no hay clave (sin lápida nueva).
+        // Olvidada desde `nido secrets forget`: aquí no hay clave, sin lápida (la versión es la
+        // misma: no se reparte como un borrado); una más nueva sí entra.
         assert!(u.set_key(KEY, 300).unwrap());
         let secrets = crate::secrets::Store::new(tmp.path().join("secrets"));
         assert!(secrets.forget(KEY_SECRET).unwrap());
         assert!(u.key().is_none());
-        assert_eq!(
-            u.version(),
-            Version {
-                at: 300,
-                set: false
-            }
-        );
+        assert_eq!(u.version(), Version { at: 300, set: true });
+        let behind = utebo(&tmp.path().join("otro"), "http://127.0.0.1:9");
+        behind.set_key(KEY, 250).unwrap();
+        let reply = u.answer(KeyMsg {
+            at: 250,
+            set: true,
+            key: None,
+            need: false,
+        });
+        assert!(reply.set && reply.key.is_none(), "{reply:?}");
+        assert!(!behind.adopt(&reply));
+        assert_eq!(behind.key().as_deref(), Some(KEY));
+        assert!(u.set_key(KEY, 400).unwrap());
+        assert_eq!(u.key().as_deref(), Some(KEY));
     }
 
     /// `~/.config/claude-ia/clave` entra una vez, con la fecha del fichero, si este equipo no

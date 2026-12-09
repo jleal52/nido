@@ -210,8 +210,8 @@ enum Cmd {
         /// Nombre de la sesión; sin él, se elige de una lista.
         name: Option<String>,
     },
-    /// utebo/ia (sesiones de Claude con la IA de ia.utebo.info): sin más, si este equipo tiene la
-    /// clave y los modelos.
+    /// utebo/ia (sesiones de Claude con utebo/ia en vez de una cuenta de Claude): sin más, si
+    /// este equipo tiene la clave y los modelos.
     Utebo {
         #[command(subcommand)]
         action: Option<UteboCmd>,
