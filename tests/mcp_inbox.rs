@@ -210,6 +210,8 @@ async fn mcp_inbox_end_to_end() {
     assert_eq!(code, 404);
 
     // Parada y del usuario: a la cola, y decide ella.
+    let drain = || tokio::time::timeout(Duration::from_millis(50), state.refresh.notified());
+    let _ = drain().await;
     let (code, r) = send(addr, &padre, &format!("Prueba/{parada}"), "  ¿sigues?  ").await;
     assert_eq!(code, 200, "{r}");
     assert_eq!(
@@ -225,6 +227,9 @@ async fn mcp_inbox_end_to_end() {
     assert_eq!(queued[0].from, "padre");
     assert_eq!(queued[0].from_id, format!("Prueba/{padre}"));
     assert_eq!(queued[0].machine, "Prueba");
+    // La lista lo cuenta (`pending`; sin mensajes, no está) y se entera ya, sin esperar al escaneo.
+    drain().await.expect("encolado: la lista se entera");
+    assert_eq!(pending_of(addr).await, [(parada.clone(), 1)]);
 
     // Una hija recién abierta: viva, sin channel aún, en su arranque → a la cola.
     let work = tmp.path().join("work");
@@ -353,6 +358,10 @@ async fn mcp_inbox_end_to_end() {
     let (code, e) = send(addr, &padre, &parada, "uno más").await;
     assert_eq!(code, 409, "{e}");
     assert_eq!(e["error"], "the inbox of that session is full");
+    // Lo dado a su `nido mcp` y aún no visto en su conversación también cuenta.
+    let mut want = vec![(parada.clone(), 100), (hija.clone(), 3), (vieja.clone(), 1)];
+    want.sort();
+    assert_eq!(pending_of(addr).await, want);
 
     // Tras reiniciar nido, lo no visto en su transcripción sigue ahí (también lo ya metido).
     let again = AppState::new(paths.clone(), Launcher::Detached, Some(TOKEN.into()), true).unwrap();
@@ -367,9 +376,28 @@ async fn mcp_inbox_end_to_end() {
         assert_eq!(code, 200, "{r}");
     }
     assert!(state.inbox.pending(&hija).is_empty());
+    assert_eq!(pending_of(addr).await, [(parada.clone(), 100)]);
     let file = std::fs::read_to_string(paths.state.join("inbox.json")).unwrap();
     assert!(!file.contains(&hija), "{file}");
     assert!(file.contains(&parada));
+}
+
+/// Las sesiones de `GET /api/v1/sessions` con `pending`, y cuántos (por id).
+async fn pending_of(addr: SocketAddr) -> Vec<(String, u64)> {
+    let (code, list, _) = request(addr, "GET", "/api/v1/sessions", None, None).await;
+    assert_eq!(code, 200, "{list}");
+    let mut out: Vec<(String, u64)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| {
+            let n = s.get("pending")?.as_u64().expect("un número");
+            assert!(n > 0, "con 0 no está: {s}");
+            Some((s["id"].as_str().unwrap().to_owned(), n))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Lo que contesta `send` sin `msg_id` (que es distinto cada vez).
