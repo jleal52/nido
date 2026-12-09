@@ -1411,6 +1411,7 @@ pub(crate) mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         }
     }
 

@@ -1037,6 +1037,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             claude: Some(ClaudeLink {
                 session_id: "sid-1".into(),
                 config_dir: None,

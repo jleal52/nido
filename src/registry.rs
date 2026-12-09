@@ -54,6 +54,11 @@ pub struct Session {
     /// Alertas que mandó (las 10 últimas). Sin leer: `at` > `seen`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<AlertRec>,
+    /// Privilegiada (la marca el usuario, solo en sesiones de Claude): arranca sin permisos
+    /// (`--dangerously-skip-permissions`, ver `claude::with_privilege`) y puede leer la pantalla,
+    /// contestar, escribir y pulsar teclas en las demás sesiones del grupo que no lo son.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
 }
 
 /// Una nota que mandó la sesión al usuario: una alerta (`alert`) o, con `kind`, un envío o un
@@ -404,6 +409,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         }
     }
 
@@ -447,6 +453,22 @@ mod tests {
         // Sin hora no se escribe, y las de antes (sin el campo) se leen con 0.
         let json = serde_json::to_string(&session("x")).unwrap();
         assert!(!json.contains("stopped"), "{json}");
+    }
+
+    #[test]
+    fn the_privilege_mark_is_kept_and_old_sessions_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Registry::load(&dir.path().join("s.json")).unwrap();
+        let s = r.add(session("directora")).unwrap();
+        assert!(!s.privileged);
+        r.update(&s.id, |x| x.privileged = true).unwrap();
+        let back = Registry::load(&dir.path().join("s.json")).unwrap();
+        assert!(back.get(&s.id).unwrap().privileged);
+        // Sin la marca no se escribe, y las de antes (sin el campo) no la tienen.
+        let json = serde_json::to_value(session("x")).unwrap();
+        assert!(json.get("privileged").is_none(), "{json}");
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert!(!old.privileged);
     }
 
     #[test]

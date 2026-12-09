@@ -82,6 +82,7 @@ fn session(name: &str, cwd: &Path, claude: Option<ClaudeLink>) -> Session {
         seen: 0,
         opened_by: None,
         alerts: vec![],
+        privileged: false,
     }
 }
 

@@ -2405,6 +2405,7 @@ fn opened_session(
         seen: 0,
         opened_by: Some(opened_by),
         alerts: vec![],
+        privileged: false,
     }
 }
 
@@ -2915,6 +2916,7 @@ mod tests {
             unread: false,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             items_rev: 0,
             secret: None,
             plan: None,
@@ -3204,6 +3206,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         };
         let s = st.registry.lock().await.add(s).unwrap();
         (st, s)

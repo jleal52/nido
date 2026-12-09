@@ -719,6 +719,8 @@ pub struct SessionView {
     /// vuelven a pedirlo (`GET /api/v1/sessions/{id}/plan`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::plan::Summary>,
+    /// Privilegiada (ver `Session::privileged`): sin permisos, y actúa sobre las demás.
+    pub privileged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -969,6 +971,7 @@ impl AppState {
                 items_rev: self.outbox.rev(&s.id),
                 secret: self.asks.view_for(&s.id),
                 plan: self.plans.summary(&s.id),
+                privileged: s.privileged,
                 alive,
                 claude: link.map(|l| ClaudeView {
                     model: self.model_of(&s.id, &l, found.is_some()),
@@ -4096,6 +4099,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
         seen: 0,
         opened_by: None,
         alerts: vec![],
+        privileged: false,
     };
     let created = match st.registry.lock().await.add(session) {
         Ok(s) => s,
@@ -7981,6 +7985,7 @@ mod tests {
             unread: false,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             items_rev: 0,
             secret: None,
             plan: None,
@@ -8060,6 +8065,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let claude = Arc::new(std::sync::Mutex::new(prompt::fake::Claude::default()));
@@ -8941,6 +8947,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let own = st.secrets.save_session(&id, "tok", b"v").unwrap();
@@ -9263,6 +9270,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         }
     }
 
@@ -9882,6 +9890,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         st.scan().await;
