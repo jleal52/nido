@@ -782,10 +782,8 @@ pub fn session_env(
     ] {
         env.push((k.to_owned(), FAST_MODEL.to_owned()));
     }
-    env.push((
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
-        "1".to_owned(),
-    ));
+    // Sin `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: con ella Claude Code desactiva los canales
+    // («Channels are not currently available») y la sesión no recibiría los mensajes de nido.
     // Claude Code no conoce estos modelos: sin esto supone 1M y no compacta a tiempo.
     env.push((
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS".to_owned(),

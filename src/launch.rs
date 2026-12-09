@@ -1346,9 +1346,10 @@ mod tests {
                 "{k}"
             );
         }
+        // Con ella Claude Code desactiva los canales: no se pone.
         assert_eq!(
-            launched_env(&p, &s, &cfg, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").as_deref(),
-            Some("1")
+            launched_env(&p, &s, &cfg, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+            None
         );
         // Claude Code no conoce el modelo: la ventana de contexto, la de por defecto.
         assert_eq!(
