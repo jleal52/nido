@@ -214,7 +214,9 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   remembering to tell it: `turn_done` (it was working and finished: with the start of its last
   message), `question` (it waits for an answer, a permission or a plan approval: with the question and
   its options), `started`, `stopped` (with the reason, if nido knows it), `limit` (it stopped at the
-  usage limit, or because its conversation belongs to another account) and `subagent_done` (one of its
+  usage limit, or because its conversation belongs to another account: then nido resumes it by
+  itself with the active account, and there is no need to send it anything again, except in a
+  utebo/ia session) and `subagent_done` (one of its
   subagents finished, in the foreground or the background). Without `persistent`, only the next event
   is told; with `persistent: true`, until it unsubscribes or either session is deleted. The notice
   arrives through the channel as a message from nido (`from_id="nido"`, with `event`, `session` and
@@ -230,12 +232,12 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   The wake-up is a message from nido through the channel (`event="quota_available"`, with the
   note and the account's alias or number, never its email) or, without a channel, the same typed
   «continúa» nido uses after switching accounts (only with an empty input box and Claude not
-  working). It is forgotten if the session is deleted, if you write to it directly, or if it
-  finishes a turn of its own work (a background task finished) while the account has usage and
+  working). It is forgotten if the session is deleted, if you write to it directly, if nido resumes it
+  after it stopped because its conversation belonged to another account, or if it finishes a turn of its own work (a background task finished) while the account has usage and
   without stopping at the limit; a message from another session, a nido notice or answering a
   question don't count. After an account switch, a session stopped at the limit is resumed by the
   switch itself, not by this (if it isn't within 2 minutes, this wakes it). One per session, in `<data>/quota_waits.json`; it doesn't apply to
-  sessions with another Claude configuration.
+  sessions with another Claude configuration, nor to utebo/ia ones.
 
 What nido changes in your Claude setup:
 

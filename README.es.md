@@ -207,7 +207,8 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   avisarle: `turn_done` (trabajaba y acabó: con el principio de lo último que dijo), `question`
   (espera una respuesta, un permiso o que se apruebe un plan: con la pregunta y sus opciones),
   `started`, `stopped` (con el motivo, si nido lo sabe), `limit` (se paró por el límite de uso, o
-  porque su conversación era de otra cuenta) y `subagent_done` (acabó uno de sus subagentes, en primer
+  porque su conversación era de otra cuenta: entonces nido la retoma solo con la cuenta activa, y no
+  hay que volver a mandarle nada, salvo en una sesión de utebo/ia) y `subagent_done` (acabó uno de sus subagentes, en primer
   o segundo plano). Sin `persistent`, solo se avisa del siguiente; con `persistent: true`, hasta darse
   de baja o borrarse cualquiera de las dos. El aviso llega por el channel como un mensaje de nido
   (`from_id="nido"`, con `event`, `session` y `session_name`; ninguna sesión se puede llamar «nido»),
@@ -223,11 +224,12 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   despierta con un mensaje de nido por el channel (`event="quota_available"`, con la nota y el
   alias de la cuenta o su número, nunca su correo) o, sin channel, con el mismo «continúa» escrito
   que usa nido tras cambiar de cuenta (solo con la caja vacía y Claude sin trabajar). Se olvida si
-  la sesión se borra, si le escribes tú directamente o si acaba un turno de su propio trabajo (acabó
+  la sesión se borra, si le escribes tú directamente, si nido la retoma tras pararse porque su
+  conversación era de otra cuenta o si acaba un turno de su propio trabajo (acabó
   una tarea en segundo plano) con cupo y sin pararse por el límite; un mensaje de otra sesión, un
   aviso de nido o contestar una pregunta no cuentan. Tras un cambio de cuenta, una sesión parada
   por el límite la retoma el propio cambio, no esto (si no la retoma en 2 min, sí). Una por sesión, en
-  `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración de Claude.
+  `<datos>/quota_waits.json`; no aplica a las sesiones con otra configuración de Claude ni a las de utebo/ia.
 
 Lo que nido cambia en tu configuración de Claude:
 
