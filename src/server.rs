@@ -3140,6 +3140,8 @@ pub fn spawn_scanner(state: Arc<AppState>) {
     // El resumen del plan de las sesiones en sus enlaces del tablero, y el cierre y la limpieza
     // de los de las sesiones que ya no están.
     crate::board_progress::spawn(state.clone());
+    // Los avisos de las suscripciones entre sesiones.
+    crate::subscriptions::spawn(state.clone());
     // Las cuentas de Claude: lo que gasta cada una, mirado de vez en cuando.
     state.accounts.spawn(state.paths.home.clone());
     // Tras un cambio automático de cuenta, las sesiones paradas por el límite siguen con la nueva.

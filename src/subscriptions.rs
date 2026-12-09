@@ -132,6 +132,22 @@ pub struct TooMany;
 pub struct Subscriptions {
     path: PathBuf,
     subs: Mutex<Vec<Sub>>,
+    /// Lo que se vio de cada sesión de aquí la vez anterior (solo en memoria: tras reiniciar
+    /// nido, la primera foto vuelve a ser la línea base).
+    seen: Mutex<HashMap<String, Seen>>,
+}
+
+/// Lo que se recuerda de una sesión entre vueltas.
+#[derive(Debug, Default)]
+struct Seen {
+    snap: Snap,
+    /// Ya se avisó de la espera de ahora (ver `changes`).
+    asked: bool,
+    /// La parada por el límite (o por otra cuenta) de la que ya se avisó: dónde empieza su línea
+    /// en la transcripción.
+    stop: Option<(PathBuf, u64)>,
+    /// Sus subagentes, si alguien quiere saber cuándo acaban.
+    agents: Option<AgentWatch>,
 }
 
 impl Subscriptions {
@@ -156,6 +172,7 @@ impl Subscriptions {
         Self {
             path,
             subs: Mutex::new(subs),
+            seen: Mutex::default(),
         }
     }
 
@@ -967,6 +984,313 @@ async fn send_remote(
             Machine::name_of(member),
             event.name()
         ),
+    }
+}
+
+// ---------- La vigilancia ----------
+
+/// Cada cuánto se mira, además de con cada cambio de la lista de sesiones, si han acabado
+/// subagentes de las observadas.
+pub const AGENTS_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// La tarea de fondo: con cada cambio de la lista de sesiones (lo publica el escaneo) y cada
+/// `AGENTS_TICK`, mira qué ha pasado y avisa.
+pub fn spawn(st: std::sync::Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut views = st.views.subscribe();
+        let mut tick = tokio::time::interval(AGENTS_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                r = views.changed() => if r.is_err() { return },
+                _ = tick.tick() => {}
+            }
+            poll(&st).await;
+        }
+    });
+}
+
+/// Una vuelta: la foto de cada sesión de aquí (de la lista que publica el escaneo y del
+/// registro), y fuera las suscripciones de las sesiones que ya no están.
+pub async fn poll(st: &AppState) {
+    let views: Vec<crate::server::SessionView> = st.views.borrow().sessions.clone();
+    let (finished, ids): (HashMap<String, u64>, HashSet<String>) = {
+        let reg = st.registry.lock().await;
+        (
+            reg.sessions()
+                .iter()
+                .map(|s| (s.id.clone(), s.finished))
+                .collect(),
+            reg.sessions().iter().map(|s| s.id.clone()).collect(),
+        )
+    };
+    let snaps = views
+        .iter()
+        .map(|v| {
+            let c = v.claude.as_ref();
+            Snap {
+                id: v.id.clone(),
+                name: v.name.clone(),
+                alive: v.alive,
+                running: c.is_some_and(|c| c.running),
+                status: c.and_then(|c| c.status.clone()),
+                finished: finished.get(&v.id).copied().unwrap_or_default(),
+            }
+        })
+        .collect();
+    observe(st, snaps).await;
+    // Las de sesiones borradas (la observada, o la suscrita si es de aquí).
+    let gone: HashSet<String> = st
+        .subscriptions
+        .all()
+        .into_iter()
+        .flat_map(|s| {
+            let mut v = vec![s.target];
+            if s.by.machine.is_none() {
+                v.push(s.by.id);
+            }
+            v
+        })
+        .filter(|id| !ids.contains(id))
+        .collect();
+    for id in gone {
+        st.subscriptions.forget_session(&id);
+    }
+}
+
+/// Lo que cambió en estas sesiones de aquí desde la foto anterior, y sus avisos. Una sesión que
+/// estaba y ya no está en el registro se borró: si estaba viva, se avisa de que se paró, y
+/// fuera sus suscripciones. Las fotos de las demás sesiones no se tocan.
+pub async fn observe(st: &AppState, snaps: Vec<Snap>) {
+    let mut found: Vec<(Snap, Vec<Change>)> = Vec::new();
+    let mut deleted: Vec<Snap> = Vec::new();
+    {
+        let known: HashSet<String> = {
+            let reg = st.registry.lock().await;
+            reg.sessions().iter().map(|s| s.id.clone()).collect()
+        };
+        let mut seen = st.subscriptions.seen.lock().expect("suscripciones");
+        let listed: HashSet<&str> = snaps.iter().map(|s| s.id.as_str()).collect();
+        let gone: Vec<String> = seen
+            .keys()
+            .filter(|id| !listed.contains(id.as_str()) && !known.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            if let Some(s) = seen.remove(&id) {
+                deleted.push(s.snap);
+            }
+        }
+        for now in snaps {
+            let entry = seen.get(&now.id);
+            let ch = changes(entry.map(|e| &e.snap), &now, entry.is_some_and(|e| e.asked));
+            let e = seen.entry(now.id.clone()).or_default();
+            if ch
+                .iter()
+                .any(|c| matches!(c, Change::Asked | Change::TurnEnd { waiting: true }))
+            {
+                e.asked = true;
+            }
+            if !now.waiting() {
+                e.asked = false;
+            }
+            e.snap = now.clone();
+            if !ch.is_empty() {
+                found.push((now, ch));
+            }
+        }
+    }
+    for s in deleted {
+        if s.alive {
+            let d = Detail::Stopped {
+                why: Some(StopWhy::Deleted),
+            };
+            announce(st, &s.id, &s.name, &[d]).await;
+        }
+        st.subscriptions.forget_session(&s.id);
+    }
+    for (now, ch) in found {
+        for c in ch {
+            if let Some(details) = resolve(st, &now, c).await {
+                announce(st, &now.id, &now.name, &details).await;
+            }
+        }
+    }
+    agents(st).await;
+}
+
+/// Lo que se cuenta de un cambio (de más a menos concreto), si alguien lo quiere saber.
+async fn resolve(st: &AppState, now: &Snap, c: Change) -> Option<Vec<Detail>> {
+    let id = now.id.as_str();
+    let wants = |e: &[Event]| st.subscriptions.wanted(id, e);
+    match c {
+        Change::Started => wants(&[Event::Started]).then(|| vec![Detail::Started]),
+        Change::Stopped => wants(&[Event::Stopped]).then(|| {
+            let why = if st.inbox.stopped_by_hand(id) {
+                StopWhy::ByNido
+            } else {
+                StopWhy::Ended
+            };
+            vec![Detail::Stopped { why: Some(why) }]
+        }),
+        Change::TurnEnd { waiting } => {
+            if !wants(&[Event::TurnDone, Event::Question, Event::Limit]) {
+                return None;
+            }
+            let path = transcript_of(st, id).await;
+            // Una parada por el límite nueva (la misma no se cuenta dos veces).
+            let stop = path.as_deref().and_then(stop_of).filter(|(_, at)| {
+                let mut seen = st.subscriptions.seen.lock().expect("suscripciones");
+                let e = seen.entry(id.to_owned()).or_default();
+                let key = (path.clone().unwrap_or_default(), *at);
+                if e.stop.as_ref() == Some(&key) {
+                    return false;
+                }
+                e.stop = Some(key);
+                true
+            });
+            let (screen, question) = if waiting {
+                read_screen(st, id).await
+            } else {
+                (Screen::Unknown, None)
+            };
+            let events = choices(c, stop.is_some(), screen);
+            let said = || path.as_deref().and_then(last_said);
+            Some(details(&events, stop.map(|(s, _)| s), question, said))
+        }
+        Change::Asked => {
+            if !wants(&[Event::Question]) {
+                return None;
+            }
+            let (screen, question) = read_screen(st, id).await;
+            let events = choices(c, false, screen);
+            Some(details(&events, None, question, || None))
+        }
+    }
+}
+
+/// Los detalles de cada evento elegido.
+fn details(
+    events: &[Event],
+    stop: Option<Stop>,
+    question: Option<crate::mcp_api::Question>,
+    said: impl FnOnce() -> Option<String>,
+) -> Vec<Detail> {
+    let mut said = Some(said);
+    events
+        .iter()
+        .map(|e| match e {
+            Event::Limit => Detail::Limit { stop: stop.clone() },
+            Event::TurnDone => Detail::TurnDone {
+                said: said.take().and_then(|f| f()),
+            },
+            Event::Question => Detail::Question {
+                title: question.as_ref().and_then(|q| q.title.clone()),
+                options: question
+                    .as_ref()
+                    .map(|q| q.options.clone())
+                    .unwrap_or_default(),
+            },
+            Event::Started => Detail::Started,
+            Event::Stopped => Detail::Stopped { why: None },
+            Event::SubagentDone => Detail::SubagentDone(AgentDone {
+                description: String::new(),
+                ok: true,
+            }),
+        })
+        .collect()
+}
+
+/// La transcripción de la conversación de la sesión de aquí `id`, si se encuentra.
+async fn transcript_of(st: &AppState, id: &str) -> Option<PathBuf> {
+    let link = st.registry.lock().await.get(id)?.claude.clone()?;
+    let home = st.paths.home.clone();
+    tokio::task::spawn_blocking(move || {
+        let config = link
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| crate::claude::default_config_dir(&home));
+        crate::transcript::find(&config, &link.session_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Qué hay en la pantalla de la sesión de aquí `id`: una pregunta (con su título y sus
+/// opciones), el menú del límite o nada que se reconozca.
+async fn read_screen(st: &AppState, id: &str) -> (Screen, Option<crate::mcp_api::Question>) {
+    let hello = crate::proto::Hello {
+        role: crate::proto::Role::Viewer,
+        cols: 80,
+        rows: 24,
+    };
+    let Ok(stream) = crate::server::holder_connect(st, id, hello).await else {
+        return (Screen::Unknown, None);
+    };
+    let (rd, wr) = crate::ipc::split(stream);
+    let mut scr = crate::prompt::Screen::new(rd, wr);
+    let Ok(Ok(text)) = tokio::time::timeout(std::time::Duration::from_secs(3), scr.screen()).await
+    else {
+        return (Screen::Unknown, None);
+    };
+    match crate::prompt::parse(&text) {
+        Some(m) if m.kind == crate::prompt::Kind::Limit => (Screen::Limit, None),
+        Some(m) => (Screen::Question, Some(crate::mcp_api::Question::from(&m))),
+        None => (Screen::Unknown, None),
+    }
+}
+
+/// Los subagentes que han acabado en las sesiones observadas con `subagent_done`. Las demás
+/// dejan de seguirse (una suscripción nueva empieza desde el final de la transcripción).
+async fn agents(st: &AppState) {
+    let watched: Vec<String> = st
+        .subscriptions
+        .targets()
+        .into_iter()
+        .filter(|t| st.subscriptions.wanted(t, &[Event::SubagentDone]))
+        .collect();
+    let mut todo = Vec::new();
+    {
+        let mut seen = st.subscriptions.seen.lock().expect("suscripciones");
+        for (id, e) in seen.iter_mut() {
+            if watched.contains(id) {
+                todo.push((
+                    id.clone(),
+                    e.snap.name.clone(),
+                    e.agents.take().unwrap_or_default(),
+                ));
+            } else {
+                e.agents = None;
+            }
+        }
+    }
+    for (id, name, mut w) in todo {
+        let found = match transcript_of(st, &id).await {
+            Some(path) => tokio::task::spawn_blocking(move || {
+                w.follow(&path);
+                let done = w.poll();
+                (w, done)
+            })
+            .await
+            .ok(),
+            None => Some((w, Vec::new())),
+        };
+        let Some((w, done)) = found else {
+            continue;
+        };
+        if let Some(e) = st
+            .subscriptions
+            .seen
+            .lock()
+            .expect("suscripciones")
+            .get_mut(&id)
+        {
+            e.agents = Some(w);
+        }
+        for a in done {
+            announce(st, &id, &name, &[Detail::SubagentDone(a)]).await;
+        }
     }
 }
 
