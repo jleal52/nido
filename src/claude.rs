@@ -993,8 +993,10 @@ const ALLOWED_OPTS: [&str; 2] = ["--allowedTools", "--allowed-tools"];
 /// `close`, `start`, `stop`): pasan por el permiso de Claude como cualquier otra (en modo auto,
 /// lo decide su clasificador). Una sesión engañada (un mensaje con instrucciones metidas) no
 /// puede borrar el tablero, ni abrir, parar o arrancar sesiones ni aprobar sus preguntas, sin
-/// que nadie lo vea.
-pub const NIDO_TOOLS: [&str; 16] = [
+/// que nadie lo vea. Las de las suscripciones (`subscribe`, `unsubscribe` y `subscriptions`),
+/// como `send`: solo piden que nido le avise de lo que les pase a otras; y `wait_quota`, que solo
+/// pide que se despierte a la propia sesión cuando vuelva a haber uso.
+pub const NIDO_TOOLS: [&str; 20] = [
     "mcp__nido__sessions",
     "mcp__nido__read",
     "mcp__nido__send",
@@ -1011,6 +1013,10 @@ pub const NIDO_TOOLS: [&str; 16] = [
     "mcp__nido__objective",
     "mcp__nido__join",
     "mcp__nido__leave",
+    "mcp__nido__subscribe",
+    "mcp__nido__unsubscribe",
+    "mcp__nido__subscriptions",
+    "mcp__nido__wait_quota",
 ];
 const DENIED_OPTS: [&str; 2] = ["--disallowedTools", "--disallowed-tools"];
 /// Lo que ponía nido antes: todas sus herramientas sin permiso. Si viene en una orden (de una
@@ -2480,7 +2486,7 @@ mod tests {
     /// Las de nido, como van en la orden: el channel y las herramientas que no piden permiso
     /// (las que miran y hablan, las que mandan cosas al usuario, las del plan y las del tablero;
     /// `open`, `answer`, `close`, `start`, `stop` y `board_delete` no).
-    const FLAGS: [&str; 19] = [
+    const FLAGS: [&str; 23] = [
         "--dangerously-load-development-channels",
         "server:nido",
         "--allowedTools",
@@ -2500,6 +2506,10 @@ mod tests {
         "mcp__nido__objective",
         "mcp__nido__join",
         "mcp__nido__leave",
+        "mcp__nido__subscribe",
+        "mcp__nido__unsubscribe",
+        "mcp__nido__subscriptions",
+        "mcp__nido__wait_quota",
     ];
 
     fn flagged(program: &str, rest: &[&str]) -> Vec<String> {
@@ -2585,6 +2595,10 @@ mod tests {
                 "mcp__nido__objective",
                 "mcp__nido__join",
                 "mcp__nido__leave",
+                "mcp__nido__subscribe",
+                "mcp__nido__unsubscribe",
+                "mcp__nido__subscriptions",
+                "mcp__nido__wait_quota",
                 "--allowedTools=mcp__nido__read",
                 "-c"
             ])
@@ -2612,6 +2626,10 @@ mod tests {
             "mcp__nido__objective",
             "mcp__nido__join",
             "mcp__nido__leave",
+            "mcp__nido__subscribe",
+            "mcp__nido__unsubscribe",
+            "mcp__nido__subscriptions",
+            "mcp__nido__wait_quota",
         ]);
         assert_eq!(with_nido_mcp(&theirs, true), theirs);
         // Las de una orden de antes (todas sin permiso), fuera: con `=`, sola o con otras.

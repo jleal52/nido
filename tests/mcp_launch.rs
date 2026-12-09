@@ -150,7 +150,7 @@ fn guard(paths: &Paths) -> Vec<String> {
 
 /// Las de nido: el channel y solo las herramientas que miran y hablan, mandan cosas al usuario o
 /// llevan el plan de la sesión y el tablero de la cuenta, sin pedir permiso.
-const FLAGS: [&str; 19] = [
+const FLAGS: [&str; 23] = [
     "--dangerously-load-development-channels",
     "server:nido",
     "--allowedTools",
@@ -170,6 +170,10 @@ const FLAGS: [&str; 19] = [
     "mcp__nido__objective",
     "mcp__nido__join",
     "mcp__nido__leave",
+    "mcp__nido__subscribe",
+    "mcp__nido__unsubscribe",
+    "mcp__nido__subscriptions",
+    "mcp__nido__wait_quota",
 ];
 
 fn nido_mcp(home: &Path, on: bool) -> String {
@@ -411,6 +415,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "hola".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -776,6 +781,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "hola".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -880,6 +886,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "otra vez".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -999,6 +1006,7 @@ done
                     machine: "Prueba".into(),
                     text: "hola".into(),
                     at: 1,
+                    notice: None,
                 },
             )
             .unwrap();
@@ -1156,6 +1164,7 @@ done
         machine: "Prueba".into(),
         text: "hola".into(),
         at: 1,
+        notice: None,
     };
     state.inbox.push(&s.id, msg("m1")).unwrap();
     // Parada (o arrancando, o el `nido mcp` de antes de reiniciarla): sin saber cuál es su

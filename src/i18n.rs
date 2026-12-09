@@ -603,6 +603,63 @@ const TABLE: &[(&str, &str)] = &[
         "no puedes mandarte mensajes a ti misma",
         "you cannot send a message to yourself",
     ),
+    // Las suscripciones.
+    (
+        "evento desconocido «{}» (son: {})",
+        "unknown event “{0}” (they are: {1})",
+    ),
+    ("evento desconocido «{}»", "unknown event “{0}”"),
+    ("falta al menos un evento", "at least one event is needed"),
+    (
+        "no puedes suscribirte a ti misma",
+        "you cannot subscribe to yourself",
+    ),
+    (
+        "ya tienes {} suscripciones en ese equipo: da de baja alguna",
+        "you already have {0} subscriptions on that machine: end some of them",
+    ),
+    (
+        "da id o session, no los dos",
+        "give id or session, not both",
+    ),
+    ("falta id o session", "id or session is missing"),
+    (
+        "no tienes ninguna suscripción con ese id",
+        "you have no subscription with that id",
+    ),
+    (
+        "esta sesión no puede recibir avisos: no tiene channel ({})",
+        "this session cannot receive notices: it has no channel ({0})",
+    ),
+    (
+        "esa sesión no puede recibir avisos: no tiene channel ({})",
+        "that session cannot receive notices: it has no channel ({0})",
+    ),
+    (
+        "el nombre {} está reservado: lo usa nido para sus avisos",
+        "the name {0} is reserved: nido uses it for its notices",
+    ),
+    // quota_wait.rs
+    (
+        "wait_quota solo vale para la sesión que la llama",
+        "wait_quota only works for the session that calls it",
+    ),
+    (
+        "apuntada: nido te despertará una vez, con un mensaje suyo (o escribiendo «continúa»), \
+         cuando la cuenta de Claude de este equipo vuelva a tener uso; ya puedes pararte",
+        "noted: nido will wake you once, with a message of its own (or by typing «continúa»), \
+         when this machine's Claude account has usage again; you can stop now",
+    ),
+    (
+        "no aplica: las cuentas de Claude están desactivadas en este nido (NIDO_ACCOUNTS=off)",
+        "does not apply: Claude accounts are disabled on this nido (NIDO_ACCOUNTS=off)",
+    ),
+    (
+        "no aplica: esta sesión no usa la cuenta de Claude por defecto de este equipo, que es \
+         la que nido mide y cambia",
+        "does not apply: this session does not use this machine's default Claude account, \
+         which is the one nido measures and switches",
+    ),
     (
         "«{}» no se puede pedir desde otro equipo",
         "“{0}” cannot be requested from another machine",

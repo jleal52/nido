@@ -119,8 +119,11 @@ impl Drop for Hold {
     }
 }
 
-/// Lo más que se encola para una sesión.
+/// Lo más que se encola para una sesión (sin contar los avisos de nido).
 pub const MAX_QUEUED: usize = 100;
+/// Lo más que se guarda de avisos de nido (los que llevan `notice`) para una sesión, aparte:
+/// con más, se tira el más viejo que aún no se le ha dado.
+pub const MAX_NOTICES: usize = 20;
 /// Cuánto espera `GET /api/v1/mcp/inbox` a que llegue algo.
 pub const POLL_WAIT: Duration = Duration::from_secs(25);
 /// Una sesión tiene channel si su `nido mcp` recogió la bandeja hace menos de esto (o la está
@@ -140,6 +143,23 @@ pub struct Msg {
     pub text: String,
     /// Cuándo se mandó (ms).
     pub at: u64,
+    /// Es un aviso de nido por una suscripción (`from` es «nido»), no un mensaje de otra sesión.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<Notice>,
+}
+
+/// De qué avisa nido a una sesión suscrita a otra (ver `subscriptions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// `turn_done`, `question`, `started`, `stopped`, `limit` o `subagent_done`.
+    pub event: String,
+    /// La sesión observada, como la escribe la suscrita (`equipo/id`).
+    pub session: String,
+    /// Su nombre.
+    pub session_name: String,
+    /// Cuándo pasó, en UTC (`2026-12-09T10:00:00+00:00`).
+    #[serde(default)]
+    pub time: String,
 }
 
 /// Dónde acababa la transcripción de una sesión: desde ahí se busca lo que entró después.
@@ -383,12 +403,34 @@ impl Inbox {
         }
     }
 
-    /// Encola `msg` para la sesión `to` y despierta a quien esté recogiendo.
+    /// Encola `msg` para la sesión `to` y despierta a quien esté recogiendo. Los mensajes de las
+    /// sesiones, hasta [`MAX_QUEUED`]; los avisos de nido, aparte, hasta [`MAX_NOTICES`] (sin
+    /// quitar sitio a los mensajes): con más, fuera el aviso de una suscripción más viejo que aún
+    /// no se ha dado. El que despierta a una sesión que esperaba cupo (`wait_quota`) no se tira
+    /// nunca, y entra aunque no quede ninguno que tirar.
     pub fn push(&self, to: &str, msg: Msg) -> Result<(), Full> {
         {
             let mut queues = self.queues.lock().expect("bandeja");
             let q = queues.entry(to.to_owned()).or_default();
-            if q.len() >= MAX_QUEUED {
+            if let Some(n) = &msg.notice {
+                let wake = |e: &str| e == crate::quota_wait::EVENT;
+                let notices = q.iter().filter_map(|m| m.msg.notice.as_ref());
+                if notices.count() >= MAX_NOTICES {
+                    let oldest = q.iter().position(|m| {
+                        m.out.is_none() && m.msg.notice.as_ref().is_some_and(|n| !wake(&n.event))
+                    });
+                    match oldest {
+                        Some(i) => {
+                            q.remove(i);
+                        }
+                        // Solo quedan esperas de cupo (o avisos ya dados): una espera entra igual.
+                        None if wake(&n.event)
+                            || q.iter()
+                                .all(|m| m.msg.notice.as_ref().is_none_or(|n| wake(&n.event))) => {}
+                        None => return Err(Full),
+                    }
+                }
+            } else if q.iter().filter(|m| m.msg.notice.is_none()).count() >= MAX_QUEUED {
                 return Err(Full);
             }
             q.push(Queued { msg, out: None });
@@ -751,6 +793,15 @@ impl Inbox {
             .or_default()
             .stopped = true;
         self.arrived.send_replace(());
+    }
+
+    /// ¿Se paró a mano (`stopped`) y no se ha vuelto a lanzar?
+    pub fn stopped_by_hand(&self, id: &str) -> bool {
+        self.channels
+            .lock()
+            .expect("channels")
+            .get(id)
+            .is_some_and(|c| c.stopped)
     }
 
     /// Al final no se paró (su guardián sigue en marcha): se le vuelve a dar lo suyo. Solo quita
@@ -1130,6 +1181,7 @@ mod tests {
             machine: "Portatil".into(),
             text: text.into(),
             at: 1,
+            notice: None,
         }
     }
 
@@ -1277,6 +1329,94 @@ mod tests {
         assert!(inbox.uptime() < Duration::from_secs(5));
         inbox.backdate(Duration::from_secs(300));
         assert!(inbox.uptime() >= Duration::from_secs(300));
+    }
+
+    #[test]
+    fn nido_notices_have_their_own_cap_and_drop_the_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        let notice = |id: &str| Msg {
+            from: "nido".into(),
+            from_id: "nido".into(),
+            notice: Some(Notice {
+                event: "turn_done".into(),
+                session: "s".into(),
+                session_name: "obra".into(),
+                time: String::new(),
+            }),
+            ..msg(id, "aviso")
+        };
+        // Los mensajes llenan su cupo; los avisos siguen entrando aparte.
+        for i in 0..MAX_QUEUED {
+            inbox.push("hija", msg(&format!("m{i}"), "x")).unwrap();
+        }
+        for i in 0..MAX_NOTICES + 5 {
+            inbox.push("hija", notice(&format!("n{i}"))).unwrap();
+        }
+        let ids = |inbox: &Inbox| -> Vec<String> {
+            inbox
+                .pending("hija")
+                .into_iter()
+                .filter(|m| m.notice.is_some())
+                .map(|m| m.id)
+                .collect()
+        };
+        let kept = ids(&inbox);
+        assert_eq!(kept.len(), MAX_NOTICES);
+        assert_eq!(
+            kept.first().map(String::as_str),
+            Some("n5"),
+            "fuera los más viejos"
+        );
+        assert_eq!(inbox.push("hija", msg("otro", "x")), Err(Full));
+        // Uno ya dado (a la espera de ver si llegó) no se tira: el más viejo de los demás.
+        inbox.ack("hija", &["n5".into()], true);
+        inbox.push("hija", notice("nuevo")).unwrap();
+        let kept = ids(&inbox);
+        assert_eq!(kept.len(), MAX_NOTICES);
+        assert_eq!(&kept[..2], ["n5", "n7"]);
+        assert_eq!(kept.last().map(String::as_str), Some("nuevo"));
+    }
+
+    #[test]
+    fn the_quota_wake_up_is_never_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        let notice = |id: &str, event: &str| Msg {
+            from: "nido".into(),
+            from_id: "nido".into(),
+            notice: Some(Notice {
+                event: event.into(),
+                session: "s".into(),
+                session_name: "obra".into(),
+                time: String::new(),
+            }),
+            ..msg(id, "aviso")
+        };
+        let wake = crate::quota_wait::EVENT;
+        inbox.push("hija", notice("cupo", wake)).unwrap();
+        for i in 0..MAX_NOTICES + 3 {
+            inbox
+                .push("hija", notice(&format!("n{i}"), "turn_done"))
+                .unwrap();
+        }
+        let ids: Vec<String> = inbox.pending("hija").into_iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), MAX_NOTICES);
+        assert_eq!(
+            ids[0], "cupo",
+            "se tiran los de las suscripciones, no el de cupo"
+        );
+        assert_eq!(ids[1], "n4");
+        // Con solo esperas de cupo, otra entra igual (y también un aviso más).
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        for i in 0..MAX_NOTICES {
+            inbox.push("hija", notice(&format!("c{i}"), wake)).unwrap();
+        }
+        inbox.push("hija", notice("otra", wake)).unwrap();
+        inbox.push("hija", notice("aviso", "started")).unwrap();
+        assert_eq!(inbox.pending("hija").len(), MAX_NOTICES + 2);
+        assert_eq!(inbox.pending("hija")[0].id, "c0");
     }
 
     #[test]
