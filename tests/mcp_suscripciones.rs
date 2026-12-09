@@ -317,7 +317,7 @@ async fn subscriptions_across_the_group() {
     assert!(
         got[1]
             .2
-            .starts_with(&format!("[nido] Subscription notice (started, at 20"))
+            .starts_with("[nido] Subscription notice (started, at 20")
             && got[1].2.contains(&format!(
                 ") about session \"lejana\" ({at_mac}): It started."
             )),
