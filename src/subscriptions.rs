@@ -553,6 +553,9 @@ pub struct AgentDone {
     pub ok: bool,
 }
 
+/// Cuánto del final de una transcripción se lee al empezar a seguirla.
+const FOLLOW_TAIL: u64 = 1024 * 1024;
+
 /// Cuántos fines de subagente se recuerdan para no contarlos dos veces.
 const SEEN_AGENTS: usize = 256;
 
@@ -577,11 +580,15 @@ impl AgentWatch {
         if self.path.as_deref() == Some(path) {
             return;
         }
+        // Lo de antes no es nuevo, pero se lee el final (sin avisar) para saber qué agentes en
+        // primer plano siguen en marcha y qué avisos ya estaban.
+        let len = std::fs::metadata(path).map_or(0, |m| m.len());
         *self = Self {
             path: Some(path.to_owned()),
-            offset: std::fs::metadata(path).map_or(0, |m| m.len()),
+            offset: len.saturating_sub(FOLLOW_TAIL),
             ..Self::default()
         };
+        self.poll();
     }
 
     /// Lo que acabó desde la última vez (solo líneas enteras: Claude puede estar escribiendo).
@@ -706,10 +713,15 @@ impl AgentWatch {
         {
             return;
         }
-        let key = tag(text, "task-id")
-            .or_else(|| tag(text, "tool-use-id"))
-            .unwrap_or(summary);
-        if !self.first(key) {
+        // Un agente retomado acaba otra vez con el mismo `task-id` y otro `tool-use-id`; el mismo
+        // final, como `queued_command` y como mensaje, lleva los dos iguales.
+        let key = format!(
+            "{}|{}",
+            tag(text, "task-id").unwrap_or_default(),
+            tag(text, "tool-use-id").unwrap_or_default()
+        );
+        let key = if key == "|" { summary.to_owned() } else { key };
+        if !self.first(&key) {
             return;
         }
         let description = match (summary.find('"'), summary.rfind('"')) {
@@ -2162,6 +2174,11 @@ mod tests {
             writeln!(f, "{b}").unwrap();
         }
         assert_eq!(w.poll().len(), 1);
+        // Un agente retomado acaba otra vez: mismo `task-id`, otro `tool-use-id`.
+        let again = notice("a3", "completed", "Agent \"Probar en el Mac\" finished")
+            .replace("toolu_a3", "toolu_otro");
+        write_lines(&path, &[user(&again)]);
+        assert_eq!(w.poll().len(), 1);
         // Otra transcripción (tras `/clear`): desde su final.
         let other = dir.path().join("d.jsonl");
         write_lines(
@@ -2170,6 +2187,20 @@ mod tests {
         );
         w.follow(&other);
         assert!(w.poll().is_empty());
+        // Un agente en primer plano que ya corría al empezar a seguirla: cuenta al acabar.
+        let third = dir.path().join("e.jsonl");
+        write_lines(&third, &[agent_call("t11", "Ya en marcha", false)]);
+        let mut w = AgentWatch::default();
+        w.follow(&third);
+        assert!(w.poll().is_empty());
+        write_lines(&third, &[agent_result("t11", "listo", false)]);
+        assert_eq!(
+            w.poll(),
+            [AgentDone {
+                description: "Ya en marcha".into(),
+                ok: true
+            }]
+        );
     }
 
     #[test]
