@@ -638,28 +638,33 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
     title.reverse();
     let title = (!title.is_empty()).then(|| title.join(" "));
     let t = title.as_deref().unwrap_or("");
-    let permission = t.starts_with("Do you want to");
-    let plan = t.contains("Would you like to proceed");
     // Encima de la pregunta, sus pestañas o (la versión de ahora, si es una sola) la cabecera
-    // «Ask · Color»; en un permiso o un plan, lo de encima es lo que se aprueba (una orden puede
-    // parecerse). Con la pestaña «Submit» resaltada, el repaso del final.
+    // «Ask · Color». Las de la versión de ahora, solo en la primera línea bajo la raya: en un
+    // permiso ahí va « Bash command», y una orden que se les parezca, más abajo. Con la pestaña
+    // «Submit» resaltada, el repaso del final.
+    let under_rule = |at: usize| {
+        lines[..at]
+            .iter()
+            .rfind(|l| !l.trim().is_empty())
+            .is_none_or(|l| is_rule(l))
+    };
     let mut on_submit = false;
     let mut new_style = false;
     let mut header = false;
-    if !permission && !plan {
-        for at in (i.saturating_sub(8)..i).rev() {
-            let l = lines[at];
-            if ask_header(l) && (at == 0 || is_rule(lines[at - 1])) {
-                (new_style, header) = (true, true);
-                break;
-            }
-            if let Some((t, submit)) = read_tabs(l, raw.get(at).copied().unwrap_or(l)) {
-                (tabs, on_submit, new_style) = (t, submit, !is_tabs(l));
-                break;
-            }
-            if is_rule(l) {
-                break;
-            }
+    for at in (i.saturating_sub(8)..i).rev() {
+        let l = lines[at];
+        if ask_header(l) && under_rule(at) {
+            (new_style, header) = (true, true);
+            break;
+        }
+        if let Some((t, submit)) = read_tabs(l, raw.get(at).copied().unwrap_or(l))
+            && (is_tabs(l) || under_rule(at))
+        {
+            (tabs, on_submit, new_style) = (t, submit, !is_tabs(l));
+            break;
+        }
+        if is_rule(l) {
+            break;
         }
     }
 
@@ -703,9 +708,9 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
         Kind::Review
     } else if question {
         Kind::Question
-    } else if permission {
+    } else if t.starts_with("Do you want to") {
         Kind::Permission
-    } else if plan {
+    } else if t.contains("Would you like to proceed") {
         Kind::Plan
     } else if t == LIMIT_TITLE
         && options.iter().any(|o| {
@@ -3359,17 +3364,18 @@ pub async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// Lleva el cursor al campo de texto `i` de la pregunta `m` (con su número en la versión de antes,
-/// que lo deja listo para escribir; con las flechas en la de ahora) y comprueba que llegó.
+/// que lo deja listo para escribir; con las flechas en la de ahora o pasado el 9, sin Enter) y
+/// comprueba que llegó.
 async fn to_field<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     m: &Menu,
     i: usize,
 ) -> Result<Menu, String> {
     let row = m.row_of(i).ok_or("opción sin fila")?;
-    if m.arrows() {
-        return scr.go(m, row).await;
+    match m.options[i].n {
+        Some(n) if n <= 9 && !m.arrows() => scr.keys(n.to_string().as_bytes()).await?,
+        _ => return scr.go(m, row).await,
     }
-    scr.pick(m, i).await?;
     let (ok, now) = scr
         .until(|x| x.and_then(Menu::selected_row) == Some(row))
         .await?;

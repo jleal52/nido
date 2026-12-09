@@ -373,6 +373,29 @@ fn real_alone() {
     }
 }
 
+/// Una pregunta que empieza como un permiso («Do you want to…») sigue siendo pregunta, con sus
+/// pestañas o su cabecera.
+#[test]
+fn a_question_that_sounds_like_a_permission() {
+    const Q: &str = "Do you want to keep it?";
+    for (name, from) in [("1_frutas", FRUTAS), ("8_color", COLOR)] {
+        let m = parse(&fixture(&format!("pestanas_{name}")).replace(from, Q)).unwrap();
+        assert_eq!(m.kind, Kind::Question, "{name}");
+        assert_eq!(m.title.as_deref(), Some(Q));
+        assert_eq!(m.tabs.len(), 2, "{name}");
+        assert!(m.arrows(), "{name}");
+    }
+    for (name, from, typed) in [
+        ("13_suelta_kiwi", FRUTAS_ALONE, 3),
+        ("18_suelta_una_texto", COLOR_ALONE, 2),
+    ] {
+        let m = parse(&fixture(&format!("pestanas_{name}")).replace(from, Q)).unwrap();
+        assert_eq!(m.kind, Kind::Question, "{name}");
+        assert_eq!(m.input(), Some(typed), "{name}");
+        assert!(m.arrows(), "{name}");
+    }
+}
+
 /// 9: la pestaña «Submit»: el repaso, con «Submit answers».
 #[test]
 fn real_submit_tab() {
