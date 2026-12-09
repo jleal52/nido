@@ -70,6 +70,8 @@ pub struct Tab {
     pub label: String,
     /// Ya contestada.
     pub done: bool,
+    /// La que se ve ahora (en la terminal, resaltada).
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -162,6 +164,30 @@ impl Menu {
 
     fn input(&self) -> Option<usize> {
         self.options.iter().position(|o| o.input)
+    }
+
+    /// En las de varias respuestas de la versión de ahora, las casillas se marcan con Space (lo
+    /// dice la ayuda); en las de antes, con su número.
+    fn space_toggles(&self) -> bool {
+        self.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Space to toggle"))
+    }
+
+    /// Las teclas de la versión de ahora (la ayuda dice «←/→ to switch»): se elige con las
+    /// flechas y Enter, sin contar con los números.
+    fn arrows(&self) -> bool {
+        self.space_toggles()
+            || self
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("to switch"))
+    }
+
+    /// En el repaso del final, la opción de mandar las respuestas.
+    fn submit_option(&self) -> Option<usize> {
+        self.find_whole("Submit answers")
+            .or_else(|| self.options.iter().position(|o| o.label == "Submit"))
     }
 
     fn shows_question(&self, question: &str) -> bool {
@@ -453,10 +479,12 @@ const INPUTS: [&str; 2] = ["Type something", "Tell Claude what to change"];
 pub fn parse(screen: &str) -> Option<Menu> {
     let plain = strip_sgr(screen);
     let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
-    numbered(&lines).or_else(|| unnumbered(&lines))
+    // Con sus colores, para ver qué pestaña está resaltada.
+    let raw: Vec<&str> = screen.lines().collect();
+    numbered(&lines, &raw).or_else(|| unnumbered(&lines))
 }
 
-fn numbered(lines: &[&str]) -> Option<Menu> {
+fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
     // El menú está abajo: se buscan sus opciones de la última hacia arriba hasta la 1.
     let last = lines.iter().rposition(|l| option_line(l).is_some())?;
     let (_, top_n, _, _) = option_line(lines[last])?;
@@ -546,13 +574,7 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
         if !rows.contains(&Row::Opt(options.len())) {
             rows.push(Row::Opt(options.len()));
         }
-        let (checked, label) = if let Some(r) = text.strip_prefix("[ ] ") {
-            (Some(false), r)
-        } else if let Some(r) = text.strip_prefix("[✔] ") {
-            (Some(true), r)
-        } else {
-            (None, text.as_str())
-        };
+        let (checked, label) = checkbox(&text);
         // «Rojo ✔»: la ya elegida al volver a una pregunta contestada.
         let label = label.strip_suffix(" ✔").unwrap_or(label).trim().to_owned();
         options.push(Opt {
@@ -594,7 +616,7 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
             title.len() < 6
         })
     {
-        if is_tabs(lines[i - 1]) {
+        if is_tabs(lines[i - 1]) || new_tabs(lines[i - 1]).is_some() {
             break;
         }
         let l = lines[i - 1].trim().trim_start_matches('│').trim_start();
@@ -604,9 +626,12 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
         i -= 1;
     }
     title.reverse();
-    for l in lines[first.saturating_sub(12)..first].iter().rev() {
-        if is_tabs(l) {
-            tabs = parse_tabs(l);
+    // Con la pestaña «Submit» resaltada, el repaso del final.
+    let mut on_submit = false;
+    let from = first.saturating_sub(12);
+    for (at, l) in lines.iter().enumerate().take(first).skip(from).rev() {
+        if let Some((t, submit)) = read_tabs(l, raw.get(at).copied().unwrap_or(l)) {
+            (tabs, on_submit) = (t, submit);
             break;
         }
         if is_rule(l) {
@@ -620,10 +645,29 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
     let chat = options
         .iter()
         .position(|o| o.label.starts_with("Chat about this"));
-    let question = !tabs.is_empty() || chat.is_some();
+    // La versión de ahora no tiene «Chat about this» y puede no tener pestañas: es una pregunta
+    // por su «Type something else» o por sus casillas con «Next».
+    let nav = rows.iter().any(|r| matches!(r, Row::Nav { .. }));
+    let typed = options
+        .iter()
+        .any(|o| o.input && o.label.starts_with("Type something"));
+    let boxes = nav && options.iter().any(|o| o.checked.is_some());
+    let question = !tabs.is_empty() || chat.is_some() || typed || boxes;
     if question {
         let last_choice = match chat {
             Some(c) if c > 0 => Some(c - 1),
+            // En las de varias de la versión de ahora (sin «Chat about this»), el campo es la
+            // de justo encima de «Next» (con lo escrito ya no dice «Type something»).
+            None if boxes
+                && hint.as_deref().is_some_and(|h| h.contains("to switch"))
+                && !options.iter().any(|o| o.input) =>
+            {
+                let nav = rows.iter().position(|r| matches!(r, Row::Nav { .. }));
+                match nav.and_then(|r| r.checked_sub(1)).map(|r| rows[r]) {
+                    Some(Row::Opt(i)) if options[i].detail.is_none() => Some(i),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Some(i) = last_choice {
@@ -631,7 +675,7 @@ fn numbered(lines: &[&str]) -> Option<Menu> {
         }
     }
     let t = title.as_deref().unwrap_or("");
-    let kind = if options.iter().any(|o| o.label == "Submit answers") {
+    let kind = if on_submit || options.iter().any(|o| o.label == "Submit answers") {
         Kind::Review
     } else if question {
         Kind::Question
@@ -798,6 +842,7 @@ fn parse_tabs(l: &str) -> Vec<Tab> {
                     tabs.push(Tab {
                         label: label.trim().to_owned(),
                         done,
+                        active: false,
                     });
                 }
                 if c != '✔' && c != '→' {
@@ -815,10 +860,179 @@ fn parse_tabs(l: &str) -> Vec<Tab> {
         tabs.push(Tab {
             label: label.trim().to_owned(),
             done,
+            active: false,
         });
     }
     tabs.retain(|t| !t.label.is_empty());
     tabs
+}
+
+/// `[ ] Texto` (sin marcar) o `[✔] Texto`, `[x] Texto`… (marcada): si es una casilla y lo de
+/// después.
+fn checkbox(text: &str) -> (Option<bool>, &str) {
+    if let Some(r) = text.strip_prefix("[ ] ") {
+        return (Some(false), r);
+    }
+    let mut cs = text.chars();
+    if cs.next() == Some('[')
+        && let Some(c) = cs.next()
+        && !matches!(c, ' ' | '[' | ']')
+        && let Some(r) = cs.as_str().strip_prefix("] ")
+    {
+        return (Some(true), r);
+    }
+    (None, text)
+}
+
+/// Las pestañas de la versión de ahora, sin ☐/☒ ni flechas: `  Ask   Eventos    Duración   Submit`
+/// (cada una con un espacio a cada lado y otro entre ellas; la activa, resaltada). «Ask» es el
+/// rótulo de delante y «Submit» el envío final; las de en medio son las preguntas, partidas por
+/// dos espacios o más (un nombre puede llevar uno). Las ya contestadas, con su marca (✓) delante
+/// o detrás. Lo de cada una: columna (en caracteres) y nombre tal cual.
+fn new_tabs(l: &str) -> Option<Vec<(usize, String)>> {
+    const LABEL_MAX: usize = 40;
+    let t = l.trim_start();
+    if t.starts_with(['❯', '│']) || t.contains(" · ") {
+        return None;
+    }
+    let mut parts: Vec<(usize, String)> = Vec::new();
+    let mut spaces = 2;
+    for (col, c) in l.chars().enumerate() {
+        if c == ' ' {
+            spaces += 1;
+            continue;
+        }
+        match parts.last_mut() {
+            Some((_, p)) if spaces < 2 => {
+                p.extend(std::iter::repeat_n(' ', spaces));
+                p.push(c);
+            }
+            _ => parts.push((col, c.to_string())),
+        }
+        spaces = 0;
+    }
+    let (_, last) = parts.last()?;
+    if tab_mark(last).0 != "Submit" || parts.len() < 2 {
+        return None;
+    }
+    if parts.iter().any(|(_, p)| p.chars().count() > LABEL_MAX) {
+        return None;
+    }
+    Some(parts)
+}
+
+/// El nombre de una pestaña sin su marca, y si está contestada.
+fn tab_mark(p: &str) -> (&str, bool) {
+    const DONE: [char; 5] = ['✓', '✔', '☒', '☑', '●'];
+    if let Some(r) = p.strip_prefix(DONE) {
+        return (r.trim(), true);
+    }
+    if let Some(r) = p.strip_suffix(DONE) {
+        return (r.trim(), true);
+    }
+    (p.strip_prefix('☐').unwrap_or(p).trim(), false)
+}
+
+/// Las pestañas de la línea `plain` (de las dos versiones), con la activa (la resaltada en
+/// `raw`, la misma línea con colores), y si lo resaltado es «Submit».
+fn read_tabs(plain: &str, raw: &str) -> Option<(Vec<Tab>, bool)> {
+    let lit = highlighted(raw);
+    let on = |col: usize| lit.get(col).copied().unwrap_or(false);
+    if is_tabs(plain) {
+        let mut tabs = parse_tabs(plain);
+        // La columna de cada nombre, buscándolos por orden.
+        let chars: Vec<char> = plain.chars().collect();
+        let mut from = 0;
+        for t in tabs.iter_mut() {
+            let want: Vec<char> = t.label.chars().collect();
+            if let Some(at) = (from..chars.len()).find(|&i| chars[i..].starts_with(&want)) {
+                t.active = on(at);
+                from = at + want.len();
+            }
+        }
+        let submit = plain
+            .chars()
+            .collect::<String>()
+            .rfind("Submit")
+            .map(|b| plain[..b].chars().count());
+        return Some((tabs, submit.is_some_and(on)));
+    }
+    let parts = new_tabs(plain)?;
+    let (submit_col, _) = parts.last()?;
+    let submit = on(*submit_col);
+    let questions = match parts.first() {
+        Some((_, p)) if p == "Ask" => &parts[1..parts.len() - 1],
+        _ => &parts[..parts.len() - 1],
+    };
+    let tabs = questions
+        .iter()
+        .map(|(col, p)| {
+            let (label, done) = tab_mark(p);
+            Tab {
+                label: label.to_owned(),
+                done,
+                active: on(*col),
+            }
+        })
+        .filter(|t| !t.label.is_empty())
+        .collect();
+    Some((tabs, submit))
+}
+
+/// De cada carácter de la línea (sin los colores, como la deja `strip_sgr`), si está resaltado:
+/// en inverso (SGR 7) o con color de fondo.
+fn highlighted(raw: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    let (mut rev, mut bg) = (false, false);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                let mut ps = String::new();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        if c == 'm' {
+                            sgr_highlight(&ps, &mut rev, &mut bg);
+                        }
+                        break;
+                    }
+                    ps.push(c);
+                }
+            }
+            continue;
+        }
+        out.push(rev || bg);
+    }
+    out
+}
+
+fn sgr_highlight(ps: &str, rev: &mut bool, bg: &mut bool) {
+    let ps: Vec<&str> = ps.split([';', ':']).collect();
+    // Lo que va detrás de 38/48/58 (el color): 5;n o 2;r;g;b.
+    let skip = |i: usize| if ps.get(i + 1) == Some(&"2") { 4 } else { 2 };
+    let mut i = 0;
+    while i < ps.len() {
+        match ps[i] {
+            "" | "0" => (*rev, *bg) = (false, false),
+            "7" => *rev = true,
+            "27" => *rev = false,
+            "49" => *bg = false,
+            "48" => {
+                *bg = true;
+                i += skip(i);
+            }
+            "38" | "58" => i += skip(i),
+            p => {
+                if let Ok(n) = p.parse::<u32>()
+                    && ((40..=47).contains(&n) || (100..=107).contains(&n))
+                {
+                    *bg = true;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Menús sin números (confiar en la carpeta): la fila del cursor y las de su misma columna,
@@ -1736,6 +1950,7 @@ const WAIT: Duration = Duration::from_secs(4);
 
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
+const RIGHT: &[u8] = b"\x1b[C";
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
     pub fn new(rd: R, wr: W) -> Self {
@@ -1860,6 +2075,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
                 self.keys(b"\r").await
             }
         }
+    }
+
+    /// En una pregunta: con las teclas de la versión de ahora (ver [`Menu::arrows`]), a la
+    /// opción con las flechas y Enter; si no, como [`Screen::pick`].
+    async fn choose(&mut self, m: &Menu, i: usize) -> Result<(), String> {
+        if !m.arrows() {
+            return self.pick(m, i).await;
+        }
+        let row = m.row_of(i).ok_or("opción sin fila")?;
+        self.go(m, row).await?;
+        self.keys(b"\r").await
     }
 }
 
@@ -3064,6 +3290,77 @@ pub async fn answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Contesta la pregunta de varias respuestas que hay en pantalla (`m`): marca las elegidas
+/// (`chosen`) y desmarca las demás, escribe el texto y pasa con «Next»/«Submit». Tras cada paso
+/// comprueba en la pantalla que se hizo: si una casilla no cambia o no se ve lo escrito, para sin
+/// pasar de pregunta.
+async fn multi_answer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+    mut m: Menu,
+    chosen: &[usize],
+    text: Option<&str>,
+) -> Result<(), String> {
+    // Primero las casillas: en la versión de ahora, a su fila y Space; en la de antes, con su
+    // número (marca sin mover el cursor).
+    for i in 0..m.options.len() {
+        let o = &m.options[i];
+        let want = chosen.contains(&i);
+        if o.input || o.checked.is_none() || o.checked == Some(want) {
+            continue;
+        }
+        let label = o.label.clone();
+        if m.space_toggles() {
+            let row = m.row_of(i).ok_or("opción sin fila")?;
+            scr.go(&m, row).await?;
+            scr.keys(b" ").await?;
+        } else {
+            let n = o.n.ok_or("opción sin número")?;
+            scr.keys(n.to_string().as_bytes()).await?;
+        }
+        let (ok, now) = scr
+            .until(|x| x.is_some_and(|x| x.options.get(i).and_then(|o| o.checked) == Some(want)))
+            .await?;
+        if !ok {
+            let what = if want { "marcar" } else { "desmarcar" };
+            return Err(format!("no se pudo {what} «{label}»"));
+        }
+        m = now.ok_or("el menú ha desaparecido")?;
+    }
+    // …luego el texto (a su fila con las flechas: el número solo la marcaría)…
+    if let Some(text) = text {
+        let i = m.input().ok_or("esta pregunta no admite texto")?;
+        let row = m.row_of(i).ok_or("opción sin fila")?;
+        scr.go(&m, row).await?;
+        scr.type_text(text).await?;
+        // Lo escrito sale en su fila (en una pantalla estrecha, partido o cortado: el principio).
+        let head: String = norm(text).chars().take(16).collect();
+        let shows = |x: &Menu| {
+            x.input().and_then(|j| x.options.get(j)).is_some_and(|o| {
+                norm(&format!(
+                    "{} {}",
+                    o.label,
+                    o.detail.as_deref().unwrap_or("")
+                ))
+                .contains(&head)
+            })
+        };
+        let (ok, now) = scr.until(|x| x.is_some_and(shows)).await?;
+        if !ok {
+            return Err("no se ve en pantalla lo escrito".into());
+        }
+        m = now.ok_or("el menú ha desaparecido")?;
+    }
+    // …y «Next»/«Submit» (o, si no está la fila, a la pestaña siguiente con →).
+    match m.nav_row() {
+        Some(nav) => {
+            scr.go(&m, nav).await?;
+            scr.keys(b"\r").await
+        }
+        None if m.arrows() => scr.keys(RIGHT).await,
+        None => Err("no se encuentra «Next»".into()),
+    }
+}
+
 async fn questions<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     answers: &[QuestionAnswer],
@@ -3091,44 +3388,21 @@ async fn questions<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err(format!("falta la respuesta a «{}»", qa.question));
         }
         if m.multi {
-            // Primero las casillas (con su número: marcan sin mover el cursor)…
-            for (i, o) in m.options.iter().enumerate() {
-                if o.input || o.checked.is_none() {
-                    continue;
-                }
-                if o.checked != Some(chosen.contains(&i)) {
-                    let n = o.n.ok_or("opción sin número")?;
-                    scr.keys(n.to_string().as_bytes()).await?;
-                    let want = chosen.contains(&i);
-                    scr.until(|x| {
-                        x.is_some_and(|x| x.options.get(i).and_then(|o| o.checked) == Some(want))
-                    })
-                    .await?;
-                }
-            }
-            // …luego el texto (a su fila con las flechas: el número solo la marcaría)…
-            let mut m = scr.menu().await?.ok_or("el menú ha desaparecido")?;
-            if let Some(text) = text {
-                let i = m.input().ok_or("esta pregunta no admite texto")?;
-                let row = m.row_of(i).ok_or("opción sin fila")?;
-                scr.go(&m, row).await?;
-                scr.type_text(text).await?;
-                m = scr.menu().await?.ok_or("el menú ha desaparecido")?;
-            }
-            // …y «Next»/«Submit».
-            let nav = m.nav_row().ok_or("no se encuentra «Next»")?;
-            scr.go(&m, nav).await?;
-            scr.keys(b"\r").await?;
+            multi_answer(scr, m, &chosen, text).await?;
         } else if let Some(text) = text {
             let i = m.input().ok_or("esta pregunta no admite texto")?;
-            scr.pick(&m, i).await?;
             let row = m.row_of(i).ok_or("opción sin fila")?;
+            if m.arrows() {
+                scr.go(&m, row).await?;
+            } else {
+                scr.pick(&m, i).await?;
+            }
             scr.until(|x| x.and_then(Menu::selected_row) == Some(row))
                 .await?;
             scr.type_text(text).await?;
             scr.keys(b"\r").await?;
         } else {
-            scr.pick(&m, chosen[0]).await?;
+            scr.choose(&m, chosen[0]).await?;
         }
         let (moved, _) = scr
             .until(|x| !x.is_some_and(|x| x.shows_question(&qa.question)))
@@ -3143,9 +3417,9 @@ async fn questions<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // Contestada la última de varias, sale el repaso: mandar.
     if let Some(m) = scr.menu().await?.filter(|m| m.kind == Kind::Review) {
         let i = m
-            .find("Submit answers")
+            .submit_option()
             .ok_or("no se encuentra «Submit answers»")?;
-        scr.pick(&m, i).await?;
+        scr.choose(&m, i).await?;
         let (sent, _) = scr
             .until(|x| x.is_none_or(|x| x.kind != Kind::Review))
             .await?;
@@ -6406,3 +6680,7 @@ pub(crate) mod fake {
         Screen::new(rd, wr)
     }
 }
+
+#[cfg(test)]
+#[path = "prompt_preguntas.rs"]
+mod preguntas;
