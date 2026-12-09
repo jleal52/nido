@@ -571,6 +571,30 @@ pub fn stopped_by_limit(path: &Path) -> bool {
 /// Como [`stopped_by_limit`], diciendo cuándo se paró: la hora del aviso (ms desde 1970; 0 si la
 /// línea no la lleva).
 pub fn limit_stop(path: &Path) -> Option<u64> {
+    stop_by(path, is_limit)
+}
+
+/// El aviso de que la conversación es de otra cuenta y no se mandó nada («This session belongs
+/// to another account, so nothing was sent…»): lo pone Claude Code cuando, tras cambiar de
+/// cuenta, falla la siguiente llamada de una sesión que estaba trabajando. No es el límite.
+fn is_other_account(d: &Value) -> bool {
+    d.get("apiError").and_then(Value::as_str) == Some("stored_login_refused")
+        || (d.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+            && d.pointer("/message/content/0/text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("This session belongs to another account")))
+}
+
+/// La conversación se quedó parada a medias porque era de otra cuenta (ver `is_other_account`):
+/// lo último que hay en ella es ese aviso, y su hora (como [`limit_stop`]). Claude no pregunta
+/// qué hacer hasta que se le manda algo.
+pub fn other_account_stop(path: &Path) -> Option<u64> {
+    stop_by(path, is_other_account)
+}
+
+/// Si lo último de la conversación principal (sin subagentes ni lo que pone Claude Code como
+/// `isMeta`) es un aviso que cumple `stop`, su hora (ms desde 1970; 0 si la línea no la lleva).
+fn stop_by(path: &Path, stop: fn(&Value) -> bool) -> Option<u64> {
     const TAIL: u64 = 512 * 1024;
     let Ok(mut f) = std::fs::File::open(path) else {
         return None;
@@ -596,7 +620,7 @@ pub fn limit_stop(path: &Path) -> Option<u64> {
         {
             continue;
         }
-        if !is_limit(&d) {
+        if !stop(&d) {
             return None;
         }
         let at = d
@@ -1873,6 +1897,60 @@ mod tests {
         .unwrap();
         drop(f);
         assert!(!stopped_by_limit(&path));
+    }
+
+    /// Tras cambiar de cuenta, la siguiente llamada de una sesión que trabajaba falla: Claude
+    /// Code pone su aviso y la deja parada. No es el límite.
+    #[test]
+    fn a_stop_by_another_account_is_not_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let refused = serde_json::json!({"type":"assistant","uuid":"a2","isSidechain":false,
+            "timestamp":"2026-12-09T06:05:22.595Z","apiError":"stored_login_refused",
+            "error":"invalid_request","isApiErrorMessage":true,
+            "message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text",
+            "text":"This session belongs to another account, so nothing was sent. Send a message \
+                    to choose which account to use."}]}});
+        let at = (crate::oauth::ts("2026-12-09T06:05:22.595Z").unwrap() * 1000.0) as u64;
+        std::fs::write(
+            &path,
+            line(serde_json::json!({"type":"user","uuid":"u1","message":{"content":"hola"}}))
+                + &line(refused.clone())
+                // Lo que Claude Code escribe después (la cola, avisos) no cuenta.
+                + &line(serde_json::json!({"type":"system","subtype":"informational",
+                    "content":"Remote Control disconnected"}))
+                + &line(serde_json::json!({"type":"queue-operation","operation":"enqueue",
+                    "content":"<channel source=\"nido\">hola</channel>"})),
+        )
+        .unwrap();
+        assert_eq!(other_account_stop(&path), Some(at));
+        assert_eq!(limit_stop(&path), None);
+        assert!(!stopped_by_limit(&path));
+        // Sin `apiError` (otra versión), por su texto.
+        let mut bare = refused.clone();
+        bare.as_object_mut().unwrap().remove("apiError");
+        let bare_path = dir.path().join("b.jsonl");
+        std::fs::write(&bare_path, line(bare)).unwrap();
+        assert_eq!(other_account_stop(&bare_path), Some(at));
+        // El límite no es esto.
+        let limit = serde_json::json!({"type":"assistant","uuid":"a1","error":"rate_limit",
+            "isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text",
+            "text":"You've hit your weekly limit · resets Oct 19, 7am (Europe/Madrid)"}]}});
+        let limit_path = dir.path().join("l.jsonl");
+        std::fs::write(&limit_path, line(limit)).unwrap();
+        assert_eq!(other_account_stop(&limit_path), None);
+        // Al seguir la conversación (lo pendiente y lo del channel, al elegir), ya no.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(
+            line(serde_json::json!({"type":"user","uuid":"u2","message":{"content":"continúa"}}))
+                .as_bytes(),
+        )
+        .unwrap();
+        drop(f);
+        assert_eq!(other_account_stop(&path), None);
     }
 
     #[test]

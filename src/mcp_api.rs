@@ -2450,6 +2450,10 @@ async fn tool_answer(st: &AppState, me: &Machine, caller: &Caller, args: Value) 
             trust_note(&s.cwd, s.opened_by.is_some()),
         ));
     }
+    // La de qué cuenta usar la contesta nido (con «Exit Claude Code» se saldría de Claude).
+    if prompt::other_account(&screen).is_some() {
+        return Err(fail(StatusCode::FORBIDDEN, prompt::OTHER_ACCOUNT_ANSWER));
+    }
     let Some(menu) = prompt::parse(&screen) else {
         return Err(fail(
             StatusCode::CONFLICT,

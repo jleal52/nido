@@ -260,6 +260,10 @@ struct Channel {
     /// Su conversación sigue en un trabajo en segundo plano (ver `Inbox::parked`). Lo pone y lo
     /// quita el escaneo; también lo quita `relaunched`.
     parked: bool,
+    /// Claude pregunta de qué cuenta es la conversación, o se paró a medias por eso (lo pone y
+    /// lo quita el bucle de pantallas): guarda lo dado y lo manda al seguir, así que el reloj de
+    /// lo dado no corre (darlo otra vez lo duplicaría).
+    other_account: bool,
 }
 
 impl Channel {
@@ -587,13 +591,14 @@ impl Inbox {
     /// `step`). Devuelve cuántos se vuelven a dar y cuántos se dejan.
     pub fn tick(&self, id: &str, quiet: bool, elapsed: Duration) -> (usize, usize) {
         // Con la conversación en un trabajo en segundo plano, lo dado no puede verse en ella (el
-        // trabajo no tiene el channel): el tiempo no cuenta, ni gasta intentos.
+        // trabajo no tiene el channel): el tiempo no cuenta, ni gasta intentos. Tampoco con la
+        // sesión parada por la pregunta de la cuenta (ver `Channel::other_account`).
         if self
             .channels
             .lock()
             .expect("channels")
             .get(id)
-            .is_some_and(|c| c.parked)
+            .is_some_and(|c| c.parked || c.other_account)
         {
             return (0, 0);
         }
@@ -773,6 +778,17 @@ impl Inbox {
         true
     }
 
+    /// Claude pregunta en `id` de qué cuenta es la conversación, o se paró a medias por eso: el
+    /// reloj de lo dado no corre (ver `Channel::other_account`).
+    pub fn other_account(&self, id: &str, on: bool) {
+        let mut channels = self.channels.lock().expect("channels");
+        if on {
+            channels.entry(id.to_owned()).or_default().other_account = true;
+        } else if let Some(c) = channels.get_mut(id) {
+            c.other_account = false;
+        }
+    }
+
     /// Por qué no tiene channel la sesión `id`: si su pantalla lo dijo en este arranque, eso; si
     /// no, si su conversación está en un trabajo en segundo plano.
     pub fn refusal(&self, id: &str) -> Option<Refusal> {
@@ -832,6 +848,7 @@ impl Inbox {
             c.stopped = false;
             c.unguarded = false;
             c.parked = false;
+            c.other_account = false;
         }
         let mut queues = self.queues.lock().expect("bandeja");
         let mut changed = false;
@@ -1481,6 +1498,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("m1".to_owned(), 2)]
         );
+    }
+
+    /// Con Claude preguntando de qué cuenta es la conversación (o parado por eso), lo dado no se
+    /// vuelve a dar: Claude lo guarda y lo manda al seguir.
+    #[tokio::test]
+    async fn with_the_account_question_the_clock_of_a_message_stops() {
+        let _limit = crate::watchdog::limit(std::time::Duration::from_secs(60));
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        inbox.push("s", msg("m1", "uno")).unwrap();
+        assert_eq!(ids(&inbox.poll("s").await), ["m1"]);
+        inbox.ack("s", &["m1".into()], true);
+        inbox.other_account("s", true);
+        for _ in 0..MAX_TRIES + 2 {
+            assert_eq!(inbox.tick("s", true, CONFIRM_WAIT * 10), (0, 0));
+        }
+        // Sigue dando a quien recoge (no es como estar en segundo plano).
+        assert!(!inbox.held("s"));
+        inbox.other_account("s", false);
+        assert_eq!(inbox.tick("s", true, CONFIRM_WAIT), (1, 0));
     }
 
     #[test]
