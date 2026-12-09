@@ -2943,9 +2943,6 @@ async fn report_limit(accounts: Arc<accounts::Accounts>, home: PathBuf, links: V
     }
 }
 
-/// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
-/// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
-/// el límite de uso (ver `Accounts::limit_seen`).
 /// Lo que se dice en el registro al seguir con la cuenta activa en una conversación de otra.
 fn other_account_said(name: &str) -> String {
     format!("nido: «{name}»: la conversación era de otra cuenta; sigue con la activa")
@@ -2985,6 +2982,10 @@ async fn accept_other_account(
     }
 }
 
+/// Cada 10 s mira la pantalla de las sesiones con Claude en marcha: si tiene subagentes u órdenes
+/// en segundo plano (aunque él esté esperando, siguen trabajando), y si se ha quedado parada por
+/// el límite de uso (ver `Accounts::limit_seen`), o preguntando de qué cuenta es la conversación
+/// (ver `accept_other_account`).
 fn spawn_background(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(10));
@@ -5985,12 +5986,7 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                     let text = String::from_utf8_lossy(&b).into_owned();
                     if last_screen.as_deref() != Some(text.as_str()) {
                         // El menú que haya (preguntas, permisos…), para contestarlo con botones.
-                        // La pregunta de qué cuenta usar no es para contestarla a mano: la
-                        // contesta nido (ver `accept_other_account`).
-                        let mut menu = prompt::parse(&text).filter(|_| {
-                            !prompt::other_account(&text)
-                                .is_some_and(|o| o != prompt::OtherAccount::Unknown)
-                        });
+                        let mut menu = prompt::parse(&text);
                         if last_ask.is_none()
                             && !ask_looked
                             && menu.as_ref().is_some_and(|m| m.kind == prompt::Kind::Question)
