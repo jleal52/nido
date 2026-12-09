@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -299,10 +299,11 @@ impl Subscriptions {
     /// A quién avisar de algo que le pasó a `target`: `choices`, de más a menos concreto (p. ej.
     /// el límite y, si no lo pidió, el fin del turno). Cada suscrita, una vez, con el primero de
     /// `choices` que pida alguna de sus suscripciones a `target`. Las de un solo aviso que han
-    /// casado se gastan aquí (cuentan como dadas al encolarse).
-    pub fn take(&self, target: &str, choices: &[Event]) -> Vec<(Subscriber, Event)> {
+    /// casado se gastan aquí, y van con su suscrita (`Given::spent`): si el aviso no llega a
+    /// encolarse, se reponen (`restore`).
+    pub fn take(&self, target: &str, choices: &[Event]) -> Vec<Given> {
         self.edit(|subs| {
-            let mut out: Vec<(Subscriber, usize)> = Vec::new();
+            let mut out: Vec<(Subscriber, usize, Vec<Sub>)> = Vec::new();
             let mut spent = Vec::new();
             for (i, s) in subs.iter().enumerate() {
                 if s.target != target {
@@ -311,21 +312,58 @@ impl Subscriptions {
                 let Some(rank) = choices.iter().position(|c| s.events.contains(c)) else {
                     continue;
                 };
+                let k = match out.iter().position(|(b, _, _)| b.same(&s.by)) {
+                    Some(k) => k,
+                    None => {
+                        out.push((s.by.clone(), rank, Vec::new()));
+                        out.len() - 1
+                    }
+                };
+                out[k].1 = out[k].1.min(rank);
                 if !s.persistent {
                     spent.push(i);
-                }
-                match out.iter_mut().find(|(b, _)| b.same(&s.by)) {
-                    Some((_, r)) => *r = (*r).min(rank),
-                    None => out.push((s.by.clone(), rank)),
+                    out[k].2.push(s.clone());
                 }
             }
             for i in spent.iter().rev() {
                 subs.remove(*i);
             }
-            let out = out.into_iter().map(|(b, r)| (b, choices[r])).collect();
+            let out = out
+                .into_iter()
+                .map(|(by, r, spent)| Given {
+                    by,
+                    event: choices[r],
+                    spent,
+                })
+                .collect();
             (!spent.is_empty(), out)
         })
     }
+
+    /// Vuelve a poner las de un solo aviso gastadas por un aviso que no llegó a encolarse.
+    pub fn restore(&self, spent: Vec<Sub>) {
+        if spent.is_empty() {
+            return;
+        }
+        self.edit(|subs| {
+            for s in spent {
+                if !subs.iter().any(|x| x.id == s.id) {
+                    subs.push(s);
+                }
+            }
+            subs.sort_by_key(|s| s.since);
+            (true, ())
+        })
+    }
+}
+
+/// A quién se avisa de algo (ver `Subscriptions::take`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Given {
+    pub by: Subscriber,
+    pub event: Event,
+    /// Sus suscripciones de un solo aviso que se gastaron con este.
+    pub spent: Vec<Sub>,
 }
 
 // ---------- Qué ha cambiado ----------
@@ -886,13 +924,19 @@ fn clean(n: &str) -> String {
 
 /// El texto entero del aviso: de qué sesión (`address`, como la escribe la suscrita, y su nombre)
 /// y qué pasó (`body`). Se basta solo: un `nido mcp` de antes no pasa `event` ni `session`.
-pub fn notice_text(event: Event, name: &str, address: &str, body: &str) -> String {
+pub fn notice_text(event: Event, name: &str, address: &str, body: &str, at: u64) -> String {
     format!(
-        "[nido] Subscription notice ({}) about session \"{}\" ({address}): {}",
+        "[nido] Subscription notice ({}, at {}) about session \"{}\" ({address}): {}",
         event.name(),
+        time(at),
         clean(name),
         body.trim()
     )
+}
+
+/// La hora de un aviso (ms desde 1970), en UTC: `2026-12-09T10:00:00+00:00`.
+pub fn time(at: u64) -> String {
+    crate::oauth::iso(at as f64 / 1000.0)
 }
 
 /// El aviso como mensaje de la bandeja de la suscrita: de nido, no de la otra sesión.
@@ -909,12 +953,13 @@ pub fn notice_msg(
         from: "nido".into(),
         from_id: "nido".into(),
         machine: clean(machine),
-        text: notice_text(event, name, address, body),
+        text: notice_text(event, name, address, body, at),
         at,
         notice: Some(crate::inbox::Notice {
             event: event.name().into(),
             session: address.to_owned(),
             session_name: clean(name),
+            time: time(at),
         }),
     }
 }
@@ -922,94 +967,113 @@ pub fn notice_msg(
 // ---------- La entrega ----------
 
 /// Avisa a las suscritas a la sesión de aquí `target` (que se llama `name`) de lo que le pasó:
-/// `details`, de más a menos concreto (ver `Subscriptions::take`). A las de aquí, a su bandeja;
-/// a las de otro equipo, por el canal entre equipos (a la vez, y esperando a que contesten).
-pub async fn announce(st: &AppState, target: &str, name: &str, details: &[Detail]) {
+/// `details`, de más a menos concreto (ver `Subscriptions::take`), y espera a que lleguen los
+/// avisos a otros equipos.
+pub async fn announce(st: &Arc<AppState>, target: &str, name: &str, details: &[Detail]) {
+    for h in dispatch(st, target, name, details).await {
+        let _ = h.await;
+    }
+}
+
+/// Como `announce`, sin esperar a los avisos a otros equipos: a las suscritas de aquí, a su
+/// bandeja; a las de otro equipo, por el canal entre equipos en una tarea aparte (un equipo que
+/// no contesta no para la vigilancia). Las tareas, por si se quiere esperar a ellas.
+async fn dispatch(
+    st: &Arc<AppState>,
+    target: &str,
+    name: &str,
+    details: &[Detail],
+) -> Vec<tokio::task::JoinHandle<()>> {
     let events: Vec<Event> = details.iter().map(Detail::event).collect();
     let given = st.subscriptions.take(target, &events);
     if given.is_empty() {
-        return;
+        return Vec::new();
     }
     let me = Machine::of(st);
     let now = crate::registry::now_ms();
-    let mut remote = Vec::new();
-    for (by, event) in given {
-        let Some(d) = details.iter().find(|d| d.event() == event) else {
+    let mut tasks = Vec::new();
+    for g in given {
+        let Some(d) = details.iter().find(|d| d.event() == g.event) else {
             continue;
         };
         let body = body(d);
-        if by.machine.is_some() {
-            remote.push((by, event, body));
+        if g.by.machine.is_some() {
+            let (st, me) = (st.clone(), me.clone());
+            let (target, name) = (target.to_owned(), name.to_owned());
+            tasks.push(tokio::spawn(async move {
+                send_remote(&st, &me, &target, &name, g, body, now).await;
+            }));
             continue;
         }
         // Una suscrita de aquí que ya no está: fuera las suyas (la bandeja no es de nadie).
-        if st.registry.lock().await.get(&by.id).is_none() {
-            st.subscriptions.forget_session(&by.id);
+        if st.registry.lock().await.get(&g.by.id).is_none() {
+            st.subscriptions.forget_session(&g.by.id);
             continue;
         }
-        let msg = notice_msg(event, name, &me.shown(target), &me.name, &body, now);
-        if st.inbox.push(&by.id, msg).is_err() {
+        let msg = notice_msg(g.event, name, &me.shown(target), &me.name, &body, now);
+        if st.inbox.push(&g.by.id, msg).is_err() {
             eprintln!(
                 "nido: la bandeja de {} está llena: se pierde el aviso {} de {name}",
-                by.id,
-                event.name()
+                g.by.id,
+                g.event.name()
             );
+            st.subscriptions.restore(g.spent);
         }
     }
-    futures_util::future::join_all(
-        remote
-            .into_iter()
-            .map(|(by, event, body)| send_remote(st, &me, target, name, by, event, body)),
-    )
-    .await;
+    tasks
 }
 
 /// Un aviso a una suscrita de otro equipo. Si allí dicen que ya no existe (404), o su equipo ya
-/// no es del grupo, se borran sus suscripciones. Si no contesta, el aviso se pierde (y uno de un
-/// solo aviso ya se gastó): se apunta en el registro de nido.
+/// no es del grupo, se borran sus suscripciones. Si no llega (no contesta, o es un nido de antes
+/// que no sabe de avisos), se pierde: las de un solo aviso se reponen, y se apunta en el
+/// registro de nido.
 async fn send_remote(
     st: &AppState,
     me: &Machine,
     target: &str,
     name: &str,
-    by: Subscriber,
-    event: Event,
+    g: Given,
     body: String,
+    at: u64,
 ) {
     let Some(member) = me
         .others
         .iter()
-        .find(|o| by.machine.as_deref() == Some(o.id.as_str()))
+        .find(|o| g.by.machine.as_deref() == Some(o.id.as_str()))
     else {
-        let n = st.subscriptions.forget_subscriber(&by);
+        let n = st.subscriptions.forget_subscriber(&g.by);
         eprintln!(
             "nido: el equipo de {} ya no es del grupo: fuera sus {n} suscripciones",
-            by.id
+            g.by.id
         );
         return;
     };
     let params = json!({
         "caller": { "id": target, "name": name },
-        "to": by.id,
-        "event": event.name(),
+        "to": g.by.id,
+        "event": g.event.name(),
         "body": body,
+        "at": at,
     });
     match st.peer_member(member, NOTICE_METHOD, params).await {
         Ok(_) => {}
         Err((404, _)) => {
-            let n = st.subscriptions.forget_subscriber(&by);
+            let n = st.subscriptions.forget_subscriber(&g.by);
             eprintln!(
                 "nido: {} ya no existe en {}: fuera sus {n} suscripciones",
-                by.id,
+                g.by.id,
                 Machine::name_of(member)
             );
         }
-        Err((_, e)) => eprintln!(
-            "nido: no se pudo avisar a {} en {} ({} de {name}): {e}",
-            by.id,
-            Machine::name_of(member),
-            event.name()
-        ),
+        Err((_, e)) => {
+            eprintln!(
+                "nido: no se pudo avisar a {} en {} ({} de {name}): {e}",
+                g.by.id,
+                Machine::name_of(member),
+                g.event.name()
+            );
+            st.subscriptions.restore(g.spent);
+        }
     }
 }
 
@@ -1021,7 +1085,7 @@ pub const AGENTS_TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// La tarea de fondo: con cada cambio de la lista de sesiones (lo publica el escaneo) y cada
 /// `AGENTS_TICK`, mira qué ha pasado y avisa.
-pub fn spawn(st: std::sync::Arc<AppState>) {
+pub fn spawn(st: Arc<AppState>) {
     tokio::spawn(async move {
         let mut views = st.views.subscribe();
         let mut tick = tokio::time::interval(AGENTS_TICK);
@@ -1037,8 +1101,9 @@ pub fn spawn(st: std::sync::Arc<AppState>) {
 }
 
 /// Una vuelta: la foto de cada sesión de aquí (de la lista que publica el escaneo y del
-/// registro), y fuera las suscripciones de las sesiones que ya no están.
-pub async fn poll(st: &AppState) {
+/// registro), y fuera las suscripciones de las sesiones que ya no están. Sin esperar a los
+/// avisos a otros equipos.
+pub async fn poll(st: &Arc<AppState>) {
     let views: Vec<crate::server::SessionView> = st.views.borrow().sessions.clone();
     let (finished, ids): (HashMap<String, u64>, HashSet<String>) = {
         let reg = st.registry.lock().await;
@@ -1064,7 +1129,7 @@ pub async fn poll(st: &AppState) {
             }
         })
         .collect();
-    observe(st, snaps).await;
+    drop(step(st, snaps).await);
     // Las de sesiones borradas (la observada, o la suscrita si es de aquí).
     let gone: HashSet<String> = st
         .subscriptions
@@ -1087,7 +1152,15 @@ pub async fn poll(st: &AppState) {
 /// Lo que cambió en estas sesiones de aquí desde la foto anterior, y sus avisos. Una sesión que
 /// estaba y ya no está en el registro se borró: si estaba viva, se avisa de que se paró, y
 /// fuera sus suscripciones. Las fotos de las demás sesiones no se tocan.
-pub async fn observe(st: &AppState, snaps: Vec<Snap>) {
+pub async fn observe(st: &Arc<AppState>, snaps: Vec<Snap>) {
+    for h in step(st, snaps).await {
+        let _ = h.await;
+    }
+}
+
+/// Lo de `observe`, con las tareas de los avisos a otros equipos.
+async fn step(st: &Arc<AppState>, snaps: Vec<Snap>) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
     let mut found: Vec<(Snap, Vec<Change>)> = Vec::new();
     let mut deleted: Vec<Snap> = Vec::new();
     {
@@ -1125,18 +1198,19 @@ pub async fn observe(st: &AppState, snaps: Vec<Snap>) {
             let d = Detail::Stopped {
                 why: Some(StopWhy::Deleted),
             };
-            announce(st, &s.id, &s.name, &[d]).await;
+            tasks.extend(dispatch(st, &s.id, &s.name, &[d]).await);
         }
         st.subscriptions.forget_session(&s.id);
     }
     for (now, ch) in found {
         for c in ch {
             if let Some(details) = resolve(st, &now, c).await {
-                announce(st, &now.id, &now.name, &details).await;
+                tasks.extend(dispatch(st, &now.id, &now.name, &details).await);
             }
         }
     }
-    agents(st).await;
+    tasks.extend(agents(st).await);
+    tasks
 }
 
 /// Lo que se cuenta de un cambio (de más a menos concreto), si alguien lo quiere saber.
@@ -1266,7 +1340,8 @@ async fn read_screen(st: &AppState, id: &str) -> (Screen, Option<crate::mcp_api:
 
 /// Los subagentes que han acabado en las sesiones observadas con `subagent_done`. Las demás
 /// dejan de seguirse (una suscripción nueva empieza desde el final de la transcripción).
-async fn agents(st: &AppState) {
+async fn agents(st: &Arc<AppState>) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
     let watched: Vec<String> = st
         .subscriptions
         .targets()
@@ -1312,9 +1387,10 @@ async fn agents(st: &AppState) {
             e.agents = Some(w);
         }
         for a in done {
-            announce(st, &id, &name, &[Detail::SubagentDone(a)]).await;
+            tasks.extend(dispatch(st, &id, &name, &[Detail::SubagentDone(a)]).await);
         }
     }
+    tasks
 }
 
 // ---------- Las herramientas ----------
@@ -1352,6 +1428,9 @@ struct NoticeArgs {
     to: String,
     event: String,
     body: String,
+    /// Cuándo pasó (ms), según el equipo de la observada; sin él, al llegar.
+    #[serde(default)]
+    at: Option<u64>,
 }
 
 /// Quién llama, como suscrita.
@@ -1598,7 +1677,7 @@ async fn receive(
         &address,
         &caller.machine_name,
         &body,
-        crate::registry::now_ms(),
+        a.at.unwrap_or_else(crate::registry::now_ms),
     );
     st.inbox
         .push(&to.id, msg)
@@ -1778,10 +1857,17 @@ mod tests {
         assert!(!s.wanted("y", &[Event::Started]));
         // Se para por el límite: `a`, una vez y por el límite; `b`, por el fin de turno.
         let got = s.take("x", &[Event::Limit, Event::TurnDone]);
+        let pairs = |g: &[Given]| -> Vec<(Subscriber, Event)> {
+            g.iter().map(|g| (g.by.clone(), g.event)).collect()
+        };
         assert_eq!(
-            got,
+            pairs(&got),
             [(here("a"), Event::Limit), (here("b"), Event::TurnDone)]
         );
+        // Con cada suscrita, las suyas que se gastaron.
+        assert_eq!(got[0].spent.len(), 1);
+        assert_eq!(got[0].spent[0].events, [Event::Limit]);
+        assert_eq!(got[1].spent.len(), 1);
         // Gastadas las de un solo aviso que casaron; la de `c` sigue.
         let left: Vec<(String, Vec<Event>)> =
             s.all().into_iter().map(|x| (x.by.id, x.events)).collect();
@@ -1792,11 +1878,17 @@ mod tests {
                 ("c".into(), vec![Event::Started])
             ]
         );
+        // Si el aviso no llega a encolarse, se reponen (una vez).
+        let spent_b = got[1].spent.clone();
+        s.restore(spent_b.clone());
+        s.restore(spent_b);
+        assert_eq!(s.all().len(), 3);
+        assert!(s.all().iter().any(|x| x.by == here("b") && !x.persistent));
+        assert!(s.remove(&here("b"), &got[1].spent[0].id));
         // Otra vez: solo la persistente.
-        assert_eq!(
-            s.take("x", &[Event::Limit, Event::TurnDone]),
-            [(here("a"), Event::TurnDone)]
-        );
+        let again = s.take("x", &[Event::Limit, Event::TurnDone]);
+        assert_eq!(pairs(&again), [(here("a"), Event::TurnDone)]);
+        assert!(again[0].spent.is_empty());
         assert!(s.take("x", &[Event::Question]).is_empty());
         assert!(s.take("otra", &[Event::Started]).is_empty());
     }
@@ -2284,10 +2376,11 @@ mod tests {
         assert_eq!(m.from, "nido");
         assert_eq!(m.from_id, "nido");
         assert_eq!(m.at, 9);
+        assert_eq!(time(1_765_274_400_000), "2025-12-09T10:00:00+00:00");
         assert_eq!(
             m.text,
-            "[nido] Subscription notice (turn_done) about session \"obra[31m\" (Mac/abc): It \
-             finished its turn."
+            "[nido] Subscription notice (turn_done, at 1970-01-01T00:00:00+00:00) about \
+             session \"obra[31m\" (Mac/abc): It finished its turn."
         );
         assert_eq!(
             m.notice,
@@ -2295,6 +2388,7 @@ mod tests {
                 event: "turn_done".into(),
                 session: "Mac/abc".into(),
                 session_name: "obra[31m".into(),
+                time: "1970-01-01T00:00:00+00:00".into(),
             })
         );
         // En la bandeja se guarda con su aviso; un mensaje de antes, sin él, se sigue leyendo.

@@ -154,6 +154,9 @@ pub struct Notice {
     pub session: String,
     /// Su nombre.
     pub session_name: String,
+    /// Cuándo pasó, en UTC (`2026-12-09T10:00:00+00:00`).
+    #[serde(default)]
+    pub time: String,
 }
 
 /// Dónde acababa la transcripción de una sesión: desde ahí se busca lo que entró después.

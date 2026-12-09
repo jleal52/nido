@@ -61,11 +61,15 @@ fn hub_id(st: &AppState, id: &str) {
     });
 }
 
-/// A cada equipo se llega llamando a su `peer_call` como si viniera de `from`.
-fn link(to: Arc<AppState>, from: Member) -> PeerLink {
-    Box::new(move |_m: Member, method: String, params: Value| {
+/// Al equipo `to_id` se llega llamando a su `peer_call` como si viniera de `from`; a los
+/// demás, no.
+fn link(to_id: &'static str, to: Arc<AppState>, from: Member) -> PeerLink {
+    Box::new(move |m: Member, method: String, params: Value| {
         let (to, from) = (to.clone(), from.clone());
         Box::pin(async move {
+            if m.id != to_id {
+                return Err((502, "sin conexión o versión antigua".to_owned()));
+            }
             let params = serde_json::from_str(&params.to_string()).unwrap();
             let r: PeerResult = nido::mcp_api::peer_call(&to, &from, &method, params).await;
             r
@@ -177,8 +181,8 @@ async fn subscriptions_across_the_group() {
     mac.group.add_member("aqui-id", &key(&here), "Prueba");
     let from_here = member("aqui-id", &here, "Prueba");
     let from_mac = member("mac-id", &mac, "Mac");
-    assert!(here.set_peer_link(link(mac.clone(), from_here.clone())));
-    assert!(mac.set_peer_link(link(here.clone(), from_mac.clone())));
+    assert!(here.set_peer_link(link("mac-id", mac.clone(), from_here.clone())));
+    assert!(mac.set_peer_link(link("aqui-id", here.clone(), from_mac.clone())));
     let (addr, mac_addr) = (serve(here.clone()).await, serve(mac.clone()).await);
 
     // Aquí: «padre» (la que se suscribe) y «obra»; en el Mac, «hija» y «lejana».
@@ -217,21 +221,18 @@ async fn subscriptions_across_the_group() {
         (
             json!({"session": "nada", "events": ["started"]}),
             404,
-            "no existe",
+            "no such session",
         ),
         (
             json!({"session": "Mac/nada", "events": ["started"]}),
             404,
-            "no existe",
+            "no such session",
         ),
     ] {
         let (c, r) = tool(addr, &padre, "subscribe", args.clone()).await;
         assert_eq!(c, code, "{args}: {r}");
         let e = r["error"].as_str().unwrap();
-        assert!(
-            e.contains(msg) || e.contains("no such session") || e.contains("not exist"),
-            "{args}: {e}"
-        );
+        assert!(e.starts_with(msg), "{args}: {e}");
     }
 
     // Una de aquí, de un solo aviso; una del Mac, persistente.
@@ -314,9 +315,12 @@ async fn subscriptions_across_the_group() {
     assert_eq!(got[1].0, "started");
     assert_eq!(got[1].1, at_mac);
     assert!(
-        got[1].2.starts_with(&format!(
-            "[nido] Subscription notice (started) about session \"lejana\" ({at_mac})"
-        )),
+        got[1]
+            .2
+            .starts_with(&format!("[nido] Subscription notice (started, at 20"))
+            && got[1].2.contains(&format!(
+                ") about session \"lejana\" ({at_mac}): It started."
+            )),
         "{}",
         got[1].2
     );
@@ -386,6 +390,31 @@ async fn subscriptions_across_the_group() {
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0].by.id, padre);
     assert_eq!(notices(&here, &padre).len(), 5);
+
+    // Un aviso que no llega (su equipo no contesta): la de un solo aviso se repone.
+    mac.group.add_member("caido-id", "Y2FpZG8=", "Caido");
+    let caida = Subscriber {
+        machine: Some("caido-id".into()),
+        id: "lejos".into(),
+        name: String::new(),
+    };
+    mac.subscriptions
+        .add(&lejana, caida.clone(), vec![Event::Started], false, 1)
+        .unwrap();
+    nido::subscriptions::announce(&mac, &lejana, "lejana", &[Detail::Started]).await;
+    assert_eq!(mac.subscriptions.of(&caida).len(), 1);
+    assert_eq!(notices(&here, &padre).len(), 6);
+    // Y la de aquí la recibe con la hora de cuando pasó.
+    let last = here.inbox.pending(&padre).pop().unwrap();
+    assert_eq!(
+        last.notice.unwrap().time,
+        nido::subscriptions::time(last.at)
+    );
+    assert!(last.text.contains(&format!(
+        "(started, at {})",
+        nido::subscriptions::time(last.at)
+    )));
+    mac.subscriptions.forget_subscriber(&caida);
 
     // Baja: por id (la de otra no) y por sesión.
     let (c, r) = tool(
