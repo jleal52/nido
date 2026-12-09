@@ -1101,9 +1101,15 @@ fn insert_opts(argv: &[String], mut add: Vec<String>) -> Vec<String> {
 /// `secrets.rs`). Ruta absoluta: `//` delante. En Windows, como la normaliza Claude:
 /// `C:\Users\u` es `/c/Users/u`.
 pub fn secrets_rule(tool: &str, dir: &str) -> String {
+    format!("{tool}(/{}/**)", rule_path(dir))
+}
+
+/// Una ruta absoluta como la compara Claude en sus reglas (sin la `/` de delante que las marca
+/// como absolutas). En Windows, `C:\Users\u` es `/c/Users/u`.
+fn rule_path(p: &str) -> String {
     // Lo que añade `canonicalize` en Windows.
-    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
-    let d = dir.replace('\\', "/");
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let d = p.replace('\\', "/");
     let d = match d.as_bytes() {
         [l, b':', rest @ ..] if l.is_ascii_alphabetic() => format!(
             "/{}{}",
@@ -1112,7 +1118,28 @@ pub fn secrets_rule(tool: &str, dir: &str) -> String {
         ),
         _ => d,
     };
-    format!("{tool}(/{}/**)", d.trim_end_matches('/'))
+    d.trim_end_matches('/').to_owned()
+}
+
+/// Las reglas que no dejan a Claude leer ni tocar un fichero de nido (el token de la consola, el
+/// registro de sesiones): con él, una sesión podría hablar con nido como el usuario (y hacerse
+/// privilegiada) o cambiarse la marca. Como [`secrets_rules`], con la ruta de verdad si hay un
+/// enlace por medio.
+pub fn file_rules(file: &Path) -> Vec<String> {
+    let abs = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
+    let mut files = vec![abs.clone()];
+    if let Some(real) = real_path(&abs)
+        && real != abs
+    {
+        files.push(real);
+    }
+    files
+        .iter()
+        .flat_map(|f| {
+            let f = rule_path(&f.to_string_lossy());
+            ["Read", "Edit"].map(|t| format!("{t}(/{f})"))
+        })
+        .collect()
 }
 
 /// Las reglas que no dejan a Claude leer ni tocar la carpeta de secretos de nido: `Read`
@@ -2646,6 +2673,22 @@ mod tests {
                 "{r}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rules_for_nido_files() {
+        assert_eq!(
+            file_rules(Path::new("/h/.config/nido/token")),
+            [
+                "Read(//h/.config/nido/token)",
+                "Edit(//h/.config/nido/token)"
+            ]
+        );
+        assert_eq!(
+            rule_path(r"C:\Users\u\AppData\nido\token"),
+            "/c/Users/u/AppData/nido/token"
+        );
     }
 
     #[cfg(unix)]

@@ -464,6 +464,31 @@ const TABLE: &[(&str, &str)] = &[
         "it is working: restarting it would cut its turn short",
     ),
     (
+        "esa sesión es privilegiada: solo el usuario puede actuar sobre ella",
+        "that session is privileged: only the user can act on it",
+    ),
+    ("solo sobre sesiones de Claude", "only on Claude sessions"),
+    (
+        "«{}» solo vale en una sesión que es Claude directamente, sin una shell detrás",
+        "“{0}” only works on a session that runs Claude itself, not a shell",
+    ),
+    (
+        "Claude aún no está listo: no se ve su caja de escribir ni un menú",
+        "Claude is not ready yet: neither its input box nor a menu is on screen",
+    ),
+    (
+        "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido",
+        "only the user can change the privileged mark, from outside a nido session",
+    ),
+    (
+        "{} (la sesión se ha quedado parada)",
+        "{0} (the session has been left stopped)",
+    ),
+    (
+        "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)",
+        "the session did not come up (the mark is already changed: it will start with it)",
+    ),
+    (
         "la sesión espera a que el usuario confíe en la carpeta {}; solo el usuario puede hacerlo (ya se le ha avisado)",
         "the session is waiting for the user to trust the folder {0}; only the user can do that (they have been told)",
     ),
@@ -1777,6 +1802,38 @@ mod tests {
         assert_eq!(
             english(crate::server::PRIVILEGE_WORKING),
             "it is working: restarting it would cut its turn short"
+        );
+        assert_eq!(
+            english("esa sesión es privilegiada: solo el usuario puede actuar sobre ella"),
+            "that session is privileged: only the user can act on it"
+        );
+        assert_eq!(
+            english("solo sobre sesiones de Claude"),
+            "only on Claude sessions"
+        );
+        assert_eq!(
+            english(
+                "«keys» solo vale en una sesión que es Claude directamente, sin una shell detrás"
+            ),
+            "“keys” only works on a session that runs Claude itself, not a shell"
+        );
+        assert_eq!(
+            english("solo sobre sesiones de Claude (la sesión se ha quedado parada)"),
+            "only on Claude sessions (the session has been left stopped)"
+        );
+        assert_eq!(
+            english(crate::prompt::NOT_READY),
+            "Claude is not ready yet: neither its input box nor a menu is on screen"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_ONLY_USER),
+            "only the user can change the privileged mark, from outside a nido session"
+        );
+        assert_eq!(
+            english(
+                "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)"
+            ),
+            "the session did not come up (the mark is already changed: it will start with it)"
         );
     }
 

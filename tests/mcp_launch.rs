@@ -139,11 +139,11 @@ fn claude_args(dir: &Path) -> Vec<String> {
     args[from..].to_vec()
 }
 
-/// `--disallowedTools` y las reglas de los secretos de este nido (`claude::secrets_rules`): van
-/// delante en todo Claude que lanza nido.
+/// `--disallowedTools` y las reglas de los secretos, el token y el registro de este nido
+/// (`launch::guard_rules`): van delante en todo Claude que lanza nido.
 fn guard(paths: &Paths) -> Vec<String> {
     let mut g = vec!["--disallowedTools".to_owned()];
-    g.extend(nido::claude::secrets_rules(&paths.state.join("secrets")));
+    g.extend(nido::launch::guard_rules(paths));
     g
 }
 

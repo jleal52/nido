@@ -3208,7 +3208,8 @@ pub const KEY_PAUSE: Duration = Duration::from_millis(100);
 
 /// Lo que manda el terminal con la tecla `name` (sin mirar mayúsculas): `Enter`, `Esc`, `Tab`,
 /// `Shift+Tab`, `Up`, `Down`, `Left`, `Right`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`,
-/// `PageDown`, `Space` y `Ctrl+<letra>`.
+/// `PageDown`, `Space` y `Ctrl+<letra>` (menos `Ctrl+Z`, que suspendería el programa; ni
+/// `Ctrl+\`, que lo mataría).
 pub fn key_bytes(name: &str) -> Option<Vec<u8>> {
     let n = name.trim().to_ascii_lowercase();
     let fixed: &[u8] = match n.as_str() {
@@ -3230,7 +3231,8 @@ pub fn key_bytes(name: &str) -> Option<Vec<u8>> {
         _ => {
             let letter = n.strip_prefix("ctrl+")?;
             let [c] = letter.as_bytes() else { return None };
-            return c.is_ascii_lowercase().then(|| vec![c - b'a' + 1]);
+            // Ctrl+Z no: suspendería Claude (o lo que haya en su terminal).
+            return (c.is_ascii_lowercase() && *c != b'z').then(|| vec![c - b'a' + 1]);
         }
     };
     Some(fixed.to_vec())
@@ -3286,16 +3288,72 @@ pub fn keys_summary(steps: &[KeyStep]) -> String {
 pub const TRUST_KEYS: &str =
     "la pantalla pregunta si confiar en la carpeta: eso solo lo contesta el usuario";
 
+/// Lo que dice `keys` o `type` de una privilegiada si en la pantalla no se ve ni la caja de
+/// Claude ni un menú suyo.
+pub const NOT_READY: &str = "Claude aún no está listo: no se ve su caja de escribir ni un menú";
+
+/// ¿Pregunta la pantalla si confiar en la carpeta? Para lo que hace una privilegiada: como
+/// [`trust_screen`], pero en toda la pantalla y no solo en las filas del arranque (un prompt de
+/// la shell encima, como `❯ claude`, las cortaría). Falla cerrada: si una conversación cita esas
+/// frases, solo se niega.
+pub fn trust_anywhere(screen: &str) -> bool {
+    let screen = strip_sgr(screen);
+    let has = |words: &[&str]| words.iter().any(|t| screen.contains(t));
+    has(&[
+        "trust this folder",
+        "Yes, I trust",
+        "Quick safety check",
+        "Accessing workspace",
+        "trust the files in this folder",
+    ]) || (has(&["Yes, proceed"]) && has(&["trust"]))
+}
+
+/// ¿Se pueden mandar teclas o texto de una privilegiada a esta pantalla? Nunca con la pregunta
+/// de confiar en la carpeta ([`trust_anywhere`]); y solo si se ve la caja de escribir de Claude
+/// o un menú suyo (si no, puede ser otra cosa: la shell, un programa que arranca…).
+pub fn ready_for_keys(screen: &str) -> Result<(), &'static str> {
+    if trust_anywhere(screen) {
+        return Err(TRUST_KEYS);
+    }
+    let plain = strip_sgr(screen);
+    let lines: Vec<&str> = plain.lines().collect();
+    if prompt_box(&lines).is_some() || parse(screen).is_some() {
+        Ok(())
+    } else {
+        Err(NOT_READY)
+    }
+}
+
+/// Las veces que se mira la pantalla, con [`KEY_PAUSE`] entre medias, mientras Claude no se ve
+/// listo ([`NOT_READY`]): un repintado a medias no corta unas teclas ya empezadas. Con la
+/// pregunta de confiar en la carpeta, a la primera.
+const READY_TRIES: usize = 3;
+
+/// [`ready_for_keys`] con la pantalla de ahora, dándole a Claude unos repintados
+/// ([`READY_TRIES`]) si no se le ve listo.
+pub async fn wait_ready<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+) -> Result<(), String> {
+    let mut tries = 1;
+    loop {
+        match ready_for_keys(&scr.read().await?) {
+            Err(NOT_READY) if tries < READY_TRIES => {
+                tries += 1;
+                tokio::time::sleep(KEY_PAUSE).await;
+            }
+            r => return r.map_err(str::to_owned),
+        }
+    }
+}
+
 /// Manda los pasos de `keys` (de [`key_steps`]), cada uno en su trama y con su pausa. Antes de
-/// cada uno mira que no esté la pregunta de confiar en la carpeta.
+/// cada uno mira que se pueda ([`wait_ready`]).
 pub async fn press<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut Screen<R, W>,
     steps: &[Vec<u8>],
 ) -> Result<(), String> {
     for bytes in steps {
-        if trust_screen(&scr.read().await?) {
-            return Err(TRUST_KEYS.into());
-        }
+        wait_ready(scr).await?;
         scr.keys(bytes).await?;
         tokio::time::sleep(KEY_PAUSE).await;
     }
@@ -3305,6 +3363,36 @@ pub async fn press<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La pregunta de confiar en la carpeta bajo un prompt de la shell (`❯ claude`): las filas
+    /// del arranque se cortan en él y `trust_screen` no la ve; lo de una privilegiada, sí.
+    #[test]
+    fn the_trust_question_under_a_shell_prompt() {
+        let path = format!(
+            "{}/tests/pantallas/confianza.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let trust = std::fs::read_to_string(path).unwrap();
+        let under = format!("❯ claude\n{trust}");
+        assert!(trust_screen(&trust) && trust_anywhere(&trust));
+        assert!(
+            !trust_screen(&under),
+            "si esto cambia, la prueba ya no mira lo que debe"
+        );
+        assert!(trust_anywhere(&under));
+        assert_eq!(ready_for_keys(&under), Err(TRUST_KEYS));
+        assert_eq!(ready_for_keys(&trust), Err(TRUST_KEYS));
+        // La caja de Claude o un menú suyo, sí; otra cosa (la shell), no.
+        let caja = "Claude\n\n────────────────\n❯ \n────────────────\n";
+        assert_eq!(ready_for_keys(caja), Ok(()));
+        let path = format!("{}/tests/pantallas/permiso.txt", env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            ready_for_keys(&std::fs::read_to_string(path).unwrap()),
+            Ok(())
+        );
+        assert_eq!(ready_for_keys("usuario@equipo:~$ "), Err(NOT_READY));
+        assert_eq!(ready_for_keys("❯ claude\n"), Err(NOT_READY));
+    }
 
     #[test]
     fn named_keys_and_their_sequences() {
@@ -3326,10 +3414,13 @@ mod tests {
         assert_eq!(k("Space"), b" ");
         assert_eq!(k("Ctrl+C"), [3]);
         assert_eq!(k("ctrl+a"), [1]);
-        assert_eq!(k("Ctrl+z"), [26]);
+        assert_eq!(k("Ctrl+y"), [25]);
         // Sin mirar mayúsculas, y con espacios a los lados.
         assert_eq!(k(" ESC "), b"\x1b");
-        for bad in ["", "F1", "Ctrl+", "Ctrl+1", "Ctrl+ab", "Alt+x", "Enterr"] {
+        for bad in [
+            "", "F1", "Ctrl+", "Ctrl+1", "Ctrl+ab", "Alt+x", "Enterr", "Ctrl+Z", "Ctrl+z",
+            "Ctrl+\\",
+        ] {
             assert_eq!(key_bytes(bad), None, "{bad:?}");
         }
     }

@@ -974,7 +974,7 @@ impl AppState {
                 items_rev: self.outbox.rev(&s.id),
                 secret: self.asks.view_for(&s.id),
                 plan: self.plans.summary(&s.id),
-                privileged: s.privileged,
+                privileged: self.paths.privileged(&s),
                 alive,
                 claude: link.map(|l| ClaudeView {
                     model: self.model_of(&s.id, &l, found.is_some()),
@@ -4947,16 +4947,27 @@ pub(crate) async fn restart_session(
     st: &AppState,
     id: &str,
 ) -> Result<Vec<String>, (StatusCode, String)> {
+    restart_with(st, id, None).await
+}
+
+/// `restart_session` y, con `privileged`, la marca de privilegiada: se escribe con la de antes ya
+/// parada (antes, la que sigue en marcha la tendría sin su modo), y se deja como estaba si no
+/// llega a arrancar con ella.
+async fn restart_with(
+    st: &AppState,
+    id: &str,
+    privileged: Option<bool>,
+) -> Result<Vec<String>, (StatusCode, String)> {
     let fail = |code: StatusCode, msg: &str| Err((code, msg.to_owned()));
     // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
     let _one = st.launch_lock(id).await;
     // Ya con el candado: si otro la estaba borrando, ya no está.
-    if st.registry.lock().await.get(id).is_none() {
+    let Some(was) = st.registry.lock().await.get(id).map(|s| s.privileged) else {
         return Err((
             StatusCode::NOT_FOUND,
             format!("no hay ninguna sesión {id:?}"),
         ));
-    }
+    };
     // Antes de pararla, que el registro tenga la conversación actual para retomarla.
     st.scan().await;
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
@@ -4971,23 +4982,58 @@ pub(crate) async fn restart_session(
     if let Err(e) = stop_running_job(st, id).await {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
+    let set_mark = |on: bool| async move {
+        let r = st.registry.lock().await.update(id, |x| x.privileged = on);
+        st.refresh.notify_one();
+        r
+    };
+    if let Some(on) = privileged
+        && let Err(e) = set_mark(on).await
+    {
+        remember_running(st, id, false).await;
+        return Err((
+            registry_status(&e),
+            format!("{e} (la sesión se ha quedado parada)"),
+        ));
+    }
+    // No arrancó con la marca nueva: como estaba (parada, con la de antes).
+    let undo = || async {
+        if privileged.is_some()
+            && let Err(e) = set_mark(was).await
+        {
+            eprintln!("nido: no se pudo devolver la marca de privilegiada de {id}: {e}");
+        }
+    };
     let res = match launch_and_wait(st, id).await {
         Ok(res) => res,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => {
+            undo().await;
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     };
     match res {
         Launch::Ready | Launch::Slow { alive: true } => st.launched(id, hold),
         Launch::Slow { alive: false } => {
             st.launched(id, hold);
-            return fail(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
+            // Puede acabar arrancando, ya con el modo nuevo: la marca se queda, y se dice.
+            return fail(
+                StatusCode::GATEWAY_TIMEOUT,
+                if privileged.is_some() {
+                    "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)"
+                } else {
+                    "la sesión no llegó a arrancar"
+                },
+            );
         }
         // Con el candado cogido, otro guardián solo puede ser el de antes, que no se fue: no se
         // reinició.
         Launch::Running => {
+            undo().await;
             st.inbox.not_stopped(id);
             return fail(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
         }
         Launch::Died(why) => {
+            undo().await;
             remember_running(st, id, false).await;
             st.refresh.notify_one();
             return fail(StatusCode::INTERNAL_SERVER_ERROR, &why);
@@ -5001,6 +5047,11 @@ pub(crate) async fn restart_session(
 /// El 409 de `api_privilege` (con `working: true`): la web y la app preguntan y repiten con
 /// `force`; la consola, con `--force`.
 pub const PRIVILEGE_WORKING: &str = "está trabajando: reiniciarla cortaría su turno";
+
+/// Lo que dice `api_privilege` a una petición que viene de una sesión (y `nido privilege` desde
+/// dentro de una).
+pub const PRIVILEGE_ONLY_USER: &str =
+    "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5043,17 +5094,23 @@ pub fn privilege_step(
 /// puede actuar sobre las demás: ver `mcp_api::may_act`) o se lo quita. Si está en marcha, se
 /// reinicia con el modo nuevo retomando su conversación; si trabaja, solo con `force` (si no,
 /// 409 con `working: true`). Solo para el usuario (la consola, la web y la app): ninguna
-/// herramienta del MCP la cambia.
+/// herramienta del MCP la cambia, y una petición que dice venir de una sesión
+/// (`X-Nido-Session`) no vale.
 async fn api_privilege(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PrivilegeRequest>,
 ) -> Response {
+    if headers.contains_key("x-nido-session") {
+        return error(StatusCode::FORBIDDEN, PRIVILEGE_ONLY_USER);
+    }
     let s = match find_session(&st, &id).await {
         Ok(s) => s,
         Err(r) => return r,
     };
-    if s.claude.is_none() {
+    // Quitarla vale siempre.
+    if req.on && s.claude.is_none() {
         return error(
             StatusCode::BAD_REQUEST,
             "solo una sesión de Claude puede ser privilegiada",
@@ -5067,15 +5124,6 @@ async fn api_privilege(
     }
     let alive = launch::is_alive(&st.paths, &s.id);
     let working = alive && crate::mcp_api::working(&st, &s.id).await;
-    let mark = |on: bool| {
-        let st = st.clone();
-        let id = s.id.clone();
-        async move {
-            let r = st.registry.lock().await.update(&id, |x| x.privileged = on);
-            st.refresh.notify_one();
-            r
-        }
-    };
     let ok = |warnings: &[String]| {
         Json(warned(
             serde_json::json!({ "ok": true, "privileged": req.on }),
@@ -5093,14 +5141,19 @@ async fn api_privilege(
             })),
         )
             .into_response(),
-        PrivilegeStep::Mark => match mark(req.on).await {
-            Ok(_) => ok(&[]),
-            Err(e) => registry_error(e),
-        },
-        PrivilegeStep::Restart => {
-            if let Err(e) = mark(req.on).await {
-                return registry_error(e);
+        PrivilegeStep::Mark => {
+            let r = st
+                .registry
+                .lock()
+                .await
+                .update(&s.id, |x| x.privileged = req.on);
+            st.refresh.notify_one();
+            match r {
+                Ok(_) => ok(&[]),
+                Err(e) => registry_error(e),
             }
+        }
+        PrivilegeStep::Restart => {
             eprintln!(
                 "nido: «{}» ({}) {}: se reinicia",
                 s.name,
@@ -5111,17 +5164,9 @@ async fn api_privilege(
                     "deja de ser privilegiada"
                 }
             );
-            match restart_session(&st, &s.id).await {
+            match restart_with(&st, &s.id, Some(req.on)).await {
                 Ok(warnings) => ok(&warnings),
-                Err((code, msg)) => {
-                    // Sigue en marcha la de antes, con el modo de antes: la marca, como estaba.
-                    if msg == HOLDER_STILL_RUNNING
-                        && let Err(e) = mark(s.privileged).await
-                    {
-                        eprintln!("nido: no se pudo devolver la marca de {}: {e}", s.id);
-                    }
-                    error(code, msg)
-                }
+                Err((code, msg)) => error(code, msg),
             }
         }
     }

@@ -50,17 +50,33 @@ async fn tool(addr: SocketAddr, caller: &str, name: &str, args: Value) -> (u16, 
 
 /// Una petición a la API de la web y la app (sin sesión que llama).
 async fn call(addr: SocketAddr, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    call_as(addr, None, method, path, body).await
+}
+
+/// Como `call`, y con `session`, de parte de ella (`X-Nido-Session`).
+async fn call_as(
+    addr: SocketAddr,
+    session: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
     let (method, path) = (method.to_owned(), path.to_owned());
+    let session = session.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let api = Api {
             addr,
             token: Some(TOKEN.into()),
         };
+        let headers: Vec<(&str, &str)> = session
+            .iter()
+            .map(|s| ("X-Nido-Session", s.as_str()))
+            .collect();
         api.request_with(
             &method,
             &path,
             body.as_ref(),
-            &[],
+            &headers,
             Some(Duration::from_secs(120)),
         )
         .unwrap()
@@ -114,7 +130,8 @@ fn session(name: &str, cwd: &Path, link: &ClaudeLink, privileged: bool) -> Sessi
         id: nido::registry::new_id(),
         name: name.into(),
         cwd: cwd.to_owned(),
-        argv: vec!["true".into()],
+        // Claude directamente (para `type` y `keys`); la shell falsa no mira sus argumentos.
+        argv: vec!["claude".into()],
         env: vec![],
         autostart: false,
         created: 0,
@@ -296,7 +313,12 @@ async fn privileged_session_end_to_end() {
     };
     let dir = |n: &str| tmp.path().join(n);
     folder(&dir("hija"), BOX_PROGRAM, None);
-    folder(&dir("confia"), MENU_PROGRAM, Some(&fixture("confianza")));
+    // Bajo un prompt de la shell (`❯ claude`), que esconde la pregunta a `trust_screen`.
+    folder(
+        &dir("confia"),
+        MENU_PROGRAM,
+        Some(&format!("❯ claude\n{}", fixture("confianza"))),
+    );
     folder(&dir("pregunta"), MENU_PROGRAM, Some(&fixture("permiso")));
     std::fs::create_dir_all(dir("quieta")).unwrap();
     std::fs::create_dir_all(dir("par")).unwrap();
@@ -451,8 +473,27 @@ async fn privileged_session_end_to_end() {
         );
     }
 
-    // Con la pregunta de confiar en la carpeta, se lee, pero ni teclas, ni texto, ni `answer`.
-    let r = screen_until(addr, d, &confia, |r| r.get("question").is_some()).await;
+    // Sin la caja de Claude (ni un menú) en pantalla, ni texto ni teclas: puede ser otra cosa.
+    for (t, args) in [
+        ("type", json!({"session": quieta, "text": "hola"})),
+        (
+            "keys",
+            json!({"session": quieta, "keys": [{"key": "Enter"}]}),
+        ),
+    ] {
+        let r = tool(addr, d, t, args).await;
+        assert_eq!(
+            error_of(&r),
+            (
+                409,
+                "Claude is not ready yet: neither its input box nor a menu is on screen"
+            ),
+            "{t}"
+        );
+    }
+    // Con la pregunta de confiar en la carpeta (aunque haya un prompt de la shell encima), se
+    // lee, pero ni teclas, ni texto, ni `answer`.
+    let r = screen_until(addr, d, &confia, |r| r.get("note").is_some()).await;
     assert!(
         r["note"].as_str().unwrap().contains("trust the folder"),
         "{r}"
@@ -668,7 +709,7 @@ async fn privileged_session_end_to_end() {
     std::fs::create_dir_all(paths.consultas()).unwrap();
     let (shell_only, consultas) = {
         let mut reg = state.registry.lock().await;
-        let mut s = session("shell", &dir("par"), &link, false);
+        let mut s = session("shell", &dir("par"), &link, true);
         s.claude = None;
         let a = reg.add(s).unwrap().id;
         let c = reg
@@ -682,6 +723,29 @@ async fn privileged_session_end_to_end() {
         error_of(&r),
         (400, "only a Claude session can be privileged")
     );
+    // Quitarla, sí (aunque no sea de Claude).
+    let (code, r) = call(addr, "POST", &path(&shell_only), Some(json!({"on": false}))).await;
+    assert_eq!(code, 200, "{r}");
+    assert!(!mark(shell_only.clone()).await);
+    // De parte de una sesión (`X-Nido-Session`), nunca: ni sobre sí misma.
+    for (who, target) in [(d, &normal), (n, &normal), (n, &director)] {
+        let r = call_as(
+            addr,
+            Some(who),
+            "POST",
+            &path(target),
+            Some(json!({"on": true})),
+        )
+        .await;
+        assert_eq!(
+            error_of(&r),
+            (
+                403,
+                "only the user can change the privileged mark, from outside a nido session"
+            )
+        );
+    }
+    assert!(!mark(normal.clone()).await);
     let r = call(addr, "POST", &path(&consultas), Some(json!({"on": true}))).await;
     assert_eq!(
         error_of(&r),
