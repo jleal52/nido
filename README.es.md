@@ -192,12 +192,13 @@ Cada Claude que lanza nido tiene el servidor MCP de nido (`nido mcp`), con estas
   avisarle: `turn_done` (trabajaba y acabó: con el principio de lo último que dijo), `question`
   (espera una respuesta, un permiso o que se apruebe un plan: con la pregunta y sus opciones),
   `started`, `stopped` (con el motivo, si nido lo sabe), `limit` (se paró por el límite de uso, o
-  porque su conversación era de otra cuenta) y `subagent_done` (acabó uno de sus subagentes, en
-  primer o segundo plano). Sin `persistent`, solo se avisa del siguiente; con `persistent: true`,
-  hasta darse de baja o borrarse cualquiera de las dos. El aviso llega por el channel como un
-  mensaje de nido (`from="nido"`, con `event`, `session` y `session_name`), o espera en la bandeja
-  si la sesión está parada. Las suscripciones se guardan en el equipo de la sesión observada (en
-  `<datos>/subscriptions.json`), como mucho 50 por sesión suscrita en cada equipo.
+  porque su conversación era de otra cuenta) y `subagent_done` (acabó uno de sus subagentes, en primer
+  o segundo plano). Sin `persistent`, solo se avisa del siguiente; con `persistent: true`, hasta darse
+  de baja o borrarse cualquiera de las dos. El aviso llega por el channel como un mensaje de nido
+  (`from_id="nido"`, con `event`, `session` y `session_name`; ninguna sesión se puede llamar «nido»),
+  o espera en la bandeja si la sesión está parada. Las suscripciones se guardan en el equipo de la
+  sesión observada (en `<datos>/subscriptions.json`), como mucho 50 por sesión suscrita en cada
+  equipo.
 - `wait_quota`: una sesión que va a pararse porque se le acaba el uso de Claude lo dice antes (con
   una `note` opcional), y nido la despierta una vez cuando la cuenta activa de su equipo vuelve a
   tener uso (por debajo del umbral del cambio automático) y además: nido o tú pasáis a otra cuenta,

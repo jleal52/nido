@@ -485,6 +485,10 @@ const TABLE: &[(&str, &str)] = &[
         "esa sesión no puede recibir avisos: no tiene channel ({})",
         "that session cannot receive notices: it has no channel ({0})",
     ),
+    (
+        "el nombre {} está reservado: lo usa nido para sus avisos",
+        "the name {0} is reserved: nido uses it for its notices",
+    ),
     // quota_wait.rs
     (
         "wait_quota solo vale para la sesión que la llama",

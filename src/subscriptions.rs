@@ -1135,17 +1135,18 @@ pub fn spawn(st: Arc<AppState>) {
 /// La foto de cada sesión de aquí (de la lista que publica el escaneo y del registro), y las
 /// que hay en el registro.
 pub(crate) async fn snaps(st: &AppState) -> (Vec<Snap>, HashSet<String>) {
+    // Primero el registro y luego la lista, con el registro cogido: el escaneo sella `finished`
+    // y publica la lista sin soltarlo, así que las dos son de la misma pasada.
+    let reg = st.registry.lock().await;
     let views: Vec<crate::server::SessionView> = st.views.borrow().sessions.clone();
-    let (finished, ids): (HashMap<String, u64>, HashSet<String>) = {
-        let reg = st.registry.lock().await;
-        (
-            reg.sessions()
-                .iter()
-                .map(|s| (s.id.clone(), s.finished))
-                .collect(),
-            reg.sessions().iter().map(|s| s.id.clone()).collect(),
-        )
-    };
+    let (finished, ids): (HashMap<String, u64>, HashSet<String>) = (
+        reg.sessions()
+            .iter()
+            .map(|s| (s.id.clone(), s.finished))
+            .collect(),
+        reg.sessions().iter().map(|s| s.id.clone()).collect(),
+    );
+    drop(reg);
     let snaps = views
         .iter()
         .map(|v| {

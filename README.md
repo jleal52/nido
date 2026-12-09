@@ -197,15 +197,15 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
 - `subscribe`, `unsubscribe` and `subscriptions`: a session asks nido to tell it when something
   happens to another one (on any computer in the group), so it doesn't depend on the other one
   remembering to tell it: `turn_done` (it was working and finished: with the start of its last
-  message), `question` (it waits for an answer, a permission or a plan approval: with the question
-  and its options), `started`, `stopped` (with the reason, if nido knows it), `limit` (it stopped
-  at the usage limit, or because its conversation belongs to another account) and `subagent_done`
-  (one of its subagents finished, in the foreground or the background). Without `persistent`,
-  only the next event is told; with `persistent: true`, until it unsubscribes or either session
-  is deleted. The notice arrives through the channel as a message from nido (`from="nido"`, with
-  `event`, `session` and `session_name`), or waits in the inbox if the session is stopped. The
-  subscriptions are kept on the computer of the watched session (in `<data>/subscriptions.json`),
-  at most 50 per subscribed session on each computer.
+  message), `question` (it waits for an answer, a permission or a plan approval: with the question and
+  its options), `started`, `stopped` (with the reason, if nido knows it), `limit` (it stopped at the
+  usage limit, or because its conversation belongs to another account) and `subagent_done` (one of its
+  subagents finished, in the foreground or the background). Without `persistent`, only the next event
+  is told; with `persistent: true`, until it unsubscribes or either session is deleted. The notice
+  arrives through the channel as a message from nido (`from_id="nido"`, with `event`, `session` and
+  `session_name`), or waits in the inbox if the session is stopped. The subscriptions are kept on the
+  computer of the watched session (in `<data>/subscriptions.json`), at most 50 per subscribed session
+  on each computer.
 - `wait_quota`: a session that is about to stop because its Claude usage is running out says so
   first (with an optional `note`), and nido wakes it once when the active account of its
   computer has usage again (below the automatic switch's threshold) and also: nido or you switch

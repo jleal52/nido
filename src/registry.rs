@@ -110,6 +110,8 @@ pub enum RegistryError {
     BadFolder(String),
     NameTaken(String),
     NotFound(String),
+    /// «nido»: es quien firma sus avisos (`from="nido"`); una sesión no se puede llamar así.
+    Reserved(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -127,6 +129,12 @@ impl std::fmt::Display for RegistryError {
             }
             RegistryError::NameTaken(n) => write!(f, "ya hay una sesión llamada {n:?}"),
             RegistryError::NotFound(n) => write!(f, "no hay ninguna sesión {n:?}"),
+            RegistryError::Reserved(n) => {
+                write!(
+                    f,
+                    "el nombre {n:?} está reservado: lo usa nido para sus avisos"
+                )
+            }
         }
     }
 }
@@ -137,6 +145,13 @@ impl From<io::Error> for RegistryError {
     fn from(e: io::Error) -> Self {
         RegistryError::Io(e)
     }
+}
+
+/// El nombre con el que nido firma sus avisos: ninguna sesión se puede llamar así.
+pub const RESERVED_NAME: &str = "nido";
+
+fn reserved(name: &str) -> bool {
+    name.eq_ignore_ascii_case(RESERVED_NAME)
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -240,6 +255,9 @@ impl Registry {
         if !valid_name(&session.name) {
             return Err(RegistryError::BadName(session.name));
         }
+        if reserved(&session.name) {
+            return Err(RegistryError::Reserved(session.name));
+        }
         if self.by_name(&session.name).is_some() {
             return Err(RegistryError::NameTaken(session.name));
         }
@@ -269,6 +287,9 @@ impl Registry {
         if updated.name != self.sessions[idx].name {
             if !valid_name(&updated.name) {
                 return Err(RegistryError::BadName(updated.name));
+            }
+            if reserved(&updated.name) {
+                return Err(RegistryError::Reserved(updated.name));
             }
             if self.by_name(&updated.name).is_some() {
                 return Err(RegistryError::NameTaken(updated.name));
@@ -470,6 +491,18 @@ mod tests {
             r.update(&a.id, |s| s.name = "dos".into()),
             Err(RegistryError::NameTaken(_))
         ));
+        // «nido» firma los avisos de nido: ninguna sesión se llama así.
+        for n in ["nido", "Nido"] {
+            assert!(matches!(r.add(session(n)), Err(RegistryError::Reserved(_))));
+            assert!(matches!(
+                r.update(&a.id, |s| s.name = n.into()),
+                Err(RegistryError::Reserved(_))
+            ));
+        }
+        assert_eq!(
+            crate::i18n::english(&RegistryError::Reserved("nido".into()).to_string()),
+            "the name \"nido\" is reserved: nido uses it for its notices"
+        );
         r.update(&a.id, |s| s.autostart = false).unwrap();
         r.update(&a.id, |s| s.folder = Some("Trabajo".into()))
             .unwrap();
