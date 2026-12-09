@@ -421,6 +421,22 @@ impl Accounts {
         self.inner.lock().await.timing.resumed_ms = Some(oauth::now_ms());
     }
 
+    /// La cuenta que usa Claude ahora y si tiene cupo (ver [`quota_of`]). `None` si no se sabe
+    /// cuál es, o con las cuentas apagadas.
+    pub async fn quota(&self) -> Option<Quota> {
+        if disabled() {
+            return None;
+        }
+        let active = self.active_number().await?;
+        let inner = self.inner.lock().await;
+        quota_of(
+            &inner.file.accounts,
+            Some(active),
+            &inner.timing.exhausted,
+            now_s() as f64,
+        )
+    }
+
     /// Con el cambio automático encendido, un aviso de límite reciente (de menos de
     /// [`NOTICE_MAX_AGE_MS`]; sin hora no se sabe) da la activa por agotada, sin esperar a medirla,
     /// y se pasa a la siguiente. Si es de antes del último cambio (o de los
@@ -1684,6 +1700,46 @@ fn spent(u: &Usage, now: f64) -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// La cuenta activa y su cupo, como lo ve `wait_quota`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quota {
+    pub number: u32,
+    /// Su alias, o si no tiene, su correo.
+    pub name: String,
+    /// Tiene cupo con el criterio del cambio automático (lo más gastado por debajo del
+    /// [`AUTO_PCT`]); `None` si no se sabe (sin medida reciente, o hay que volver a entrar).
+    pub room: Option<bool>,
+    /// Cuándo se midió (segundos desde 1970).
+    pub measured_at: Option<u64>,
+}
+
+/// El cupo de la cuenta `active`: sin él si una sesión la vio agotada (hasta su reinicio) o si
+/// su medida reciente llega al [`AUTO_PCT`]; con él si la medida reciente queda por debajo (las
+/// ventanas reiniciadas desde entonces no cuentan); sin saberlo con una medida vieja o ninguna.
+fn quota_of(
+    accounts: &[Saved],
+    active: Option<u32>,
+    exhausted: &HashMap<u32, f64>,
+    now: f64,
+) -> Option<Quota> {
+    let a = accounts.iter().find(|a| Some(a.number) == active)?;
+    let fresh = a.usage_at.is_some_and(|t| now - t as f64 <= FRESH_S as f64);
+    let room = if exhausted.get(&a.number).is_some_and(|until| *until > now) {
+        Some(false)
+    } else {
+        a.usage
+            .as_ref()
+            .filter(|_| fresh && !a.relogin)
+            .map(|u| spent(u, now).is_none_or(|p| p < AUTO_PCT))
+    };
+    Some(Quota {
+        number: a.number,
+        name: a.alias.clone().unwrap_or_else(|| a.email.clone()),
+        room,
+        measured_at: a.usage_at,
+    })
+}
+
 /// Apunta una medida de una cuenta (cuándo y lo más gastado); se quedan las dos últimas.
 fn add_sample(t: &mut Timing, number: u32, at: f64, pct: f64) {
     let s = t.samples.entry(number).or_default();
@@ -2352,6 +2408,65 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_quota_of_the_active_account() {
+        let now = 1_800_000_000u64; // 2027-01-15T08:00:00Z
+        let later = "2027-01-15T10:00:00Z";
+        let gone = "2027-01-15T07:00:00Z";
+        let measured = |mut a: Saved, at: u64| {
+            a.usage_at = Some(at);
+            a.email = format!("c{}@example.com", a.number);
+            a
+        };
+        let mut low = measured(acc(1, 40.0, 50.0, later), now - 60);
+        low.alias = Some("trabajo".into());
+        let full = measured(acc(2, 99.5, 50.0, later), now - 60);
+        let reset = measured(acc(3, 100.0, 60.0, gone), now - 60);
+        let stale = measured(acc(4, 10.0, 10.0, later), now - FRESH_S - 1);
+        let unmeasured = acc(5, 0.0, 0.0, later);
+        let mut relogin = measured(acc(6, 10.0, 10.0, later), now - 60);
+        relogin.relogin = true;
+        let list = vec![
+            low,
+            full,
+            reset,
+            stale,
+            Saved {
+                usage: None,
+                ..unmeasured
+            },
+            relogin,
+        ];
+        let none = HashMap::new();
+        let q = |n: u32, ex: &HashMap<u32, f64>| quota_of(&list, Some(n), ex, now as f64);
+        assert_eq!(
+            q(1, &none),
+            Some(Quota {
+                number: 1,
+                name: "trabajo".into(),
+                room: Some(true),
+                measured_at: Some(now - 60),
+            })
+        );
+        assert_eq!(q(2, &none).unwrap().name, "c2@example.com");
+        assert_eq!(q(2, &none).unwrap().room, Some(false), "al límite");
+        assert_eq!(
+            q(3, &none).unwrap().room,
+            Some(true),
+            "la ventana llena ya se reinició"
+        );
+        assert_eq!(q(4, &none).unwrap().room, None, "medida vieja: no se sabe");
+        assert_eq!(q(5, &none).unwrap().room, None, "sin medir");
+        assert_eq!(q(6, &none).unwrap().room, None, "hay que volver a entrar");
+        // Agotada según una sesión, hasta su reinicio: sin cupo aunque la medida diga otra cosa.
+        let ex = HashMap::from([(1, now as f64 + 600.0)]);
+        assert_eq!(q(1, &ex).unwrap().room, Some(false));
+        let past = HashMap::from([(1, now as f64 - 1.0)]);
+        assert_eq!(q(1, &past).unwrap().room, Some(true));
+        assert_eq!(quota_of(&list, None, &none, now as f64), None);
+        assert_eq!(quota_of(&list, Some(9), &none, now as f64), None);
     }
 
     #[test]
