@@ -517,6 +517,10 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     // la ha creado en una sesión que nunca arrancó). La de una sesión que no está en el registro,
     // no: borrada, no reaparece.
     let _ = std::fs::create_dir_all(paths.session_state(id));
+    // Una de utebo/ia sin la clave en este equipo no arranca: que se sepa por qué.
+    if let Some(Err(why)) = nido::utebo::session_env(&paths, &session) {
+        return quit(why.to_owned());
+    }
     let mut cfg = launch::holder_config(&paths, &session, 120, 40);
     cfg.ready_file = Some((launch::ready_path(&paths, id), token.clone()));
     // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.

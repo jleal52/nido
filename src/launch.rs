@@ -175,6 +175,7 @@ fn passthrough_env() -> Vec<(String, String)> {
         "LC_ALL",
         "NIDO_HOME",
         "NIDO_EXE",
+        crate::utebo::URL_ENV,
     ]
     .iter()
     .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
@@ -646,6 +647,9 @@ pub fn transcript_exists(config_dir: &Path, session_id: &str) -> bool {
     projects.flatten().any(|p| p.path().join(&file).is_file())
 }
 
+/// Lo que corre la shell de login: el programa en su lugar.
+const SHELL_EXEC: &str = "exec \"$@\"";
+
 /// La orden pasa por la shell del usuario como login interactiva (`bash -lic 'exec "$@"' …`):
 /// así tiene el mismo entorno que en una terminal normal (nvm, bun, go… en `.bashrc` y
 /// `.profile`), y con `exec` la shell se convierte en el programa, sin quedarse en medio.
@@ -659,7 +663,7 @@ pub fn login_shell_wrap(argv: Vec<String>) -> Vec<String> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/bash".into());
-    let mut out = vec![shell, "-lic".into(), "exec \"$@\"".into(), "nido".into()];
+    let mut out = vec![shell, "-lic".into(), SHELL_EXEC.into(), "nido".into()];
     out.extend(argv);
     out
 }
@@ -763,12 +767,25 @@ pub fn holder_config(paths: &Paths, session: &Session, cols: u16, rows: u16) -> 
         argv = claude::with_isolation(&argv);
     }
     argv = claude::with_secrets_guard(&argv, &rules);
+    let mut argv = login_shell_wrap(argv);
+    // Una de utebo/ia: el entorno del script `claude-ia`, con la clave (si falta, el guardián no
+    // la arranca: ver `utebo::session_env`), y sin la clave de la API de Anthropic del usuario,
+    // tampoco la que ponga el perfil de la shell de login.
+    let mut env_remove = Vec::new();
+    if let Some(Ok(utebo)) = crate::utebo::session_env(paths, session) {
+        env.extend(utebo);
+        env_remove.extend(crate::utebo::UNSET.map(str::to_owned));
+        if cfg!(unix) && argv.get(2).is_some_and(|a| a == SHELL_EXEC) {
+            argv[2] = format!("unset {}; {SHELL_EXEC}", crate::utebo::UNSET.join(" "));
+        }
+    }
     HolderConfig {
         id: session.id.clone(),
         cwd: session.cwd.clone(),
-        argv: login_shell_wrap(argv),
+        argv,
         channel,
         env,
+        env_remove,
         socket: paths.socket(&session.id),
         history_file: Some(paths.history(&session.id)),
         history_max: 8 * 1024 * 1024,
@@ -1133,6 +1150,129 @@ mod tests {
         let cfg = holder_config(&p, &claude_session(true), 80, 24);
         assert!(!cfg.channel);
         assert!(cfg.argv.ends_with(&["bash".to_string()]));
+    }
+
+    /// Una sesión de utebo/ia, como la crea la API: su configuración en `~/.claude-ia`.
+    fn utebo_session(p: &Paths) -> Session {
+        let mut s = claude_session(false);
+        s.provider = Some(crate::utebo::Provider::Utebo {
+            model: "glm".into(),
+        });
+        s.claude.as_mut().unwrap().config_dir = Some(crate::utebo::config_dir(&p.home));
+        s
+    }
+
+    const UTEBO_KEY: &str = "sk-utebo-clave-de-prueba";
+
+    fn save_utebo_key(p: &Paths) {
+        let secrets = std::sync::Arc::new(crate::secrets::Store::new(p.state.join("secrets")));
+        crate::utebo::Utebo::new(&p.state, secrets, "http://127.0.0.1:9".into())
+            .set_key(UTEBO_KEY, 1)
+            .unwrap();
+    }
+
+    fn env_of<'a>(cfg: &'a HolderConfig, k: &str) -> Option<&'a str> {
+        cfg.env
+            .iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Una sesión de utebo/ia arranca con el entorno del script `claude-ia` y la clave solo en
+    /// él (nunca en la orden), con el MCP, el channel y las reglas de los secretos de siempre.
+    /// Sin clave no arranca, y se dice por qué.
+    #[test]
+    fn utebo_sessions_launch_with_their_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let s = utebo_session(&p);
+        // Sin clave: el guardián no la arranca.
+        assert_eq!(
+            crate::utebo::session_env(&p, &s).unwrap().unwrap_err(),
+            crate::utebo::MISSING_KEY
+        );
+        let cfg = holder_config(&p, &s, 80, 24);
+        assert_eq!(env_of(&cfg, "ANTHROPIC_AUTH_TOKEN"), None);
+        // Una de Claude, sin nada de esto.
+        assert!(crate::utebo::session_env(&p, &claude_session(false)).is_none());
+        let plain = holder_config(&p, &claude_session(false), 80, 24);
+        assert_eq!(env_of(&plain, "ANTHROPIC_BASE_URL"), None);
+        assert!(plain.env_remove.is_empty());
+
+        save_utebo_key(&p);
+        let cfg = holder_config(&p, &s, 80, 24);
+        let dir = crate::utebo::config_dir(&p.home);
+        assert_eq!(
+            env_of(&cfg, "CLAUDE_CONFIG_DIR"),
+            Some(dir.to_str().unwrap())
+        );
+        assert_eq!(env_of(&cfg, "ANTHROPIC_AUTH_TOKEN"), Some(UTEBO_KEY));
+        assert_eq!(
+            env_of(&cfg, "ANTHROPIC_BASE_URL").unwrap(),
+            crate::utebo::base_url()
+        );
+        for k in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        ] {
+            assert_eq!(env_of(&cfg, k), Some("glm"), "{k}");
+        }
+        for k in [
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        ] {
+            assert_eq!(env_of(&cfg, k), Some("chat-fast"), "{k}");
+        }
+        assert_eq!(
+            env_of(&cfg, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+            Some("1")
+        );
+        // Sin la clave de la API de Anthropic que tuviera el usuario: ni la del gestor ni la que
+        // ponga su perfil de la shell.
+        assert_eq!(cfg.env_remove, ["ANTHROPIC_API_KEY"]);
+        if cfg!(unix) {
+            assert_eq!(
+                cfg.argv[1..3],
+                ["-lic", "unset ANTHROPIC_API_KEY; exec \"$@\""]
+            );
+        }
+        // La clave, en ningún argumento.
+        assert!(
+            !cfg.argv.iter().any(|a| a.contains(UTEBO_KEY)),
+            "{:?}",
+            cfg.argv
+        );
+        // Lo de nido, igual que en las demás.
+        let rules = claude::secrets_rules(&p.state.join("secrets"));
+        let launched = claude::with_secrets_guard(&claude::with_nido_mcp(&s.argv, true), &rules);
+        assert!(cfg.argv.ends_with(&launched), "{:?}", cfg.argv);
+        assert!(cfg.channel);
+
+        // Al retomarla, su conversación está en `~/.claude-ia`.
+        let proj = dir.join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sid-1.jsonl"), "{}").unwrap();
+        let cfg = holder_config(&p, &s, 80, 24);
+        let at = cfg.argv.iter().position(|a| a == "claude").unwrap();
+        assert!(
+            cfg.argv[at..]
+                .windows(2)
+                .any(|w| w == ["--resume", "sid-1"])
+        );
+        assert_eq!(env_of(&cfg, "ANTHROPIC_AUTH_TOKEN"), Some(UTEBO_KEY));
+        assert_eq!(
+            env_of(&cfg, "CLAUDE_CONFIG_DIR"),
+            Some(dir.to_str().unwrap())
+        );
+        // Un modelo que no se puede poner en el entorno: el de por defecto.
+        let mut odd = s.clone();
+        odd.provider = Some(crate::utebo::Provider::Utebo {
+            model: "a b".into(),
+        });
+        let cfg = holder_config(&p, &odd, 80, 24);
+        assert_eq!(env_of(&cfg, "ANTHROPIC_MODEL"), Some("coder"));
     }
 
     /// La sesión «consultas» de la voz, como la crea la web: en su carpeta y sin orden.

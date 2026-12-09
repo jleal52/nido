@@ -528,6 +528,59 @@ impl Utebo {
     }
 }
 
+/// Lo que se quita del entorno de una sesión de utebo/ia: la clave de la API de Anthropic que
+/// tuviera el usuario ganaría a la de utebo/ia (el script hace `unset`).
+pub const UNSET: [&str; 1] = ["ANTHROPIC_API_KEY"];
+
+/// El entorno con el que arranca una sesión de utebo/ia (`None`: no es de utebo/ia), como el
+/// script `claude-ia`, con la clave leída ahora del secreto; sin clave, por qué no arranca. Solo
+/// para el entorno del proceso: la clave no va nunca en la orden.
+pub fn session_env(
+    paths: &crate::launch::Paths,
+    session: &crate::registry::Session,
+) -> Option<Result<Vec<(String, String)>, &'static str>> {
+    let provider = session.provider.as_ref()?;
+    session.claude.as_ref()?;
+    let secrets = crate::secrets::Store::new(paths.state.join("secrets"));
+    let Some(key) = read_key(&secrets) else {
+        return Some(Err(MISSING_KEY));
+    };
+    let dir = session
+        .claude
+        .as_ref()
+        .and_then(|l| l.config_dir.clone())
+        .unwrap_or_else(|| config_dir(&paths.home));
+    let model = Some(provider.model())
+        .filter(|m| valid_model(m))
+        .unwrap_or(DEFAULT_MODEL);
+    let mut env = vec![
+        (
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            dir.to_string_lossy().into_owned(),
+        ),
+        ("ANTHROPIC_BASE_URL".to_owned(), base_url()),
+        ("ANTHROPIC_AUTH_TOKEN".to_owned(), key),
+    ];
+    for k in [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    ] {
+        env.push((k.to_owned(), model.to_owned()));
+    }
+    for k in [
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ] {
+        env.push((k.to_owned(), FAST_MODEL.to_owned()));
+    }
+    env.push((
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
+        "1".to_owned(),
+    ));
+    Some(Ok(env))
+}
+
 /// La clave guardada en estos secretos, si la hay.
 fn read_key(secrets: &crate::secrets::Store) -> Option<String> {
     let path = secrets.remembered(KEY_SECRET, crate::registry::now_ms())?;

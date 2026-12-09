@@ -107,6 +107,7 @@ fn config(dir: &Path) -> HolderConfig {
         cwd: dir.to_owned(),
         argv: vec!["bash".into(), "--norc".into(), "--noprofile".into()],
         env: vec![("PS1".into(), "$ ".into())],
+        env_remove: vec![],
         socket: dir.join("run/prueba.sock"),
         history_file: Some(dir.join("state/history.ans")),
         history_max: 1 << 20,
@@ -141,6 +142,29 @@ async fn a_late_client_sees_what_the_first_one_did() {
     assert_eq!(a.wait_exit().await, Some(3));
     assert_eq!(holder.await.unwrap().unwrap(), Some(3));
     assert!(!socket.exists(), "el socket debería haberse borrado");
+}
+
+/// Lo que se quita (`env_remove`) no lo hereda el programa, aunque lo tenga el guardián; lo
+/// que se pone (`env`), sí.
+#[tokio::test]
+async fn the_program_does_not_inherit_what_is_removed() {
+    let _limit = nido::watchdog::limit(std::time::Duration::from_secs(60));
+    // Una variable solo de esta prueba: las demás no la miran.
+    unsafe { std::env::set_var("NIDO_PRUEBA_QUITAR", "heredada") };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.env_remove = vec!["NIDO_PRUEBA_QUITAR".into()];
+    cfg.env.push(("NIDO_PRUEBA_PUESTA".into(), "puesta".into()));
+    let socket = cfg.socket.clone();
+    let holder = tokio::spawn(holder::run(cfg));
+    let (mut c, _) = Client::connect(&socket, Role::Driver, 80, 24).await;
+    c.type_line("echo \"[${NIDO_PRUEBA_QUITAR:-nada}|${NIDO_PRUEBA_PUESTA:-nada}]-$((1+1))\"")
+        .await;
+    c.wait_for("]-2").await;
+    assert!(c.seen.contains("[nada|puesta]-2"), "{:?}", c.seen);
+    c.type_line("exit").await;
+    assert_eq!(c.wait_exit().await, Some(0));
+    holder.await.unwrap().unwrap();
 }
 
 #[tokio::test]
