@@ -265,7 +265,7 @@ fn norm(s: &str) -> String {
 }
 
 /// Sin los colores (la pantalla llega con secuencias SGR).
-fn strip_sgr(s: &str) -> String {
+pub(crate) fn strip_sgr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1731,6 +1731,14 @@ pub enum Unread {
 /// historiales enteros.
 pub const LAUNCH_CAP: usize = 256 * 1024;
 
+fn unread(e: Unread) -> String {
+    match e {
+        Unread::Slow => "la sesión no contesta",
+        Unread::Closed => "la sesión se ha cerrado",
+    }
+    .into()
+}
+
 /// La pantalla de una sesión, a través de su guardián: leerla y teclear.
 pub struct Screen<R, W> {
     rd: R,
@@ -1753,12 +1761,41 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
         self.read().await
     }
 
+    /// La pantalla tal cual y dónde está el cursor (fila y columna, desde 1): `None` con un
+    /// guardián de antes, que no lo sabe dar.
+    pub async fn screen_cursor(&mut self) -> Result<(String, Option<(u16, u16)>), String> {
+        let t = self
+            .request(HistoryRequest {
+                all: false,
+                screen: true,
+                launch: None,
+                cursor: true,
+            })
+            .await
+            .map_err(unread)?;
+        let (at, text) = proto::split_cursor(&t);
+        Ok((text.to_owned(), at))
+    }
+
+    /// El historial desde la última vez que el programa lo mandó borrar, con la pantalla al final.
+    pub async fn history(&mut self) -> Result<String, String> {
+        self.request(HistoryRequest {
+            all: false,
+            screen: false,
+            launch: None,
+            cursor: false,
+        })
+        .await
+        .map_err(unread)
+    }
+
     /// La pantalla, diciendo si la sesión se cerró o solo tardó (ver `Unread`).
     pub async fn look(&mut self) -> Result<String, Unread> {
         self.request(HistoryRequest {
             all: false,
             screen: true,
             launch: None,
+            cursor: false,
         })
         .await
     }
@@ -1770,13 +1807,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Screen<R, W> {
     }
 
     async fn read(&mut self) -> Result<String, String> {
-        self.look().await.map_err(|e| {
-            match e {
-                Unread::Slow => "la sesión no contesta",
-                Unread::Closed => "la sesión se ha cerrado",
-            }
-            .into()
-        })
+        self.look().await.map_err(unread)
     }
 
     async fn request(&mut self, req: HistoryRequest) -> Result<String, Unread> {
@@ -3658,9 +3689,335 @@ async fn questions<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+// ---------- Pulsaciones (`keys` y `type` de una sesión privilegiada) ----------
+
+/// Un paso de `keys`: una tecla con nombre (`{"key": "Esc"}`, ver [`key_bytes`]) o un trozo de
+/// texto literal (`{"text": "/mcp"}`), uno de los dos.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyStep {
+    pub key: Option<String>,
+    pub text: Option<String>,
+}
+
+/// Cuántos pasos lleva `keys` como mucho (con su pausa, ver [`KEY_PAUSE`], caben de sobra en lo
+/// que espera otro equipo: `server::peer_wait`).
+pub const MAX_KEY_STEPS: usize = 64;
+/// Lo más que pueden sumar los trozos de texto de `keys`.
+pub const MAX_KEY_TEXT: usize = 4 * 1024;
+/// La pausa tras cada paso de `keys`: un Esc pegado a lo siguiente se leería como Alt+tecla.
+pub const KEY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Lo que manda el terminal con la tecla `name` (sin mirar mayúsculas): `Enter`, `Esc`, `Tab`,
+/// `Shift+Tab`, `Up`, `Down`, `Left`, `Right`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`,
+/// `PageDown`, `Space` y `Ctrl+<letra>` (menos `Ctrl+Z`, que suspendería el programa; ni
+/// `Ctrl+\`, que lo mataría).
+pub fn key_bytes(name: &str) -> Option<Vec<u8>> {
+    let n = name.trim().to_ascii_lowercase();
+    let fixed: &[u8] = match n.as_str() {
+        "enter" => b"\r",
+        "esc" | "escape" => b"\x1b",
+        "tab" => b"\t",
+        "shift+tab" => SHIFT_TAB,
+        "up" => UP,
+        "down" => DOWN,
+        "right" => b"\x1b[C",
+        "left" => b"\x1b[D",
+        "backspace" => b"\x7f",
+        "delete" => b"\x1b[3~",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        "pageup" => b"\x1b[5~",
+        "pagedown" => b"\x1b[6~",
+        "space" => b" ",
+        _ => {
+            let letter = n.strip_prefix("ctrl+")?;
+            let [c] = letter.as_bytes() else { return None };
+            // Ctrl+Z no: suspendería Claude (o lo que haya en su terminal).
+            return (c.is_ascii_lowercase() && *c != b'z').then(|| vec![c - b'a' + 1]);
+        }
+    };
+    Some(fixed.to_vec())
+}
+
+/// Los pasos de `keys`, cada uno con lo que se manda: las teclas por su nombre y el texto sin
+/// caracteres de control (para Enter, Esc… están las teclas con nombre). Se comprueba todo antes
+/// de mandar nada.
+pub fn key_steps(steps: &[KeyStep]) -> Result<Vec<Vec<u8>>, String> {
+    if steps.is_empty() {
+        return Err("faltan las teclas".into());
+    }
+    if steps.len() > MAX_KEY_STEPS {
+        return Err(format!("más de {MAX_KEY_STEPS} pasos de teclas"));
+    }
+    let mut total = 0;
+    steps
+        .iter()
+        .map(|s| match (&s.key, &s.text) {
+            (Some(k), None) => key_bytes(k).ok_or_else(|| format!("tecla desconocida: «{k}»")),
+            (None, Some(t)) => {
+                let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+                if clean.is_empty() {
+                    return Err("un trozo de texto vacío o solo con caracteres de control".into());
+                }
+                total += clean.len();
+                if total > MAX_KEY_TEXT {
+                    return Err(format!("el texto pasa de {} KB", MAX_KEY_TEXT / 1024));
+                }
+                Ok(clean.into_bytes())
+            }
+            _ => Err("cada paso lleva key o text, uno de los dos".into()),
+        })
+        .collect()
+}
+
+/// Lo que se apunta en el registro de unas teclas: sus nombres y, de cada texto, solo cuántos
+/// caracteres lleva (puede ser algo privado).
+pub fn keys_summary(steps: &[KeyStep]) -> String {
+    steps
+        .iter()
+        .map(|s| match (&s.key, &s.text) {
+            (Some(k), _) => k.trim().to_owned(),
+            (_, Some(t)) => format!("texto de {} caracteres", t.chars().count()),
+            _ => "?".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// La pregunta de confiar en la carpeta es solo del usuario: con ella en pantalla, ni teclas ni
+/// texto de otra sesión.
+pub const TRUST_KEYS: &str =
+    "la pantalla pregunta si confiar en la carpeta: eso solo lo contesta el usuario";
+
+/// Lo que dice `keys` o `type` de una privilegiada si en la pantalla no se ve ni la caja de
+/// Claude ni un menú suyo.
+pub const NOT_READY: &str = "Claude aún no está listo: no se ve su caja de escribir ni un menú";
+
+/// ¿Pregunta la pantalla si confiar en la carpeta? Para lo que hace una privilegiada: como
+/// [`trust_screen`], pero en toda la pantalla y no solo en las filas del arranque (un prompt de
+/// la shell encima, como `❯ claude`, las cortaría). Falla cerrada: si una conversación cita esas
+/// frases, solo se niega.
+pub fn trust_anywhere(screen: &str) -> bool {
+    let screen = strip_sgr(screen);
+    let has = |words: &[&str]| words.iter().any(|t| screen.contains(t));
+    has(&[
+        "trust this folder",
+        "Yes, I trust",
+        "Quick safety check",
+        "Accessing workspace",
+        "trust the files in this folder",
+    ]) || (has(&["Yes, proceed"]) && has(&["trust"]))
+}
+
+/// ¿Se pueden mandar teclas o texto de una privilegiada a esta pantalla? Nunca con la pregunta
+/// de confiar en la carpeta ([`trust_anywhere`]), ni con el aviso de los channels del arranque
+/// (lo acepta nido). Si no, con la caja de escribir de Claude o un menú suyo a la vista; o si ya
+/// se vio la caja con este guardián (`seen_box`, que se pone aquí al verla): desde entonces es
+/// Claude, y sus diálogos que no se reconocen como menú (`/config`, `/mcp`…) también valen.
+/// `Esc` (`esc`) vale siempre que no esté la pregunta de la carpeta: es lo que cierra esos
+/// diálogos.
+pub fn ready_for_keys(screen: &str, esc: bool, seen_box: &mut bool) -> Result<(), &'static str> {
+    if trust_anywhere(screen) {
+        return Err(TRUST_KEYS);
+    }
+    if channels_warning(screen).is_some() {
+        return Err(NOT_READY);
+    }
+    let plain = strip_sgr(screen);
+    let lines: Vec<&str> = plain.lines().collect();
+    if prompt_box(&lines).is_some() {
+        *seen_box = true;
+        return Ok(());
+    }
+    if esc || *seen_box || parse(screen).is_some() {
+        Ok(())
+    } else {
+        Err(NOT_READY)
+    }
+}
+
+/// Las veces que se mira la pantalla, con [`KEY_PAUSE`] entre medias, mientras Claude no se ve
+/// listo ([`NOT_READY`]): un repintado a medias no corta unas teclas ya empezadas. Con la
+/// pregunta de confiar en la carpeta, a la primera.
+const READY_TRIES: usize = 3;
+
+/// [`ready_for_keys`] con la pantalla de ahora, dándole a Claude unos repintados
+/// ([`READY_TRIES`]) si no se le ve listo.
+pub async fn wait_ready<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+    esc: bool,
+    seen_box: &mut bool,
+) -> Result<(), String> {
+    let mut tries = 1;
+    loop {
+        match ready_for_keys(&scr.read().await?, esc, seen_box) {
+            Err(NOT_READY) if tries < READY_TRIES => {
+                tries += 1;
+                tokio::time::sleep(KEY_PAUSE).await;
+            }
+            r => return r.map_err(str::to_owned),
+        }
+    }
+}
+
+/// Manda los pasos de `keys` (de [`key_steps`]), cada uno en su trama y con su pausa. Antes de
+/// cada uno mira que se pueda ([`wait_ready`]; `seen_box`, si ya se vio la caja de Claude con
+/// este guardián: se pone al verla).
+pub async fn press<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut Screen<R, W>,
+    steps: &[Vec<u8>],
+    seen_box: &mut bool,
+) -> Result<(), String> {
+    for bytes in steps {
+        wait_ready(scr, bytes.as_slice() == b"\x1b", seen_box).await?;
+        scr.keys(bytes).await?;
+        tokio::time::sleep(KEY_PAUSE).await;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La pregunta de confiar en la carpeta bajo un prompt de la shell (`❯ claude`): las filas
+    /// del arranque se cortan en él y `trust_screen` no la ve; lo de una privilegiada, sí.
+    #[test]
+    fn the_trust_question_under_a_shell_prompt() {
+        let path = format!(
+            "{}/tests/pantallas/confianza.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let trust = std::fs::read_to_string(path).unwrap();
+        let under = format!("❯ claude\n{trust}");
+        assert!(trust_screen(&trust) && trust_anywhere(&trust));
+        assert!(
+            !trust_screen(&under),
+            "si esto cambia, la prueba ya no mira lo que debe"
+        );
+        assert!(trust_anywhere(&under));
+        // Ni con `Esc`, ni habiendo visto ya la caja.
+        for (esc, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+            for s in [&under, &trust] {
+                let mut seen = seen;
+                assert_eq!(ready_for_keys(s, esc, &mut seen), Err(TRUST_KEYS));
+            }
+        }
+    }
+
+    /// Cuándo valen las teclas de una privilegiada (sin la pregunta de la carpeta).
+    #[test]
+    fn when_keys_may_go() {
+        let ready = |s: &str, esc: bool, seen: bool| {
+            let mut seen = seen;
+            (ready_for_keys(s, esc, &mut seen), seen)
+        };
+        // La caja de Claude, sí (y queda apuntado que se vio).
+        let caja = "Claude\n\n────────────────\n❯ \n────────────────\n";
+        assert_eq!(ready(caja, false, false), (Ok(()), true));
+        // Un menú suyo, sí.
+        let path = format!("{}/tests/pantallas/permiso.txt", env!("CARGO_MANIFEST_DIR"));
+        let permiso = std::fs::read_to_string(path).unwrap();
+        assert_eq!(ready(&permiso, false, false), (Ok(()), false));
+        // Otra cosa (la shell, un diálogo que no es menú), solo si ya se vio la caja; `Esc`,
+        // siempre.
+        let dialogo = "Ajustes\n  Tema: oscuro\n  Esc para cerrar\n";
+        for s in ["usuario@equipo:~$ ", "❯ claude\n", dialogo] {
+            assert_eq!(ready(s, false, false), (Err(NOT_READY), false), "{s}");
+            assert_eq!(ready(s, false, true), (Ok(()), true), "{s}");
+            assert_eq!(ready(s, true, false), (Ok(()), false), "{s}");
+        }
+        // El aviso de los channels del arranque, nunca (ni `Esc`): lo acepta nido.
+        let aviso = include_str!("../tests/pantallas/aviso_channels.txt");
+        assert!(channels_warning(aviso).is_some());
+        for (esc, seen) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(ready(aviso, esc, seen).0, Err(NOT_READY));
+        }
+    }
+
+    #[test]
+    fn named_keys_and_their_sequences() {
+        let k = |n: &str| key_bytes(n).unwrap();
+        assert_eq!(k("Enter"), b"\r");
+        assert_eq!(k("Esc"), b"\x1b");
+        assert_eq!(k("Tab"), b"\t");
+        assert_eq!(k("Shift+Tab"), b"\x1b[Z");
+        assert_eq!(k("Up"), b"\x1b[A");
+        assert_eq!(k("Down"), b"\x1b[B");
+        assert_eq!(k("Right"), b"\x1b[C");
+        assert_eq!(k("Left"), b"\x1b[D");
+        assert_eq!(k("Backspace"), b"\x7f");
+        assert_eq!(k("Delete"), b"\x1b[3~");
+        assert_eq!(k("Home"), b"\x1b[H");
+        assert_eq!(k("End"), b"\x1b[F");
+        assert_eq!(k("PageUp"), b"\x1b[5~");
+        assert_eq!(k("PageDown"), b"\x1b[6~");
+        assert_eq!(k("Space"), b" ");
+        assert_eq!(k("Ctrl+C"), [3]);
+        assert_eq!(k("ctrl+a"), [1]);
+        assert_eq!(k("Ctrl+y"), [25]);
+        // Sin mirar mayúsculas, y con espacios a los lados.
+        assert_eq!(k(" ESC "), b"\x1b");
+        for bad in [
+            "", "F1", "Ctrl+", "Ctrl+1", "Ctrl+ab", "Alt+x", "Enterr", "Ctrl+Z", "Ctrl+z",
+            "Ctrl+\\",
+        ] {
+            assert_eq!(key_bytes(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn key_steps_are_keys_or_text_without_control_characters() {
+        let key = |k: &str| KeyStep {
+            key: Some(k.into()),
+            text: None,
+        };
+        let text = |t: &str| KeyStep {
+            key: None,
+            text: Some(t.into()),
+        };
+        assert_eq!(
+            key_steps(&[key("Esc"), text("/mcp"), key("Enter")]).unwrap(),
+            [b"\x1b".to_vec(), b"/mcp".to_vec(), b"\r".to_vec()]
+        );
+        // El texto, sin caracteres de control: un Esc o un Enter colados no van como texto.
+        assert_eq!(
+            key_steps(&[text("a\x1b[201~b\r\nc")]).unwrap(),
+            [b"a[201~bc".to_vec()]
+        );
+        // Mal: nada, los dos, ninguno, una tecla que no existe, texto vacío, demasiados.
+        let both = KeyStep {
+            key: Some("Esc".into()),
+            text: Some("x".into()),
+        };
+        let none = KeyStep {
+            key: None,
+            text: None,
+        };
+        for bad in [
+            vec![],
+            vec![both],
+            vec![none],
+            vec![key("F13")],
+            vec![text("\x1b")],
+            vec![key("Esc"); MAX_KEY_STEPS + 1],
+            vec![text(&"x".repeat(MAX_KEY_TEXT + 1))],
+        ] {
+            assert!(key_steps(&bad).is_err(), "{bad:?}");
+        }
+        assert!(key_steps(&vec![key("Esc"); MAX_KEY_STEPS]).is_ok());
+        // Lo que se apunta: las teclas y cuánto texto, nunca el texto.
+        let s = keys_summary(&[key("Esc"), text("contraseña"), key("Enter")]);
+        assert_eq!(s, "Esc, texto de 10 caracteres, Enter");
+        // El formato del argumento: una lista de objetos, sin campos de más.
+        let parsed: Vec<KeyStep> =
+            serde_json::from_value(serde_json::json!([{"key": "Tab"}, {"text": "hola"}])).unwrap();
+        assert_eq!(parsed, [key("Tab"), text("hola")]);
+        assert!(
+            serde_json::from_value::<Vec<KeyStep>>(serde_json::json!([{"keys": "Tab"}])).is_err()
+        );
+    }
 
     fn screen(name: &str) -> Option<Menu> {
         let path = format!("{}/tests/pantallas/{name}.txt", env!("CARGO_MANIFEST_DIR"));

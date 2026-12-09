@@ -66,6 +66,7 @@ impl Nido {
                 opened_by: None,
                 alerts: vec![],
                 provider: None,
+                privileged: false,
             };
             let id = state.registry.lock().await.add(session).unwrap().id;
             (state, addr, id)

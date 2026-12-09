@@ -38,6 +38,7 @@ fn session(name: &str, cwd: &Path, claude: bool, utebo: bool) -> Session {
         provider: utebo.then(|| nido::utebo::Provider::Utebo {
             model: "glm".into(),
         }),
+        privileged: false,
     }
 }
 

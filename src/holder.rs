@@ -71,6 +71,8 @@ enum Cmd {
         screen: bool,
         /// Solo lo de este arranque, hasta tantos bytes (ver `HistoryRequest::launch`).
         launch: Option<usize>,
+        /// Con `screen`: el cursor delante (`proto::with_cursor`).
+        cursor: bool,
         reply: oneshot::Sender<String>,
     },
     /// Un cliente que se quedó atrás: pantalla entera otra vez y suscripción nueva.
@@ -209,10 +211,17 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(&cfg.cwd);
-    // La contraseña del arranque es del guardián y del gestor, no del programa.
-    for var in ["TMUX", "TMUX_PANE", crate::launch::LAUNCH_ENV]
-        .iter()
-        .chain(CLAUDE_CODE_SESSION_VARS)
+    // La contraseña del arranque es del guardián y del gestor, no del programa. La marca de
+    // privilegiada solo la pone nido (en el entorno de la sesión, `launch::holder_config`): no se
+    // hereda.
+    for var in [
+        "TMUX",
+        "TMUX_PANE",
+        crate::launch::LAUNCH_ENV,
+        crate::launch::PRIVILEGED_ENV,
+    ]
+    .iter()
+    .chain(CLAUDE_CODE_SESSION_VARS)
     {
         cmd.env_remove(var);
     }
@@ -362,9 +371,11 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
                     all,
                     screen,
                     launch,
+                    cursor,
                     reply,
                 } => {
                     let text = match (screen, launch) {
+                        (true, _) if cursor => proto::with_cursor(&emu.screen_text(), emu.cursor()),
                         (true, _) => emu.screen_text(),
                         (false, Some(cap)) => emu.launch_text(cap),
                         (false, None) => emu.history_text(all),
@@ -459,6 +470,7 @@ async fn serve_client(client: u64, stream: ipc::Stream, cmds: mpsc::Sender<Cmd>)
                             all: req.all,
                             screen: req.screen,
                             launch: req.launch,
+                            cursor: req.cursor,
                             reply,
                         })
                         .await

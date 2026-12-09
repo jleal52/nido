@@ -200,6 +200,17 @@ enum Cmd {
     Stop { name: String },
     /// Para y vuelve a arrancar (Claude retoma su conversación).
     Restart { name: String },
+    /// Hace privilegiada una sesión de Claude (`on`: sin permisos, y puede leer, contestar,
+    /// escribir y pulsar teclas en las demás sesiones del grupo) o se lo quita (`off`). Si está
+    /// en marcha, se reinicia y retoma su conversación.
+    Privilege {
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// Aunque esté trabajando (se corta su turno).
+        #[arg(long)]
+        force: bool,
+    },
     /// Para y borra una sesión.
     Rm { name: String },
     /// Mueve una sesión a una carpeta lógica (sin carpeta: la saca).
@@ -1269,6 +1280,36 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
                 None,
             )?;
             print_warning(&r);
+        }
+        Cmd::Privilege { name, state, force } => {
+            // Desde dentro de una sesión de nido, no: una sesión no se hace privilegiada (ni a
+            // otra). Y la ruta tampoco lo acepta de una (`X-Nido-Session`).
+            if std::env::var_os("NIDO_SESSION").is_some_and(|v| !v.is_empty()) {
+                return Err(io::Error::other(server::PRIVILEGE_ONLY_USER));
+            }
+            let on = state == "on";
+            let body = serde_json::json!({ "on": on, "force": force });
+            let r = api
+                .call_session_op(
+                    "POST",
+                    &format!("/api/v1/sessions/{}/privilege", id_of(&name)?),
+                    Some(&body),
+                )
+                .map_err(|e| match e.to_string() {
+                    m if m == server::PRIVILEGE_WORKING => {
+                        io::Error::other(format!("{m} (para hacerlo igualmente, --force)"))
+                    }
+                    _ => e,
+                })?;
+            print_warning(&r);
+            println!(
+                "{}",
+                if on {
+                    "Privilegiada: sin permisos, y puede actuar sobre las demás sesiones."
+                } else {
+                    "Ya no es privilegiada."
+                }
+            );
         }
         Cmd::Mv { name, folder } => {
             let body = serde_json::json!({ "folder": folder.unwrap_or_default() });

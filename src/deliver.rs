@@ -612,6 +612,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let token = st

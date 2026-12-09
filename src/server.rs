@@ -43,6 +43,10 @@ pub struct AppState {
     turns: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
     /// Hasta dónde ha leído cada sesión la conversación de otra (la herramienta `read` del MCP).
     pub(crate) mcp_cursors: crate::mcp_api::Cursors,
+    /// Quién contesta con `answer` la pregunta de cada sesión (el `by` de `live`).
+    pub(crate) answers: crate::mcp_api::Answers,
+    /// Lo que recuerdan `screen`, `type` y `keys` (ver `mcp_api::Acts`).
+    pub(crate) acts: crate::mcp_api::Acts,
     /// Los mensajes que esperan a cada sesión (la herramienta `send`) y qué sesiones tienen
     /// channel.
     pub inbox: crate::inbox::Inbox,
@@ -728,6 +732,8 @@ pub struct SessionView {
     /// Una sesión de utebo/ia y su modelo (`{kind: "utebo", model}`); sin él, de Claude.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::utebo::Provider>,
+    /// Privilegiada (ver `Session::privileged`): sin permisos, y actúa sobre las demás.
+    pub privileged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -811,6 +817,8 @@ impl AppState {
             accounts,
             turns: Default::default(),
             mcp_cursors: Default::default(),
+            answers: Default::default(),
+            acts: Default::default(),
             inbox,
             background: Default::default(),
             finished_pushed: Default::default(),
@@ -1000,6 +1008,7 @@ impl AppState {
                 plan: self.plans.summary(&s.id),
                 pending: self.inbox.count(&s.id) as u64,
                 provider: s.provider.clone(),
+                privileged: self.paths.privileged(&s),
                 alive,
                 claude: link.map(|l| ClaudeView {
                     // Una de utebo/ia: el modelo que le puso nido, y los de utebo/ia.
@@ -1966,6 +1975,8 @@ fn claude_program(paths: &Paths) -> Option<claude::Program> {
 pub fn peer_wait(method: &str) -> Duration {
     match method {
         "start" | "stop" | "restart" | "close" => SESSION_OP_WORST * 2,
+        // Pegar y esperar a que Claude lo coja; o muchas teclas, con su pausa.
+        "type" | "keys" => Duration::from_secs(60),
         _ => Duration::from_secs(15),
     }
 }
@@ -3727,6 +3738,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/sessions/{id}/queue/edit", post(api_queue_edit))
         .route("/api/v1/sessions/{id}/stop", post(api_stop))
         .route("/api/v1/sessions/{id}/restart", post(api_restart))
+        .route("/api/v1/sessions/{id}/privilege", post(api_privilege))
         .route("/api/v1/sessions/{id}/history", get(api_history))
         .route("/api/v1/sessions/{id}/chat", get(api_chat))
         .route("/api/v1/search", get(api_search))
@@ -4784,6 +4796,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
         opened_by: None,
         alerts: vec![],
         provider,
+        privileged: false,
     };
     // Su configuración de Claude, con el MCP de nido (su channel lo necesita registrado allí).
     if session.provider.is_some() {
@@ -5626,54 +5639,254 @@ async fn api_restart(State(st): State<Arc<AppState>>, Path(id): Path<String>) ->
         Ok(s) => s,
         Err(r) => return r,
     };
-    // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
-    let _one = st.launch_lock(&s.id).await;
-    // Ya con el candado: si otro la estaba borrando, ya no está.
-    if st.registry.lock().await.get(&s.id).is_none() {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("no hay ninguna sesión {:?}", s.id),
-        );
+    match restart_session(&st, &s.id).await {
+        Ok(warnings) => Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response(),
+        Err((code, msg)) => error(code, msg),
     }
+}
+
+/// Para la sesión y la vuelve a arrancar (Claude retoma su conversación): los avisos de
+/// `stop_and_wait`, o el error. Si su guardián no se fue, sigue en marcha la de antes
+/// (`HOLDER_STILL_RUNNING`).
+pub(crate) async fn restart_session(
+    st: &AppState,
+    id: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    restart_with(st, id, None).await
+}
+
+/// `restart_session` y, con `privileged`, la marca de privilegiada: se escribe con la de antes ya
+/// parada (antes, la que sigue en marcha la tendría sin su modo). Si era ponerla y no llega a
+/// arrancar con ella, se quita; quitarla se queda hecho.
+async fn restart_with(
+    st: &AppState,
+    id: &str,
+    privileged: Option<bool>,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let fail = |code: StatusCode, msg: &str| Err((code, msg.to_owned()));
+    // Un arranque a la vez (y antes que el de parar, que coge `stop_and_wait`).
+    let _one = st.launch_lock(id).await;
+    // Ya con el candado: si otro la estaba borrando, ya no está.
+    let Some(was) = st.registry.lock().await.get(id).map(|s| s.privileged) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("no hay ninguna sesión {id:?}"),
+        ));
+    };
     // Antes de pararla, que el registro tenga la conversación actual para retomarla.
     st.scan().await;
     // Retenida ya antes de pararla: el `nido mcp` de antes aún recoge.
-    let hold = st.launching(&s.id);
-    let warnings = stop_and_wait(&st, &s.id).await;
+    let hold = st.launching(id);
+    let warnings = stop_and_wait(st, id).await;
     // Su guardián no se fue (pasado `HOLDER_STOP_WAIT`): sigue en marcha, y lanzar otro solo
     // acabaría en «ya hay un guardián». Que se diga, y que su bandeja siga como estaba.
-    if launch::is_alive(&st.paths, &s.id) {
-        st.inbox.not_stopped(&s.id);
-        return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
+    if launch::is_alive(&st.paths, id) {
+        st.inbox.not_stopped(id);
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
     }
-    if let Err(e) = stop_running_job(&st, &s.id).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if let Err(e) = stop_running_job(st, id).await {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    let res = match launch_and_wait(&st, &s.id).await {
+    let set_mark = |on: bool| async move {
+        let r = st.registry.lock().await.update(id, |x| x.privileged = on);
+        st.refresh.notify_one();
+        r
+    };
+    if let Some(on) = privileged
+        && let Err(e) = set_mark(on).await
+    {
+        remember_running(st, id, false).await;
+        return Err((
+            registry_status(&e),
+            format!("{e} (la sesión se ha quedado parada)"),
+        ));
+    }
+    // No arrancó con la marca nueva: si era ponerla, como estaba (parada, sin ella). Quitarla se
+    // queda hecho aunque no arranque: es el lado seguro.
+    let undo = || async {
+        if privileged == Some(true)
+            && !was
+            && let Err(e) = set_mark(was).await
+        {
+            eprintln!("nido: no se pudo devolver la marca de privilegiada de {id}: {e}");
+        }
+    };
+    let res = match launch_and_wait(st, id).await {
         Ok(res) => res,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => {
+            undo().await;
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     };
     match res {
-        Launch::Ready | Launch::Slow { alive: true } => st.launched(&s.id, hold),
+        Launch::Ready | Launch::Slow { alive: true } => st.launched(id, hold),
         Launch::Slow { alive: false } => {
-            st.launched(&s.id, hold);
-            return error(StatusCode::GATEWAY_TIMEOUT, "la sesión no llegó a arrancar");
+            st.launched(id, hold);
+            // Puede acabar arrancando, ya con el modo nuevo: la marca se queda, y se dice.
+            return fail(
+                StatusCode::GATEWAY_TIMEOUT,
+                if privileged.is_some() {
+                    "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)"
+                } else {
+                    "la sesión no llegó a arrancar"
+                },
+            );
         }
         // Con el candado cogido, otro guardián solo puede ser el de antes, que no se fue: no se
         // reinició.
         Launch::Running => {
-            st.inbox.not_stopped(&s.id);
-            return error(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
+            undo().await;
+            st.inbox.not_stopped(id);
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, HOLDER_STILL_RUNNING);
         }
         Launch::Died(why) => {
-            remember_running(&st, &s.id, false).await;
+            undo().await;
+            remember_running(st, id, false).await;
             st.refresh.notify_one();
-            return error(StatusCode::INTERNAL_SERVER_ERROR, why);
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, &why);
         }
     }
-    remember_running(&st, &s.id, true).await;
+    remember_running(st, id, true).await;
     st.refresh.notify_one();
-    Json(warned(serde_json::json!({ "ok": true }), &warnings)).into_response()
+    Ok(warnings)
+}
+
+/// El 409 de `api_privilege` (con `working: true`): la web y la app preguntan y repiten con
+/// `force`; la consola, con `--force`.
+pub const PRIVILEGE_WORKING: &str = "está trabajando: reiniciarla cortaría su turno";
+
+/// Lo que dice `api_privilege` si la sesión, parada al pedirlo, arrancó antes de poder cambiar la
+/// marca.
+pub const PRIVILEGE_STARTED: &str = "la sesión acaba de arrancar: vuelve a intentarlo";
+
+/// Lo que dice `api_privilege` a una petición que viene de una sesión (y `nido privilege` desde
+/// dentro de una).
+pub const PRIVILEGE_ONLY_USER: &str = "la marca de privilegiada solo la cambia el usuario, desde \
+    fuera de una sesión de nido: la web, la app o una terminal que no sea de nido";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivilegeRequest {
+    on: bool,
+    /// Aunque esté trabajando (se corta su turno).
+    #[serde(default)]
+    force: bool,
+}
+
+/// Qué hacer al cambiar la marca de privilegiada de una sesión (ver `api_privilege`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeStep {
+    /// Ya está así: nada.
+    Nothing,
+    /// Parada: solo la marca (arrancará con el modo nuevo).
+    Mark,
+    /// En marcha: la marca y reiniciarla, retomando su conversación.
+    Restart,
+    /// Trabajando y sin `force`: se pregunta antes (409 con `working: true`).
+    Working,
+}
+
+pub fn privilege_step(
+    was: bool,
+    on: bool,
+    alive: bool,
+    working: bool,
+    force: bool,
+) -> PrivilegeStep {
+    match () {
+        _ if was == on => PrivilegeStep::Nothing,
+        _ if !alive => PrivilegeStep::Mark,
+        _ if working && !force => PrivilegeStep::Working,
+        _ => PrivilegeStep::Restart,
+    }
+}
+
+/// `POST /api/v1/sessions/{id}/privilege` `{on, force?}`: la hace privilegiada (sin permisos, y
+/// puede actuar sobre las demás: ver `mcp_api::may_act`) o se lo quita. Si está en marcha, se
+/// reinicia con el modo nuevo retomando su conversación; si trabaja, solo con `force` (si no,
+/// 409 con `working: true`). Solo para el usuario (la consola, la web y la app): ninguna
+/// herramienta del MCP la cambia, y una petición que dice venir de una sesión
+/// (`X-Nido-Session`) no vale.
+async fn api_privilege(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<PrivilegeRequest>,
+) -> Response {
+    if headers.contains_key("x-nido-session") {
+        return error(StatusCode::FORBIDDEN, PRIVILEGE_ONLY_USER);
+    }
+    let s = match find_session(&st, &id).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // Quitarla vale siempre.
+    if req.on && s.claude.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "solo una sesión de Claude puede ser privilegiada",
+        );
+    }
+    if req.on && st.paths.is_consultas(&s.cwd) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "la sesión de consultas de la voz no puede ser privilegiada",
+        );
+    }
+    let alive = launch::is_alive(&st.paths, &s.id);
+    let working = alive && crate::mcp_api::working(&st, &s.id).await;
+    let ok = |warnings: &[String]| {
+        Json(warned(
+            serde_json::json!({ "ok": true, "privileged": req.on }),
+            warnings,
+        ))
+        .into_response()
+    };
+    match privilege_step(s.privileged, req.on, alive, working, req.force) {
+        PrivilegeStep::Nothing => ok(&[]),
+        PrivilegeStep::Working => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": i18n::tr(PRIVILEGE_WORKING),
+                "working": true,
+            })),
+        )
+            .into_response(),
+        PrivilegeStep::Mark => {
+            // Con el candado de arrancar, y mirando otra vez que siga parada: si arrancó entre
+            // medias, iría sin el modo de su marca.
+            let _one = st.launch_lock(&s.id).await;
+            if launch::is_alive(&st.paths, &s.id) {
+                return error(StatusCode::CONFLICT, PRIVILEGE_STARTED);
+            }
+            let r = st
+                .registry
+                .lock()
+                .await
+                .update(&s.id, |x| x.privileged = req.on);
+            st.refresh.notify_one();
+            match r {
+                Ok(_) => ok(&[]),
+                Err(e) => registry_error(e),
+            }
+        }
+        PrivilegeStep::Restart => {
+            eprintln!(
+                "nido: «{}» ({}) {}: se reinicia",
+                s.name,
+                s.id,
+                if req.on {
+                    "pasa a ser privilegiada"
+                } else {
+                    "deja de ser privilegiada"
+                }
+            );
+            match restart_with(&st, &s.id, Some(req.on)).await {
+                Ok(warnings) => ok(&warnings),
+                Err((code, msg)) => error(code, msg),
+            }
+        }
+    }
 }
 
 async fn api_delete(State(st): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -5816,6 +6029,7 @@ async fn api_history(
                     all: q.all,
                     screen: q.screen,
                     launch: None,
+                    cursor: false,
                 }),
             )
             .await?;
@@ -6485,6 +6699,9 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
     // sigue desde más allá de ella (`offset`), se busca una vez al ver una pregunta (`ask_looked`).
     let mut last_ask: Option<serde_json::Value> = None;
     let mut ask_looked = false;
+    // Los apuntes de quién contestó (`by`) que ya se dijeron: los de antes de abrirse, no son
+    // suyos.
+    let mut by_seen = st.answers.last();
 
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -6590,6 +6807,12 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                         }
                     }
                 }
+                // Una privilegiada contestó su pregunta: la pantalla otra vez, aunque no cambie,
+                // para decir quién (`by`).
+                if st.answers.due(&id, by_seen, std::time::Instant::now()) {
+                    last_screen = None;
+                    screen_due.get_or_insert_with(tokio::time::Instant::now);
+                }
                 // La pantalla, agrupando los cambios rápidos.
                 if let (Some(due), Some((_, wr))) = (screen_due, holder.as_mut())
                     && !screen_pending
@@ -6599,6 +6822,7 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                         all: false,
                         screen: true,
                         launch: None,
+                        cursor: false,
                     });
                     if proto::write_frame(wr, &req).await.is_err() {
                         holder = None;
@@ -6678,7 +6902,11 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                             }
                             _ => Vec::new(),
                         };
-                        let msg = serde_json::json!({ "type": "screen", "text": text, "menu": menu_v, "suggestion": suggestion, "form": form, "background": background, "mode": mode, "queued": queued });
+                        let mut msg = serde_json::json!({ "type": "screen", "text": text, "menu": menu_v, "suggestion": suggestion, "form": form, "background": background, "mode": mode, "queued": queued });
+                        // La primera pantalla tras contestar una privilegiada su pregunta: quién.
+                        if let Some(by) = st.answers.by_for(&id, &mut by_seen, std::time::Instant::now()) {
+                            msg["by"] = by.into();
+                        }
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             return;
                         }
@@ -6809,6 +7037,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         assert_eq!(claude_account(&s, home), Some(link(None)));
         s.provider = Some(crate::utebo::Provider::Utebo {
@@ -8805,6 +9034,7 @@ mod tests {
             unread: false,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             items_rev: 0,
             secret: None,
             plan: None,
@@ -8887,6 +9117,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let claude = Arc::new(std::sync::Mutex::new(prompt::fake::Claude::default()));
@@ -9769,6 +10000,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let own = st.secrets.save_session(&id, "tok", b"v").unwrap();
@@ -10092,6 +10324,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         }
     }
 
@@ -10712,6 +10945,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         st.scan().await;

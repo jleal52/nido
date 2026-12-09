@@ -1101,9 +1101,15 @@ fn insert_opts(argv: &[String], mut add: Vec<String>) -> Vec<String> {
 /// `secrets.rs`). Ruta absoluta: `//` delante. En Windows, como la normaliza Claude:
 /// `C:\Users\u` es `/c/Users/u`.
 pub fn secrets_rule(tool: &str, dir: &str) -> String {
+    format!("{tool}(/{}/**)", rule_path(dir))
+}
+
+/// Una ruta absoluta como la compara Claude en sus reglas (sin la `/` de delante que las marca
+/// como absolutas). En Windows, `C:\Users\u` es `/c/Users/u`.
+fn rule_path(p: &str) -> String {
     // Lo que añade `canonicalize` en Windows.
-    let dir = dir.strip_prefix(r"\\?\").unwrap_or(dir);
-    let d = dir.replace('\\', "/");
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let d = p.replace('\\', "/");
     let d = match d.as_bytes() {
         [l, b':', rest @ ..] if l.is_ascii_alphabetic() => format!(
             "/{}{}",
@@ -1112,7 +1118,28 @@ pub fn secrets_rule(tool: &str, dir: &str) -> String {
         ),
         _ => d,
     };
-    format!("{tool}(/{}/**)", d.trim_end_matches('/'))
+    d.trim_end_matches('/').to_owned()
+}
+
+/// Las reglas que no dejan a Claude leer ni tocar un fichero de nido (el token de la consola, el
+/// registro de sesiones): con él, una sesión podría hablar con nido como el usuario (y hacerse
+/// privilegiada) o cambiarse la marca. Como [`secrets_rules`], con la ruta de verdad si hay un
+/// enlace por medio.
+pub fn file_rules(file: &Path) -> Vec<String> {
+    let abs = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
+    let mut files = vec![abs.clone()];
+    if let Some(real) = real_path(&abs)
+        && real != abs
+    {
+        files.push(real);
+    }
+    files
+        .iter()
+        .flat_map(|f| {
+            let f = rule_path(&f.to_string_lossy());
+            ["Read", "Edit"].map(|t| format!("{t}(/{f})"))
+        })
+        .collect()
 }
 
 /// Las reglas que no dejan a Claude leer ni tocar la carpeta de secretos de nido: `Read`
@@ -1204,6 +1231,60 @@ pub fn with_isolation(argv: &[String]) -> Vec<String> {
     }
     let argv = without_opts(argv, &UNISOLATED);
     insert_opts(&argv, ISOLATION.map(str::to_owned).to_vec())
+}
+
+/// Sin permisos: lo que pone nido a una sesión privilegiada.
+const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
+/// Lo que la dejaría sin permisos: sale de la orden de una sesión que no es privilegiada (y de la
+/// de una que lo es, que lleva el suyo).
+const UNPRIVILEGED: [&str; 2] = [SKIP_PERMISSIONS, "--allow-dangerously-skip-permissions"];
+const PERMISSION_MODE: &str = "--permission-mode";
+const BYPASS_MODE: &str = "bypassPermissions";
+
+/// `argv` con el modo de permisos que le toca según la marca de privilegiada (`on`; ver
+/// `Session::privileged`): la marca y el modo van juntos.
+/// - Con ella, `--dangerously-skip-permissions` delante de la primera opción, y fuera cualquier
+///   `--permission-mode` de la orden (iría detrás y la dejaría en otro modo).
+/// - Sin ella, fuera `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions` y
+///   `--permission-mode bypassPermissions`, aunque estén en su orden. Los demás modos se quedan.
+///
+/// Lo que va tras un `--` no se toca. Otro programa, tal cual.
+pub fn with_privilege(argv: &[String], on: bool) -> Vec<String> {
+    if !is_claude(argv) {
+        return argv.to_vec();
+    }
+    if on {
+        let mut names = UNPRIVILEGED.to_vec();
+        names.push(PERMISSION_MODE);
+        let argv = without_opts(argv, &names);
+        insert_opts(&argv, vec![SKIP_PERMISSIONS.to_owned()])
+    } else {
+        without_bypass_mode(&without_opts(argv, &UNPRIVILEGED))
+    }
+}
+
+/// `argv` sin `--permission-mode bypassPermissions` (ni con `=`); con otro modo, igual.
+fn without_bypass_mode(argv: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(argv.len());
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if i > 0 && a == "--" {
+            out.extend_from_slice(&argv[i..]);
+            break;
+        }
+        if i > 0 && a.strip_prefix(PERMISSION_MODE) == Some(&format!("={BYPASS_MODE}")) {
+            i += 1;
+            continue;
+        }
+        if i > 0 && a == PERMISSION_MODE && argv.get(i + 1).is_some_and(|v| v == BYPASS_MODE) {
+            i += 2;
+            continue;
+        }
+        out.push(a.to_owned());
+        i += 1;
+    }
+    out
 }
 
 /// `argv` sin las opciones `names` ni sus valores (con `=` o detrás, como los lee Claude). Lo que
@@ -1731,9 +1812,16 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// La línea que se escribe en la shell para retomar el Claude que corría dentro, sin leer los
-/// secretos (`rules`, de `secrets_rules`) y, si `isolated`, aislado (`with_isolation`).
-pub fn resume_line(link: &ClaudeLink, rules: &[String], isolated: bool) -> String {
-    let (mut argv, env) = resume_argv(link);
+/// secretos (`rules`, de `secrets_rules`), sin permisos si es privilegiada (`with_privilege`) y,
+/// si `isolated`, aislado (`with_isolation`).
+pub fn resume_line(
+    link: &ClaudeLink,
+    rules: &[String],
+    isolated: bool,
+    privileged: bool,
+) -> String {
+    let (argv, env) = resume_argv(link);
+    let mut argv = with_privilege(&argv, privileged);
     if isolated {
         argv = with_isolation(&argv);
     }
@@ -2589,6 +2677,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rules_for_nido_files() {
+        assert_eq!(
+            file_rules(Path::new("/h/.config/nido/token")),
+            [
+                "Read(//h/.config/nido/token)",
+                "Edit(//h/.config/nido/token)"
+            ]
+        );
+        assert_eq!(
+            rule_path(r"C:\Users\u\AppData\nido\token"),
+            "/c/Users/u/AppData/nido/token"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn secrets_rules_cover_the_real_path_and_editing() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real");
@@ -2670,6 +2774,68 @@ mod tests {
         );
         // Otro programa, tal cual.
         assert_eq!(with_isolation(&v(&["bash"])), v(&["bash"]));
+    }
+
+    #[test]
+    fn the_privileged_mark_and_the_permission_mode_go_together() {
+        const SKIP: &str = "--dangerously-skip-permissions";
+        // Privilegiada: sin permisos, delante de la primera opción, una vez.
+        let fresh = with_privilege(&new_argv("dir", "u-1"), true);
+        assert_eq!(
+            fresh,
+            v(&["claude", SKIP, "--session-id", "u-1", "-n", "dir"])
+        );
+        assert_eq!(with_privilege(&fresh, true), fresh);
+        // Un modo de permisos propio (con valor aparte o con `=`) no la deja en otro modo.
+        let own = v(&[
+            "claude",
+            "--permission-mode",
+            "plan",
+            "--model",
+            "haiku",
+            "--permission-mode=auto",
+            "--resume",
+            "u-1",
+        ]);
+        assert_eq!(
+            with_privilege(&own, true),
+            v(&["claude", SKIP, "--model", "haiku", "--resume", "u-1"])
+        );
+        // Un mensaje sin opciones: delante y con `--`.
+        assert_eq!(
+            with_privilege(&v(&["claude", "hola"]), true),
+            v(&["claude", SKIP, "--", "hola"])
+        );
+        // Sin la marca: fuera lo que la pondría sin permisos, aunque lo lleve su orden; los
+        // demás modos se quedan.
+        let bypass = v(&[
+            "claude",
+            SKIP,
+            "--allow-dangerously-skip-permissions",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "haiku",
+            "--permission-mode=bypassPermissions",
+            "--resume",
+            "u-1",
+        ]);
+        assert_eq!(
+            with_privilege(&bypass, false),
+            v(&["claude", "--model", "haiku", "--resume", "u-1"])
+        );
+        let plan = v(&["claude", "--permission-mode", "plan", "-c"]);
+        assert_eq!(with_privilege(&plan, false), plan);
+        let plan_eq = v(&["claude", "--permission-mode=plan"]);
+        assert_eq!(with_privilege(&plan_eq, false), plan_eq);
+        // Lo que va tras un `--` no se toca.
+        let after = v(&["claude", "-c", "--", SKIP]);
+        assert_eq!(with_privilege(&after, false), after);
+        // Otro programa, tal cual.
+        assert_eq!(
+            with_privilege(&v(&["bash", SKIP]), true),
+            v(&["bash", SKIP])
+        );
     }
 
     #[test]
@@ -3250,7 +3416,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            resume_line(&link, &[], false),
+            resume_line(&link, &[], false, false),
             "CLAUDE_CONFIG_DIR='/perfil con espacio' claude --resume u-1"
         );
         let with_acct = ClaudeLink {
@@ -3258,17 +3424,35 @@ mod tests {
             ..link
         };
         assert_eq!(resume_argv(&with_acct).1, []);
-        assert_eq!(resume_line(&with_acct, &[], false), "claude --resume u-1");
+        assert_eq!(
+            resume_line(&with_acct, &[], false, false),
+            "claude --resume u-1"
+        );
         // Sin leer los secretos.
         assert_eq!(
-            resume_line(&with_acct, &["Read(//r/secrets/**)".to_owned()], false),
+            resume_line(
+                &with_acct,
+                &["Read(//r/secrets/**)".to_owned()],
+                false,
+                false
+            ),
             "claude --disallowedTools 'Read(//r/secrets/**)' --resume u-1"
         );
         // Aislado (la sesión «consultas» de la voz).
         assert_eq!(
-            resume_line(&with_acct, &["Read(//r/secrets/**)".to_owned()], true),
+            resume_line(
+                &with_acct,
+                &["Read(//r/secrets/**)".to_owned()],
+                true,
+                false
+            ),
             "claude --disallowedTools 'Read(//r/secrets/**)' --setting-sources 'project,local' \
              --permission-mode default --strict-mcp-config --resume u-1"
+        );
+        // Privilegiada: sin permisos.
+        assert_eq!(
+            resume_line(&with_acct, &[], false, true),
+            "claude --dangerously-skip-permissions --resume u-1"
         );
     }
 }

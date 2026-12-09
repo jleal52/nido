@@ -492,6 +492,83 @@ const TABLE: &[(&str, &str)] = &[
         "solo puedes cerrar las sesiones que abriste",
         "you can only close sessions you opened",
     ),
+    // La sesión privilegiada.
+    (
+        "solo una sesión privilegiada puede usar «{}»",
+        "only a privileged session can use “{0}”",
+    ),
+    (
+        "no puedes hacerlo sobre ti misma",
+        "you cannot do that to yourself",
+    ),
+    (
+        "una sesión privilegiada no puede actuar sobre otra privilegiada",
+        "a privileged session cannot act on another privileged session",
+    ),
+    (
+        "la pantalla pregunta si confiar en la carpeta: eso solo lo contesta el usuario",
+        "the screen asks whether to trust the folder: only the user answers that",
+    ),
+    ("faltan las teclas", "the keys are missing"),
+    ("más de {} pasos de teclas", "more than {0} key steps"),
+    ("tecla desconocida: «{}»", "unknown key: “{0}”"),
+    (
+        "un trozo de texto vacío o solo con caracteres de control",
+        "a piece of text that is empty or only has control characters",
+    ),
+    (
+        "cada paso lleva key o text, uno de los dos",
+        "each step has key or text, exactly one of them",
+    ),
+    (
+        "solo una sesión de Claude puede ser privilegiada",
+        "only a Claude session can be privileged",
+    ),
+    (
+        "la sesión de consultas de la voz no puede ser privilegiada",
+        "the voice's queries session cannot be privileged",
+    ),
+    (
+        "está trabajando: reiniciarla cortaría su turno",
+        "it is working: restarting it would cut its turn short",
+    ),
+    (
+        "esa sesión es privilegiada: solo el usuario puede actuar sobre ella",
+        "that session is privileged: only the user can act on it",
+    ),
+    ("solo sobre sesiones de Claude", "only on Claude sessions"),
+    (
+        "«{}» solo vale en una sesión que es Claude directamente, sin una shell detrás",
+        "“{0}” only works on a session that runs Claude itself, not a shell",
+    ),
+    (
+        "Claude aún no está listo: no se ve su caja de escribir ni un menú",
+        "Claude is not ready yet: neither its input box nor a menu is on screen",
+    ),
+    (
+        "la marca de privilegiada solo la cambia el usuario, desde fuera de una sesión de nido: la \
+         web, la app o una terminal que no sea de nido",
+        "only the user can change the privileged mark, from outside a nido session: the web, the \
+         app or a terminal that is not nido's",
+    ),
+    (
+        "la sesión acaba de arrancar: vuelve a intentarlo",
+        "the session has just started: try again",
+    ),
+    (
+        "la pantalla parece preguntar si confiar en la carpeta (puede ser texto citado): mientras \
+         se vea, ni `type` ni `keys`",
+        "the screen seems to ask whether to trust the folder (it may be quoted text): while it \
+         shows, neither `type` nor `keys`",
+    ),
+    (
+        "{} (la sesión se ha quedado parada)",
+        "{0} (the session has been left stopped)",
+    ),
+    (
+        "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)",
+        "the session did not come up (the mark is already changed: it will start with it)",
+    ),
     (
         "la sesión espera a que el usuario confíe en la carpeta {}; solo el usuario puede hacerlo (ya se le ha avisado)",
         "the session is waiting for the user to trust the folder {0}; only the user can do that (they have been told)",
@@ -1755,6 +1832,99 @@ mod tests {
         assert_eq!(
             english("eligió la opción, pero Claude espera en otro menú: no se mandó el texto"),
             "the option was chosen, but Claude is waiting in another menu: the text was not sent"
+        );
+    }
+
+    /// Los de la sesión privilegiada (los lee el modelo, en inglés).
+    #[test]
+    fn privileged_session_messages() {
+        assert_eq!(
+            english("solo una sesión privilegiada puede usar «keys»"),
+            "only a privileged session can use “keys”"
+        );
+        assert_eq!(
+            english("no puedes hacerlo sobre ti misma"),
+            "you cannot do that to yourself"
+        );
+        assert_eq!(
+            english("una sesión privilegiada no puede actuar sobre otra privilegiada"),
+            "a privileged session cannot act on another privileged session"
+        );
+        assert_eq!(
+            english(crate::prompt::TRUST_KEYS),
+            "the screen asks whether to trust the folder: only the user answers that"
+        );
+        assert_eq!(english("faltan las teclas"), "the keys are missing");
+        assert_eq!(
+            english("más de 64 pasos de teclas"),
+            "more than 64 key steps"
+        );
+        assert_eq!(english("tecla desconocida: «F13»"), "unknown key: “F13”");
+        assert_eq!(
+            english("un trozo de texto vacío o solo con caracteres de control"),
+            "a piece of text that is empty or only has control characters"
+        );
+        assert_eq!(
+            english("cada paso lleva key o text, uno de los dos"),
+            "each step has key or text, exactly one of them"
+        );
+        assert_eq!(
+            english("el texto pasa de 4 KB"),
+            "the text is longer than 4 KB"
+        );
+        assert_eq!(
+            english("solo una sesión de Claude puede ser privilegiada"),
+            "only a Claude session can be privileged"
+        );
+        assert_eq!(
+            english("la sesión de consultas de la voz no puede ser privilegiada"),
+            "the voice's queries session cannot be privileged"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_WORKING),
+            "it is working: restarting it would cut its turn short"
+        );
+        assert_eq!(
+            english("esa sesión es privilegiada: solo el usuario puede actuar sobre ella"),
+            "that session is privileged: only the user can act on it"
+        );
+        assert_eq!(
+            english("solo sobre sesiones de Claude"),
+            "only on Claude sessions"
+        );
+        assert_eq!(
+            english(
+                "«keys» solo vale en una sesión que es Claude directamente, sin una shell detrás"
+            ),
+            "“keys” only works on a session that runs Claude itself, not a shell"
+        );
+        assert_eq!(
+            english("solo sobre sesiones de Claude (la sesión se ha quedado parada)"),
+            "only on Claude sessions (the session has been left stopped)"
+        );
+        assert_eq!(
+            english(crate::prompt::NOT_READY),
+            "Claude is not ready yet: neither its input box nor a menu is on screen"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_ONLY_USER),
+            "only the user can change the privileged mark, from outside a nido session: the web, \
+             the app or a terminal that is not nido's"
+        );
+        assert_eq!(
+            english(crate::server::PRIVILEGE_STARTED),
+            "the session has just started: try again"
+        );
+        assert_eq!(
+            english(crate::mcp_api::TRUST_QUOTED),
+            "the screen seems to ask whether to trust the folder (it may be quoted text): while \
+             it shows, neither `type` nor `keys`"
+        );
+        assert_eq!(
+            english(
+                "la sesión no llegó a arrancar (la marca ya está cambiada: arrancará con ella)"
+            ),
+            "the session did not come up (the mark is already changed: it will start with it)"
         );
     }
 

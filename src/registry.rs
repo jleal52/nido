@@ -58,6 +58,11 @@ pub struct Session {
     /// cambia: su conversación vive en otra configuración (`~/.claude-ia`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::utebo::Provider>,
+    /// Privilegiada (la marca el usuario, solo en sesiones de Claude): arranca sin permisos
+    /// (`--dangerously-skip-permissions`, ver `claude::with_privilege`) y puede leer la pantalla,
+    /// contestar, escribir y pulsar teclas en las demás sesiones del grupo que no lo son.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
 }
 
 /// Una nota que mandó la sesión al usuario: una alerta (`alert`) o, con `kind`, un envío o un
@@ -409,6 +414,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         }
     }
 
@@ -480,6 +486,22 @@ mod tests {
         old.as_object_mut().unwrap().remove("provider");
         let old: Session = serde_json::from_value(old).unwrap();
         assert_eq!(old.provider, None);
+    }
+
+    #[test]
+    fn the_privilege_mark_is_kept_and_old_sessions_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Registry::load(&dir.path().join("s.json")).unwrap();
+        let s = r.add(session("directora")).unwrap();
+        assert!(!s.privileged);
+        r.update(&s.id, |x| x.privileged = true).unwrap();
+        let back = Registry::load(&dir.path().join("s.json")).unwrap();
+        assert!(back.get(&s.id).unwrap().privileged);
+        // Sin la marca no se escribe, y las de antes (sin el campo) no la tienen.
+        let json = serde_json::to_value(session("x")).unwrap();
+        assert!(json.get("privileged").is_none(), "{json}");
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert!(!old.privileged);
     }
 
     #[test]

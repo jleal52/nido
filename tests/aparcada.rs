@@ -168,6 +168,7 @@ fn session(
         opened_by: None,
         alerts: vec![],
         provider: None,
+        privileged: false,
     }
 }
 

@@ -71,12 +71,17 @@ impl Client {
     }
 
     async fn history(&mut self, all: bool) -> String {
-        self.send(Frame::HistoryRequest(HistoryRequest {
+        self.ask(HistoryRequest {
             all,
             screen: false,
             launch: None,
-        }))
-        .await;
+            cursor: false,
+        })
+        .await
+    }
+
+    async fn ask(&mut self, req: HistoryRequest) -> String {
+        self.send(Frame::HistoryRequest(req)).await;
         loop {
             match proto::read_frame(&mut self.stream).await.unwrap() {
                 Some(Frame::History(b)) => return String::from_utf8_lossy(&b).into_owned(),
@@ -164,6 +169,46 @@ async fn the_program_does_not_inherit_what_is_removed() {
     assert!(c.seen.contains("[nada|puesta]-2"), "{:?}", c.seen);
     c.type_line("exit").await;
     assert_eq!(c.wait_exit().await, Some(0));
+    holder.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_screen_with_the_cursor() {
+    let _limit = nido::watchdog::limit(std::time::Duration::from_secs(60));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let socket = cfg.socket.clone();
+    let holder = tokio::spawn(holder::run(cfg));
+
+    let (mut c, _) = Client::connect(&socket, Role::Driver, 80, 24).await;
+    c.type_line("clear; echo uno; printf 'dos'; read x").await;
+    c.wait_for("dos").await;
+    let screen = |cursor| HistoryRequest {
+        all: false,
+        screen: true,
+        launch: None,
+        cursor,
+    };
+    // Tras «dos», en la segunda fila: fila 2, columna 4.
+    let mut got = (None, String::new());
+    for _ in 0..50 {
+        let t = c.ask(screen(true)).await;
+        let (at, text) = proto::split_cursor(&t);
+        got = (at, text.to_owned());
+        if at == Some((2, 4)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(got.0, Some((2, 4)), "{:?}", got.1);
+    assert!(got.1.starts_with("uno\ndos"), "{:?}", got.1);
+    // Sin pedirlo, la pantalla sola, como siempre.
+    let plain = c.ask(screen(false)).await;
+    assert_eq!(proto::split_cursor(&plain), (None, got.1.as_str()));
+
+    c.type_line("").await;
+    c.type_line("exit").await;
+    c.wait_exit().await;
     holder.await.unwrap().unwrap();
 }
 

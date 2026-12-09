@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 
 use crate::group::Member;
 use crate::inbox::{self, Claim, Msg};
+use crate::launch::Paths;
 use crate::prompt::{self, Menu};
 use crate::proto::{Hello, Role};
 use crate::registry::{ClaudeLink, Registry, Session, new_id, now, now_ms};
@@ -245,6 +246,9 @@ pub struct Caller {
     pub name: String,
     /// Es de este equipo.
     pub local: bool,
+    /// Es privilegiada (`Session::privileged`): la de aquí, según el registro; la de otro equipo,
+    /// según lo que diga su equipo al reenviar (`CallerArg::privileged`).
+    pub privileged: bool,
 }
 
 /// `params.caller` de una petición de otro equipo. Lo que no conoce se deja: una versión más
@@ -254,6 +258,10 @@ struct CallerArg {
     id: String,
     #[serde(default)]
     name: String,
+    /// La dice su equipo, que la sabe por su registro (ver `Caller::forwarded`). Un nido de antes
+    /// no la manda: no lo es.
+    #[serde(default)]
+    privileged: bool,
 }
 
 /// Un nombre que llega de otro equipo: sin caracteres de control, sin espacios a los lados y de
@@ -272,7 +280,25 @@ impl Caller {
             id: id.to_owned(),
             name: name.to_owned(),
             local: true,
+            privileged: false,
         }
+    }
+
+    /// La sesión de este equipo `s` (la de `X-Nido-Session`), privilegiada si lo dice su registro
+    /// (`Paths::privileged`: la de «consultas» de la voz, nunca).
+    pub fn session(me: &Machine, paths: &Paths, s: &Session) -> Self {
+        Self {
+            privileged: paths.privileged(s),
+            ..Self::local(me, &s.id, &s.name)
+        }
+    }
+
+    /// Cómo va en `params.caller` lo que se reenvía a otro equipo de parte de ella (ver
+    /// `CallerArg`). Allí se le cree que es privilegiada, como se le cree quién es: el equipo es
+    /// del grupo (lo prueba su clave) y la marca sale de su registro, nunca de los argumentos de
+    /// la herramienta.
+    pub fn forwarded(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "privileged": self.privileged })
     }
 
     /// Una sesión de otro equipo del grupo. El equipo sale de su clave Noise, ya comprobada
@@ -310,6 +336,7 @@ impl Caller {
             name: if name.is_empty() { id.clone() } else { name },
             id,
             local: false,
+            privileged: c.privileged,
         })
     }
 
@@ -339,6 +366,256 @@ impl Caller {
         } else {
             opened_by.is_some_and(|o| o.trim() == self.address())
         }
+    }
+}
+
+/// Lo que hace una sesión sobre otra con las herramientas que lo permiten a una privilegiada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Answer,
+    Screen,
+    Type,
+    Keys,
+}
+
+impl Act {
+    pub fn tool(self) -> &'static str {
+        match self {
+            Act::Answer => "answer",
+            Act::Screen => "screen",
+            Act::Type => "type",
+            Act::Keys => "keys",
+        }
+    }
+}
+
+/// ¿Puede `caller` hacer `act` sobre la sesión de aquí `target`? Sobre una privilegiada, nadie
+/// (ni quien la abrió). `answer`, en las que abrió con `open`; una privilegiada, además,
+/// `answer`, `screen`, `type` y `keys` en cualquier sesión de Claude, salvo ella misma; `type` y
+/// `keys`, solo si es Claude directamente, sin una shell detrás (lo que se escribe iría a la
+/// shell, y la pregunta de confiar en la carpeta se podría contestar). Lo de otro equipo lo
+/// comprueba este con su registro: que `target` sea privilegiada no se toma de nadie.
+pub fn may_act(me: &Machine, caller: &Caller, target: &Session, act: Act) -> Result<(), Fail> {
+    if act != Act::Answer {
+        privileged_only(caller, act)?;
+    }
+    if caller.local && caller.id == target.id {
+        return Err(bad_request("no puedes hacerlo sobre ti misma".into()));
+    }
+    if target.privileged {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            if caller.privileged {
+                "una sesión privilegiada no puede actuar sobre otra privilegiada"
+            } else {
+                "esa sesión es privilegiada: solo el usuario puede actuar sobre ella"
+            },
+        ));
+    }
+    if act == Act::Answer && caller.owns(me, target.opened_by.as_deref()) {
+        return Ok(());
+    }
+    if !caller.privileged {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "solo puedes contestar las sesiones que abriste",
+        ));
+    }
+    if target.claude.is_none() {
+        return Err(bad_request("solo sobre sesiones de Claude".into()));
+    }
+    if matches!(act, Act::Type | Act::Keys) && !claude::is_claude(&target.argv) {
+        return Err(bad_request(format!(
+            "«{}» solo vale en una sesión que es Claude directamente, sin una shell detrás",
+            act.tool()
+        )));
+    }
+    Ok(())
+}
+
+/// Una herramienta solo de privilegiadas (`screen`, `type`, `keys`): fuera las demás (antes de
+/// reenviarla a otro equipo, también; allí lo vuelve a mirar `may_act`).
+fn privileged_only(caller: &Caller, act: Act) -> Result<(), Fail> {
+    if caller.privileged {
+        return Ok(());
+    }
+    Err(fail(
+        StatusCode::FORBIDDEN,
+        format!("solo una sesión privilegiada puede usar «{}»", act.tool()),
+    ))
+}
+
+/// Un texto que viene de otra sesión, para el registro: sin caracteres de control y corto.
+fn loggable(s: &str) -> String {
+    const MAX: usize = 80;
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    match clean.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}…", &clean[..at]),
+        None => clean.to_owned(),
+    }
+}
+
+/// Lo que se apunta de un `answer`: la opción y, del texto, solo cuántos caracteres lleva (puede
+/// ser algo privado).
+pub fn answer_summary(option: Option<&str>, text: Option<&str>) -> String {
+    let mut out = match option {
+        Some(o) => format!("contesta la opción «{}»", loggable(o)),
+        None => "contesta".to_owned(),
+    };
+    if let Some(t) = text {
+        out.push_str(&format!(
+            " con un texto de {} caracteres",
+            t.chars().count()
+        ));
+    }
+    out
+}
+
+/// La línea del registro de nido (en el equipo de la sesión sobre la que se actúa) de un
+/// `answer`, `screen`, `type` o `keys` de otra sesión: quién (nombre, equipo y dirección), sobre
+/// qué sesión y qué (`what`: la opción, el tamaño del texto o las teclas; nunca el texto). Si se
+/// negó o falló, por qué (también los «no» de `may_act` y de la pregunta de la carpeta).
+pub fn act_line(caller: &Caller, target: &Session, what: &str, failed: Option<&str>) -> String {
+    let mut line = format!(
+        "nido: «{}» de {} ({}) {what} en «{}» ({})",
+        loggable(&caller.name),
+        loggable(&caller.machine_name),
+        caller.address(),
+        loggable(&target.name),
+        target.id,
+    );
+    if let Some(e) = failed {
+        line.push_str(&format!(": no se pudo ({})", loggable(e)));
+    }
+    line
+}
+
+fn log_act<T>(caller: &Caller, target: &Session, what: &str, r: &Result<T, Fail>) {
+    let failed = r.as_ref().err().map(|f| f.1.as_str());
+    eprintln!("{}", act_line(caller, target, what, failed));
+}
+
+// ---------- Quién contestó (`by`) ----------
+
+/// Cuánto vale el apunte de quién contestó la pregunta de una sesión: el WebSocket `live` la
+/// manda enseguida (ver `Answers::due`).
+pub const ANSWERED_TTL: Duration = Duration::from_secs(30);
+
+// ---------- Lo que se recuerda de `screen`, `type` y `keys` ----------
+
+/// Cada cuánto, como mucho, va al registro que una sesión lee la pantalla de otra (`screen` se
+/// llama muchas veces seguidas: las lecturas no se apuntan todas).
+pub const SCREEN_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// Lo que recuerda nido para las herramientas de una privilegiada: con qué guardián de cada
+/// sesión se vio ya la caja de Claude (desde entonces, `keys` y `type` solo miran la pregunta de
+/// la carpeta: ver `prompt::ready_for_keys`), y cuándo se apuntó la última lectura de su pantalla.
+#[derive(Default)]
+pub struct Acts(std::sync::Mutex<ActsMap>);
+
+#[derive(Default)]
+struct ActsMap {
+    /// Sesión → pid del guardián con el que se vio la caja.
+    boxes: HashMap<String, i32>,
+    /// Sesión → cuándo se apuntó la última lectura de su pantalla.
+    screens: HashMap<String, Instant>,
+}
+
+impl Acts {
+    fn map(&self) -> std::sync::MutexGuard<'_, ActsMap> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// ¿Se vio ya la caja de Claude de `id` con su guardián de ahora (`holder`)?
+    pub fn box_seen(&self, id: &str, holder: Option<i32>) -> bool {
+        holder.is_some() && self.map().boxes.get(id).copied() == holder
+    }
+
+    /// Se vio la caja de Claude de `id` con el guardián `holder`.
+    pub fn saw_box(&self, id: &str, holder: Option<i32>) {
+        if let Some(pid) = holder {
+            self.map().boxes.insert(id.to_owned(), pid);
+        }
+    }
+
+    /// ¿Toca apuntar en el registro una lectura de la pantalla de `id`? Una cada
+    /// [`SCREEN_LOG_EVERY`] como mucho (y la apunta).
+    pub fn screen_log_due(&self, id: &str, now: Instant) -> bool {
+        let mut m = self.map();
+        match m.screens.get(id) {
+            Some(&at) if now.saturating_duration_since(at) < SCREEN_LOG_EVERY => false,
+            _ => {
+                m.screens.insert(id.to_owned(), now);
+                true
+            }
+        }
+    }
+}
+
+/// Quién contestó, con `answer`, la pregunta de cada sesión de aquí, si fue una privilegiada:
+/// para que la web y la app digan «Contestada por «…»». Va en el campo `by` de la primera
+/// pantalla que manda el WebSocket `live` después de contestarla (aunque sea la misma: se manda
+/// otra vez con él), y solo en esa.
+#[derive(Default)]
+pub struct Answers(std::sync::Mutex<AnswersMap>);
+
+#[derive(Default)]
+struct AnswersMap {
+    next: u64,
+    by_session: HashMap<String, Answered>,
+}
+
+struct Answered {
+    seq: u64,
+    name: String,
+    at: Instant,
+}
+
+impl Answers {
+    /// `name` acaba de contestar la pregunta de la sesión `id`.
+    pub fn answered(&self, id: &str, name: &str, now: Instant) {
+        let mut m = self.0.lock().expect("contestadas");
+        m.by_session
+            .retain(|_, a| now.duration_since(a.at) < ANSWERED_TTL);
+        m.next += 1;
+        let seq = m.next;
+        m.by_session.insert(
+            id.to_owned(),
+            Answered {
+                seq,
+                name: name.to_owned(),
+                at: now,
+            },
+        );
+    }
+
+    /// El último apunte hasta ahora (para un WebSocket que empieza: lo de antes no es suyo).
+    pub fn last(&self) -> u64 {
+        self.0.lock().expect("contestadas").next
+    }
+
+    /// El apunte nuevo y vigente de la sesión `id` para un WebSocket que ya dijo los de hasta
+    /// `seen`, si hay.
+    fn fresh<'a>(m: &'a AnswersMap, id: &str, seen: u64, now: Instant) -> Option<&'a Answered> {
+        m.by_session
+            .get(id)
+            .filter(|a| a.seq > seen && now.duration_since(a.at) < ANSWERED_TTL)
+    }
+
+    /// ¿Tiene que mandar ya la pantalla un WebSocket `live` de la sesión `id` que dijo los
+    /// apuntes hasta `seen`? (Si no cambia, no la mandaría.)
+    pub fn due(&self, id: &str, seen: u64, now: Instant) -> bool {
+        Self::fresh(&self.0.lock().expect("contestadas"), id, seen, now).is_some()
+    }
+
+    /// Para la pantalla que va a mandar ese WebSocket: quién contestó, si hay un apunte nuevo y
+    /// vigente. Cada apunte, una vez por WebSocket.
+    pub fn by_for(&self, id: &str, seen: &mut u64, now: Instant) -> Option<String> {
+        let m = self.0.lock().expect("contestadas");
+        let a = Self::fresh(&m, id, *seen, now)?;
+        *seen = a.seq;
+        Some(a.name.clone())
     }
 }
 
@@ -1016,6 +1293,29 @@ struct AnswerArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ScreenArgs {
+    session: String,
+    /// Las últimas tantas líneas de antes de la pantalla.
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypeArgs {
+    session: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysArgs {
+    session: String,
+    keys: Vec<prompt::KeyStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AlertArgs {
     text: String,
     /// `low`, `normal` (sin ella) o `urgent`: ver [`server::Urgency::of_json`].
@@ -1079,6 +1379,9 @@ pub struct Entry {
     /// Cuánto lleva de su plan («3/12»), si tiene uno (entero, con `plan_get`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Privilegiada: otra privilegiada no puede actuar sobre ella (ver `may_act`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
 }
 
 /// Lo que se dice de los mensajes de la bandeja de `id` que no llegaron (siguen en ella).
@@ -1121,6 +1424,7 @@ fn entry(st: &AppState, me: &Machine, caller: &Caller, v: &SessionView, state: S
         delivery_error: delivery_error(st, &v.id),
         // El de la lista (el plan entero no hace falta, y leerlo aquí tomaría su cerrojo).
         plan: v.plan.as_ref().map(|p| format!("{}/{}", p.done, p.total)),
+        privileged: v.privileged,
     }
 }
 
@@ -1191,7 +1495,7 @@ pub async fn api_mcp(
         "leave" => crate::board_tools::tool_leave(&st, &session, args).await,
         "board_delete" => crate::board_tools::tool_board_delete(&st, &session, args).await,
         _ => {
-            let caller = Caller::local(&me, &session.id, &session.name);
+            let caller = Caller::session(&me, &st.paths, &session);
             run_tool(&st, &me, &caller, &tool, args).await
         }
     };
@@ -1206,9 +1510,9 @@ pub async fn api_mcp(
 /// `project`, `objective`, `join`, `leave` y `board_delete`. Esas van siempre al nido de quien
 /// las usa. Y, para su nido, `status` (lo que miran sus esperas) y `alerts` (las de aquí sin
 /// leer, para `nido alerts`).
-pub const PEER_TOOLS: [&str; 11] = [
+pub const PEER_TOOLS: [&str; 14] = [
     "sessions", "send", "read", "open", "answer", "close", "start", "stop", "status", "alerts",
-    "plan_get",
+    "plan_get", "screen", "type", "keys",
 ];
 
 /// Una herramienta (menos `alert`), para quien llame: de aquí o de otro equipo.
@@ -1224,6 +1528,9 @@ async fn run_tool(st: &AppState, me: &Machine, caller: &Caller, tool: &str, args
         "stop" => tool_stop(st, me, caller, args).await,
         "status" => tool_status(st, me, caller, args).await,
         "plan_get" => tool_plan_get(st, me, caller, args).await,
+        "screen" => tool_screen(st, me, caller, args).await,
+        "type" => tool_type(st, me, caller, args).await,
+        "keys" => tool_keys(st, me, caller, args).await,
         _ => Err(fail(
             StatusCode::NOT_FOUND,
             format!("no hay ninguna herramienta {tool:?}"),
@@ -1431,7 +1738,7 @@ async fn forward(
     method: &str,
     mut params: Value,
 ) -> Reply {
-    params["caller"] = json!({ "id": caller.id, "name": caller.name });
+    params["caller"] = caller.forwarded();
     let v = st
         .peer_member(machine, method, params)
         .await
@@ -1785,6 +2092,14 @@ async fn status_of(st: &AppState, v: &SessionView) -> (Status, Option<Menu>) {
     (status(true, running, busy, menu.is_some()), menu)
 }
 
+/// ¿Está trabajando ahora la sesión de aquí `id`? (Para avisar antes de reiniciarla.)
+pub(crate) async fn working(st: &AppState, id: &str) -> bool {
+    match view(st, id).await {
+        Some(v) => status_of(st, &v).await.0 == Status::Working,
+        None => false,
+    }
+}
+
 /// La sesión como la ve la web ahora mismo.
 async fn view(st: &AppState, id: &str) -> Option<SessionView> {
     st.scan().await;
@@ -1805,7 +2120,7 @@ async fn tool_sessions(st: &AppState, me: &Machine, caller: &Caller, args: Value
         // A otro equipo va en un solo mensaje Noise: con tope, y diciendo si se recortó.
         return Ok(fit_sessions(local_sessions(st, me, caller).await, MAX_READ));
     }
-    let who = json!({ "caller": { "id": caller.id, "name": caller.name } });
+    let who = json!({ "caller": caller.forwarded() });
     let (local, remote) = tokio::join!(
         local_sessions(st, me, caller),
         ask_others(st, me, "sessions", who)
@@ -2428,6 +2743,7 @@ fn opened_session(
         opened_by: Some(opened_by),
         alerts: vec![],
         provider: None,
+        privileged: false,
     }
 }
 
@@ -2441,28 +2757,39 @@ async fn tool_answer(st: &AppState, me: &Machine, caller: &Caller, args: Value) 
         }
     };
     let s = session_here(st, id).await?;
-    if !caller.owns(me, s.opened_by.as_deref()) {
-        return Err(fail(
-            StatusCode::FORBIDDEN,
-            "solo puedes contestar las sesiones que abriste",
-        ));
+    let what = answer_summary(a.option.as_deref(), a.text.as_deref());
+    let r = answer_here(st, me, caller, &s, a).await;
+    log_act(caller, &s, &what, &r);
+    r?;
+    // Para la tarjeta de la web y la app: «Contestada por «…»».
+    if caller.privileged {
+        st.answers.answered(&s.id, &caller.name, Instant::now());
     }
+    Ok(json!({ "ok": true }))
+}
+
+/// `answer` en la sesión de aquí `s`, ya encontrada (lo que pase, al registro).
+async fn answer_here(
+    st: &AppState,
+    me: &Machine,
+    caller: &Caller,
+    s: &Session,
+    a: AnswerArgs,
+) -> Result<(), Fail> {
+    may_act(me, caller, s, Act::Answer)?;
     if a.option.is_none() && a.text.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "falta la opción o el texto"));
     }
     let _one = st.turn(&s.id).await;
-    let Ok(stream) = server::holder_connect(st, &s.id, viewer()).await else {
-        return Err(fail(StatusCode::CONFLICT, "la sesión no está en marcha"));
-    };
-    let (rd, wr) = crate::ipc::split(stream);
-    let mut scr = prompt::Screen::new(rd, wr);
+    let mut scr = screen_here(st, &s.id).await?;
     let screen = scr
         .screen()
         .await
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;
     // Confiar en la carpeta es siempre del usuario (a él se le avisa: ver
-    // `AppState::trust_waiting`).
-    if prompt::trust_screen(&screen) {
+    // `AppState::trust_waiting`). Para una privilegiada, mirando toda la pantalla (falla
+    // cerrada: ver `prompt::trust_anywhere`).
+    if prompt::trust_screen(&screen) || (caller.privileged && prompt::trust_anywhere(&screen)) {
         return Err(fail(
             StatusCode::FORBIDDEN,
             trust_note(&s.cwd, s.opened_by.is_some()),
@@ -2499,7 +2826,273 @@ async fn tool_answer(st: &AppState, me: &Machine, caller: &Caller, args: Value) 
     };
     prompt::answer(&mut scr, &req)
         .await
+        .map_err(|e| fail(StatusCode::CONFLICT, e))
+}
+
+/// La pantalla de una sesión de aquí para leerla o teclear en ella (como `answer`).
+async fn screen_here(
+    st: &AppState,
+    id: &str,
+) -> Result<prompt::Screen<crate::ipc::ReadHalf, crate::ipc::WriteHalf>, Fail> {
+    let Ok(stream) = server::holder_connect(st, id, viewer()).await else {
+        return Err(fail(StatusCode::CONFLICT, "la sesión no está en marcha"));
+    };
+    let (rd, wr) = crate::ipc::split(stream);
+    Ok(prompt::Screen::new(rd, wr))
+}
+
+/// Cuántas líneas de antes de la pantalla da `screen` como mucho (luego se recortan a
+/// `MAX_READ`).
+pub const MAX_SCREEN_LINES: usize = 2000;
+
+/// Dónde está el cursor en `screen` (fila y columna, desde 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CursorAt {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// Lo que devuelve `screen`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScreenOut {
+    pub state: Status,
+    /// Lo que se ve, en texto plano (una línea por fila).
+    pub screen: String,
+    /// Un guardián de antes no lo sabe dar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorAt>,
+    /// Con `lines`: las últimas líneas de antes de la pantalla.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
+    /// La pregunta es la de confiar en la carpeta (ver `trust_note`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Se quitaron líneas de antes (las más antiguas) para no pasar de `MAX_READ`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Las últimas `n` líneas de antes de la pantalla, en texto plano: el historial (`history`, con
+/// la pantalla al final y con colores) sin la pantalla (`screen`, ya en texto plano). Si el final
+/// del historial no es la pantalla tal cual (cambió entre medias, o en Windows, que parte las
+/// filas de otra manera), se quitan tantas líneas como tiene.
+pub fn lines_before(history: &str, screen: &str, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let history = prompt::strip_sgr(history);
+    let history = history.trim_end();
+    let screen = screen.trim_end();
+    let rest = match history.strip_suffix(screen) {
+        Some(p) if p.is_empty() || p.ends_with('\n') => p,
+        _ => {
+            let all: Vec<&str> = history.lines().collect();
+            let keep = all.len().saturating_sub(screen.lines().count());
+            let cut: usize = all[..keep].iter().map(|l| l.len() + 1).sum();
+            &history[..cut.min(history.len())]
+        }
+    };
+    let lines: Vec<&str> = rest.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Recorta la salida de `screen` a `max` bytes de JSON: fuera las líneas de antes más antiguas.
+pub fn fit_screen(out: &mut ScreenOut, max: usize) {
+    loop {
+        let total = json_len(out);
+        if total <= max || out.before.is_none() {
+            return;
+        }
+        out.truncated = true;
+        let before = out.before.as_mut().expect("líneas de antes");
+        // Lo que sobra, más el resto de la línea en la que cae.
+        let mut at = (total - max).min(before.len());
+        while !before.is_char_boundary(at) {
+            at += 1;
+        }
+        match before[at..].find('\n') {
+            Some(i) => {
+                before.drain(..at + i + 1);
+            }
+            None => out.before = None,
+        }
+    }
+}
+
+/// `screen`: la pantalla de una sesión en texto plano, el cursor, la pregunta pendiente y, con
+/// `lines`, lo de antes. Solo una privilegiada.
+async fn tool_screen(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Reply {
+    let raw = args.clone();
+    let a: ScreenArgs = args_of(args)?;
+    let id = match place(me, caller, &a.session)? {
+        Where::Here(id) => id,
+        Where::There { machine, id } => {
+            privileged_only(caller, Act::Screen)?;
+            return forward(st, me, caller, &machine, "screen", with_session(raw, id)).await;
+        }
+    };
+    let s = session_here(st, id).await?;
+    let lines = a.lines.map(|n| n.min(MAX_SCREEN_LINES)).filter(|&n| n > 0);
+    let what = match lines {
+        Some(n) => format!("lee la pantalla y {n} líneas de antes"),
+        None => "lee la pantalla".to_owned(),
+    };
+    let r = screen_out(st, me, caller, &s, lines).await;
+    // Los «no», siempre; las lecturas, una por minuto y sesión como mucho.
+    if r.is_err() || st.acts.screen_log_due(&s.id, Instant::now()) {
+        log_act(caller, &s, &what, &r);
+    }
+    to_json(&r?)
+}
+
+/// Lo de `screen` en la sesión de aquí `s`, ya encontrada (lo que pase, al registro).
+async fn screen_out(
+    st: &AppState,
+    me: &Machine,
+    caller: &Caller,
+    s: &Session,
+    lines: Option<usize>,
+) -> Result<ScreenOut, Fail> {
+    may_act(me, caller, s, Act::Screen)?;
+    let Some(v) = view(st, &s.id).await.filter(|v| v.alive) else {
+        return Err(fail(StatusCode::CONFLICT, "la sesión no está en marcha"));
+    };
+    let mut scr = screen_here(st, &s.id).await?;
+    let (text, cursor) = scr
+        .screen_cursor()
+        .await
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let plain = prompt::strip_sgr(&text).trim_end().to_owned();
+    let before = match lines {
+        Some(n) => {
+            let history = scr
+                .history()
+                .await
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+            Some(lines_before(&history, &plain, n))
+        }
+        None => None,
+    };
+    let menu = prompt::parse(&text);
+    let c = v.claude.as_ref();
+    let running = c.is_some_and(|c| c.running);
+    let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));
+    // Como lo mira `type` o `keys`: en toda la pantalla. Sin menú, puede ser texto citado.
+    let note = match (prompt::trust_anywhere(&text), menu.is_some()) {
+        (false, _) => None,
+        (true, true) => Some(i18n::tr(&trust_note(&s.cwd, s.opened_by.is_some()))),
+        (true, false) => Some(i18n::tr(TRUST_QUOTED)),
+    };
+    let mut out = ScreenOut {
+        state: status(true, running, busy, menu.is_some()),
+        screen: plain,
+        cursor: cursor.map(|(row, col)| CursorAt { row, col }),
+        before,
+        question: menu.as_ref().map(Question::from),
+        note,
+        truncated: false,
+    };
+    fit_screen(&mut out, MAX_READ);
+    Ok(out)
+}
+
+/// La nota de `screen` si en la pantalla están las frases de la pregunta de la carpeta pero no
+/// se ve su menú.
+pub const TRUST_QUOTED: &str = "la pantalla parece preguntar si confiar en la carpeta (puede ser \
+    texto citado): mientras se vea, ni `type` ni `keys`";
+
+/// Un «no» de `prompt::ready_for_keys` (o de `prompt::press`): la pregunta de la carpeta, 403;
+/// lo demás, 409.
+fn not_ready(e: String) -> Fail {
+    let code = if e == prompt::TRUST_KEYS {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::CONFLICT
+    };
+    fail(code, e)
+}
+
+/// `type`: pega un texto en la terminal de una sesión y pulsa Enter, como si lo escribiera el
+/// usuario (un turno suyo, no un mensaje del channel; si trabaja, Claude lo deja en cola). Solo
+/// una privilegiada, solo si se ve la caja de Claude y nunca con la pregunta de confiar en la
+/// carpeta en pantalla.
+async fn tool_type(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Reply {
+    let raw = args.clone();
+    let a: TypeArgs = args_of(args)?;
+    let text = a.text.trim();
+    if text.is_empty() {
+        return Err(bad_request("falta el texto".into()));
+    }
+    if text.len() > MAX_PROMPT {
+        return Err(bad_request(format!(
+            "el texto pasa de {} KB",
+            MAX_PROMPT / 1024
+        )));
+    }
+    let id = match place(me, caller, &a.session)? {
+        Where::Here(id) => id,
+        Where::There { machine, id } => {
+            privileged_only(caller, Act::Type)?;
+            return forward(st, me, caller, &machine, "type", with_session(raw, id)).await;
+        }
+    };
+    let s = session_here(st, id).await?;
+    let what = format!("escribe un texto de {} caracteres", text.chars().count());
+    let r = async {
+        may_act(me, caller, &s, Act::Type)?;
+        let _one = st.turn(&s.id).await;
+        let mut scr = screen_here(st, &s.id).await?;
+        let holder = launch::holder_pid(&st.paths, &s.id);
+        let mut seen = st.acts.box_seen(&s.id, holder);
+        let ready = prompt::wait_ready(&mut scr, false, &mut seen).await;
+        if seen {
+            st.acts.saw_box(&s.id, holder);
+        }
+        ready.map_err(not_ready)?;
+        prompt::send_message(&mut scr, text)
+            .await
+            .map_err(|e| fail(StatusCode::CONFLICT, e))
+    }
+    .await;
+    log_act(caller, &s, &what, &r);
+    r?;
+    Ok(json!({ "ok": true }))
+}
+
+/// `keys`: manda pulsaciones (teclas con nombre y trozos de texto, ver `prompt::key_steps`) a la
+/// terminal de una sesión. Solo una privilegiada; antes de cada paso, que se vea la caja de
+/// Claude o un menú suyo y no la pregunta de confiar en la carpeta (`prompt::ready_for_keys`).
+async fn tool_keys(st: &AppState, me: &Machine, caller: &Caller, args: Value) -> Reply {
+    let raw = args.clone();
+    let a: KeysArgs = args_of(args)?;
+    // Todo comprobado antes de mandar nada (y de apuntar los nombres en el registro).
+    let steps = prompt::key_steps(&a.keys).map_err(bad_request)?;
+    let id = match place(me, caller, &a.session)? {
+        Where::Here(id) => id,
+        Where::There { machine, id } => {
+            privileged_only(caller, Act::Keys)?;
+            return forward(st, me, caller, &machine, "keys", with_session(raw, id)).await;
+        }
+    };
+    let s = session_here(st, id).await?;
+    let what = format!("pulsa {}", prompt::keys_summary(&a.keys));
+    let r = async {
+        may_act(me, caller, &s, Act::Keys)?;
+        let _one = st.turn(&s.id).await;
+        let mut scr = screen_here(st, &s.id).await?;
+        let holder = launch::holder_pid(&st.paths, &s.id);
+        let mut seen = st.acts.box_seen(&s.id, holder);
+        let r = prompt::press(&mut scr, &steps, &mut seen).await;
+        if seen {
+            st.acts.saw_box(&s.id, holder);
+        }
+        r.map_err(not_ready)
+    }
+    .await;
+    log_act(caller, &s, &what, &r);
+    r?;
     Ok(json!({ "ok": true }))
 }
 
@@ -2942,6 +3535,7 @@ mod tests {
             unread: false,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             items_rev: 0,
             secret: None,
             plan: None,
@@ -3234,6 +3828,7 @@ mod tests {
             opened_by: None,
             alerts: vec![],
             provider: None,
+            privileged: false,
         };
         let s = st.registry.lock().await.add(s).unwrap();
         (st, s)
@@ -3415,7 +4010,7 @@ mod tests {
             *asked.lock().unwrap(),
             [(
                 "plan_get".to_owned(),
-                json!({"session": "abcd1234", "caller": {"id": s.id, "name": "api"}})
+                json!({"session": "abcd1234", "caller": {"id": s.id, "name": "api", "privileged": false}})
             )]
         );
         let plan = json!({"plan": {"phases": [], "updated": 1}, "progress": "0/0"});
@@ -3446,6 +4041,89 @@ mod tests {
         assert_eq!(
             (e.0, e.1.as_str()),
             (StatusCode::NOT_FOUND, "no existe esa sesión")
+        );
+    }
+
+    /// `screen`, `type` y `keys` de una sesión de otro equipo se le piden a ese equipo, diciendo
+    /// que quien llama es privilegiada; los de una que no lo es, ni se piden.
+    #[tokio::test]
+    async fn the_privileged_tools_go_to_the_other_machine() {
+        let _limit = crate::watchdog::limit(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, s) = with_plan_session(tmp.path()).await;
+        st.group.add_member("lejano-id", "bWFj", "Lejano");
+        type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+        let asked: Asked = Default::default();
+        let n = asked.clone();
+        assert!(st.set_peer_link(Box::new(move |_, method, params| {
+            n.lock().unwrap().push((method, params));
+            Box::pin(async move { Ok(json!({"ok": true})) })
+        })));
+        let me = Machine::of(&st);
+        let mut director = s.clone();
+        director.privileged = true;
+        let director = Caller::session(&me, &st.paths, &director);
+        let normal = Caller::session(&me, &st.paths, &s);
+        let steps = json!([{"key": "Esc"}, {"text": "/mcp"}, {"key": "Enter"}]);
+        let calls = [
+            ("screen", json!({"session": "Lejano/abcd1234", "lines": 10})),
+            (
+                "type",
+                json!({"session": "Lejano/abcd1234", "text": "hola"}),
+            ),
+            ("keys", json!({"session": "Lejano/abcd1234", "keys": steps})),
+        ];
+        for (tool, args) in &calls {
+            let e = run_tool(&st, &me, &normal, tool, args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN, "{tool}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        for (tool, args) in &calls {
+            let r = run_tool(&st, &me, &director, tool, args.clone())
+                .await
+                .unwrap();
+            assert_eq!(r, json!({"ok": true}), "{tool}");
+        }
+        let who = json!({"id": s.id, "name": "api", "privileged": true});
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                (
+                    "screen".to_owned(),
+                    json!({"session": "abcd1234", "lines": 10, "caller": who})
+                ),
+                (
+                    "type".to_owned(),
+                    json!({"session": "abcd1234", "text": "hola", "caller": who})
+                ),
+                (
+                    "keys".to_owned(),
+                    json!({"session": "abcd1234", "keys": steps, "caller": who})
+                ),
+            ]
+        );
+        // Unas teclas que no existen, ni se piden.
+        let e = run_tool(
+            &st,
+            &me,
+            &director,
+            "keys",
+            json!({"session": "Lejano/abcd1234", "keys": [{"key": "F13"}]}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1, "tecla desconocida: «F13»");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        // Ni sobre sí misma escrita con su equipo.
+        let mine = format!("{}/{}", me.name, s.id);
+        let e = run_tool(&st, &me, &director, "screen", json!({"session": mine}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (StatusCode::BAD_REQUEST, "no puedes hacerlo sobre ti misma")
         );
     }
 
@@ -3483,6 +4161,360 @@ mod tests {
         // otro equipo por su dirección.
         assert_eq!(here.reader(), "padre1");
         assert_eq!(there.reader(), "mac-id/padre1");
+    }
+
+    #[test]
+    fn who_is_privileged_comes_from_the_registry_or_from_the_callers_machine() {
+        let m = me(Some("k123"));
+        // La de aquí: de su sesión en el registro.
+        let mut s = target("dir1", None, false);
+        assert!(!Caller::session(&m, &test_paths(), &s).privileged);
+        s.privileged = true;
+        let here = Caller::session(&m, &test_paths(), &s);
+        assert!(here.privileged && here.local);
+        assert_eq!(here.address(), format!("k123/{}", s.id));
+        // La de otro equipo: lo que diga su equipo; un nido de antes no lo dice (no lo es).
+        assert!(!remote("padre1").privileged);
+        let there = Caller::remote(
+            &m,
+            &mac(),
+            Some(json!({"id": "padre1", "name": "padre", "privileged": true})),
+        )
+        .unwrap();
+        assert!(there.privileged);
+        // Y lo que se manda al reenviar dice lo que es la de aquí.
+        assert_eq!(
+            here.forwarded(),
+            json!({"id": s.id, "name": "dir1", "privileged": true})
+        );
+    }
+
+    /// Unas rutas que no existen (ninguna sesión es la de «consultas»).
+    fn test_paths() -> Paths {
+        let d = PathBuf::from("/nido-que-no-existe");
+        Paths {
+            runtime: d.join("run"),
+            data: d.join("data"),
+            state: d.join("state"),
+            config: d.join("config"),
+            home: d.clone(),
+            server: None,
+        }
+    }
+
+    /// Una sesión de Claude de aquí, abierta por `opened_by`.
+    fn target(name: &str, opened_by: Option<&str>, privileged: bool) -> Session {
+        Session {
+            id: new_id(),
+            name: name.into(),
+            cwd: "/tmp".into(),
+            argv: vec!["claude".into()],
+            env: vec![],
+            autostart: false,
+            created: 0,
+            claude: Some(ClaudeLink {
+                session_id: "conv".into(),
+                config_dir: None,
+                account: None,
+                inside_shell: false,
+            }),
+            folder: None,
+            finished: 0,
+            stopped: 0,
+            seen: 0,
+            opened_by: opened_by.map(str::to_owned),
+            alerts: vec![],
+            privileged,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn what_each_session_may_do_to_another() {
+        let m = me(Some("k123"));
+        let director = Caller::session(&m, &test_paths(), &target("directora", None, true));
+        let mother = Caller::local(&m, "padre1", "padre");
+        let child = target("hija", Some("k123/padre1"), false);
+        let other = target("otra", None, false);
+        let peer = target("par", None, true);
+        let code = |r: Result<(), Fail>| r.map_err(|f| (f.0, f.1)).err().map(|e| e.0);
+        // `answer`: la madre, las que abrió; la privilegiada, cualquiera que no lo sea.
+        assert!(may_act(&m, &mother, &child, Act::Answer).is_ok());
+        let e = may_act(&m, &mother, &other, Act::Answer).unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                "solo puedes contestar las sesiones que abriste"
+            )
+        );
+        assert!(may_act(&m, &director, &child, Act::Answer).is_ok());
+        assert!(may_act(&m, &director, &other, Act::Answer).is_ok());
+        // `screen`, `type` y `keys`: solo la privilegiada.
+        for act in [Act::Screen, Act::Type, Act::Keys] {
+            assert!(may_act(&m, &director, &other, act).is_ok());
+            let e = may_act(&m, &mother, &child, act).unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN);
+            assert_eq!(
+                e.1,
+                format!("solo una sesión privilegiada puede usar «{}»", act.tool())
+            );
+        }
+        // Ni contra otra privilegiada ni contra sí misma.
+        for act in [Act::Answer, Act::Screen, Act::Type, Act::Keys] {
+            let e = may_act(&m, &director, &peer, act).unwrap_err();
+            assert_eq!(
+                (e.0, e.1.as_str()),
+                (
+                    StatusCode::FORBIDDEN,
+                    "una sesión privilegiada no puede actuar sobre otra privilegiada"
+                )
+            );
+            let mut me_too = target("directora", None, false);
+            me_too.id = director.id.clone();
+            assert_eq!(
+                code(may_act(&m, &director, &me_too, act)),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        // La de otro equipo con el mismo id no es ella.
+        let remote_director = Caller::remote(
+            &m,
+            &mac(),
+            Some(json!({"id": other.id, "name": "x", "privileged": true})),
+        )
+        .unwrap();
+        assert!(may_act(&m, &remote_director, &other, Act::Keys).is_ok());
+        assert_eq!(
+            code(may_act(&m, &remote_director, &peer, Act::Keys)),
+            Some(StatusCode::FORBIDDEN)
+        );
+        // Ni la madre contesta a una hija suya que el usuario hizo privilegiada.
+        let mut marked = child.clone();
+        marked.privileged = true;
+        let e = may_act(&m, &mother, &marked, Act::Answer).unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                "esa sesión es privilegiada: solo el usuario puede actuar sobre ella"
+            )
+        );
+        // Solo sobre sesiones de Claude; y `type` y `keys`, solo si es Claude directamente (con
+        // una shell detrás, lo escrito iría a ella).
+        let mut shell = other.clone();
+        shell.argv = vec!["bash".into()];
+        for act in [Act::Answer, Act::Screen] {
+            assert!(may_act(&m, &director, &shell, act).is_ok(), "{act:?}");
+        }
+        for act in [Act::Type, Act::Keys] {
+            let e = may_act(&m, &director, &shell, act).unwrap_err();
+            assert_eq!(
+                (e.0, e.1),
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "«{}» solo vale en una sesión que es Claude directamente, sin una shell \
+                         detrás",
+                        act.tool()
+                    )
+                )
+            );
+        }
+        let mut not_claude = other.clone();
+        not_claude.claude = None;
+        for act in [Act::Answer, Act::Screen, Act::Type, Act::Keys] {
+            let e = may_act(&m, &director, &not_claude, act).unwrap_err();
+            assert_eq!(
+                (e.0, e.1.as_str()),
+                (StatusCode::BAD_REQUEST, "solo sobre sesiones de Claude")
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_remembered_of_the_privileged_tools() {
+        let a = Acts::default();
+        // La caja, por guardián: con otro (otro arranque), se vuelve a mirar.
+        assert!(!a.box_seen("s1", Some(10)));
+        a.saw_box("s1", Some(10));
+        assert!(a.box_seen("s1", Some(10)));
+        assert!(!a.box_seen("s1", Some(11)));
+        assert!(!a.box_seen("s1", None));
+        assert!(!a.box_seen("s2", Some(10)));
+        a.saw_box("s2", None);
+        assert!(!a.box_seen("s2", None));
+        // Las lecturas de la pantalla, una por minuto y sesión al registro.
+        let t = Instant::now();
+        assert!(a.screen_log_due("s1", t));
+        assert!(!a.screen_log_due("s1", t + Duration::from_secs(59)));
+        assert!(a.screen_log_due("s2", t + Duration::from_secs(1)));
+        assert!(a.screen_log_due("s1", t + SCREEN_LOG_EVERY));
+    }
+
+    #[test]
+    fn who_answered_goes_once_in_the_next_screen() {
+        let a = Answers::default();
+        let t0 = Instant::now();
+        let mut seen = a.last();
+        // Nada apuntado.
+        assert!(!a.due("s1", seen, t0));
+        assert_eq!(a.by_for("s1", &mut seen, t0), None);
+        // Uno de antes de abrirse el WebSocket no es suyo.
+        a.answered("s1", "vieja", t0);
+        let mut seen = a.last();
+        assert!(!a.due("s1", seen, t0));
+        assert_eq!(a.by_for("s1", &mut seen, t0), None);
+        // Contesta la directora: la pantalla siguiente (y solo esa) lo dice, en esa sesión.
+        a.answered("s1", "directora", t0);
+        assert!(a.due("s1", seen, t0));
+        assert!(!a.due("s2", seen, t0));
+        assert_eq!(a.by_for("s2", &mut seen, t0), None);
+        assert_eq!(a.by_for("s1", &mut seen, t0).as_deref(), Some("directora"));
+        assert!(!a.due("s1", seen, t0));
+        assert_eq!(a.by_for("s1", &mut seen, t0), None);
+        // Otro WebSocket que ya estaba abierto también lo dice.
+        let mut other = seen - 1;
+        assert_eq!(a.by_for("s1", &mut other, t0).as_deref(), Some("directora"));
+        // Otra vez la misma: otra vez.
+        a.answered("s1", "directora", t0);
+        assert_eq!(a.by_for("s1", &mut seen, t0).as_deref(), Some("directora"));
+        // Pasado el rato, ya no vale.
+        a.answered("s1", "otra", t0);
+        assert!(!a.due("s1", seen, t0 + ANSWERED_TTL));
+        assert_eq!(a.by_for("s1", &mut seen, t0 + ANSWERED_TTL), None);
+    }
+
+    #[test]
+    fn the_lines_before_the_screen() {
+        let screen = "fila 1\nfila 2";
+        let history = "\x1b[32muno\x1b[m\ndos\ntres\nfila 1\nfila 2\n";
+        assert_eq!(lines_before(history, screen, 2), "dos\ntres");
+        assert_eq!(lines_before(history, screen, 10), "uno\ndos\ntres");
+        assert_eq!(lines_before(history, screen, 0), "");
+        // Nada antes de la pantalla.
+        assert_eq!(lines_before("fila 1\nfila 2", screen, 5), "");
+        // El final no es la pantalla tal cual (cambió, o Windows parte las filas de otro modo):
+        // fuera tantas líneas como tiene.
+        assert_eq!(
+            lines_before("uno\ndos\notra 1\notra 2", screen, 5),
+            "uno\ndos"
+        );
+        // Ni a media línea: «xfila 1» no es la pantalla.
+        assert_eq!(lines_before("uno\nxfila 1\nfila 2", screen, 5), "uno");
+    }
+
+    #[test]
+    fn the_screen_fits_dropping_the_oldest_lines_before() {
+        let line = |i: usize| format!("línea {i} ñ{}", "x".repeat(50));
+        let before: Vec<String> = (0..2000).map(line).collect();
+        let mut out = ScreenOut {
+            state: Status::Idle,
+            screen: "pantalla".into(),
+            cursor: Some(CursorAt { row: 1, col: 3 }),
+            before: Some(before.join("\n")),
+            question: None,
+            note: None,
+            truncated: false,
+        };
+        fit_screen(&mut out, 10_000);
+        assert!(json_len(&out) <= 10_000);
+        assert!(out.truncated);
+        let kept = out.before.clone().unwrap();
+        // Las más nuevas, enteras.
+        assert!(kept.ends_with(&line(1999)), "{kept}");
+        assert!(kept.starts_with("línea "), "{kept}");
+        assert_eq!(out.screen, "pantalla");
+        // Si ni así cabe, sin las de antes.
+        fit_screen(&mut out, 50);
+        assert_eq!(out.before, None);
+        // Lo que cabe, tal cual.
+        let mut small = ScreenOut {
+            before: Some("a\nb".into()),
+            truncated: false,
+            ..out.clone()
+        };
+        fit_screen(&mut small, MAX_READ);
+        assert_eq!(small.before.as_deref(), Some("a\nb"));
+        assert!(!small.truncated);
+        let v = serde_json::to_value(&small).unwrap();
+        assert_eq!(v["cursor"], json!({"row": 1, "col": 3}));
+        assert!(v.get("truncated").is_none() && v.get("question").is_none());
+    }
+
+    #[test]
+    fn the_log_says_who_on_what_and_what_but_never_the_text() {
+        let m = me(Some("k123"));
+        let director = Caller::session(&m, &test_paths(), &target("directora", None, true));
+        let t = target("hija", None, false);
+        let line = act_line(&director, &t, &answer_summary(Some("2"), None), None);
+        assert_eq!(
+            line,
+            format!(
+                "nido: «directora» de {} (k123/{}) contesta la opción «2» en «hija» ({})",
+                m.name, director.id, t.id
+            )
+        );
+        // Con texto: cuánto, no qué.
+        let what = answer_summary(Some("No\u{1b}[2J"), Some("la clave es 1234"));
+        assert_eq!(
+            what,
+            "contesta la opción «No[2J» con un texto de 16 caracteres"
+        );
+        assert!(!what.contains("1234"));
+        let keys = [
+            prompt::KeyStep {
+                key: Some("Esc".into()),
+                text: None,
+            },
+            prompt::KeyStep {
+                key: None,
+                text: Some("contraseña".into()),
+            },
+        ];
+        let line = act_line(
+            &remote("padre1"),
+            &t,
+            &format!("pulsa {}", prompt::keys_summary(&keys)),
+            Some("la sesión se ha cerrado"),
+        );
+        assert!(
+            line.ends_with(&format!(
+                "pulsa Esc, texto de 10 caracteres en «hija» ({}): no se pudo (la sesión se ha cerrado)",
+                t.id
+            )),
+            "{line}"
+        );
+        assert!(line.contains("mac-id/padre1"), "{line}");
+        assert!(!line.contains("contraseña"), "{line}");
+        // Un nombre de otro equipo, sin caracteres de control y corto.
+        let mut odd = remote("padre1");
+        odd.name = format!("a\nb{}", "x".repeat(200));
+        let line = act_line(&odd, &t, "escribe un texto de 3 caracteres", None);
+        assert!(
+            !line.contains('\n') && line.contains("«ab") && line.contains("…»"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn only_a_privileged_session_sees_its_tools_work() {
+        let m = me(Some("k123"));
+        let director = Caller::session(&m, &test_paths(), &target("directora", None, true));
+        let normal = Caller::session(&m, &test_paths(), &target("normal", None, false));
+        for act in [Act::Screen, Act::Type, Act::Keys] {
+            assert!(privileged_only(&director, act).is_ok());
+            let e = privileged_only(&normal, act).unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN);
+            assert_eq!(
+                e.1,
+                format!("solo una sesión privilegiada puede usar «{}»", act.tool())
+            );
+        }
+        // Y van también por el canal de otro equipo.
+        for t in ["screen", "type", "keys"] {
+            assert!(PEER_TOOLS.contains(&t), "{t}");
+        }
     }
 
     #[test]
@@ -3841,6 +4873,7 @@ mod tests {
             channel_error: None,
             delivery_error: None,
             plan: None,
+            privileged: false,
         }
     }
 

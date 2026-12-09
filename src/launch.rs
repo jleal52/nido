@@ -87,6 +87,13 @@ impl Paths {
         std::path::absolute(&dir).unwrap_or(dir)
     }
 
+    /// ¿Va como privilegiada la sesión `s`? Su marca, salvo la de «consultas» de la voz, que va
+    /// aislada y nunca lo es. Lo único que lo decide: al arrancarla, al llamar ella (las
+    /// herramientas del MCP) y en lo que ven la web y la app.
+    pub fn privileged(&self, s: &Session) -> bool {
+        s.privileged && !self.is_consultas(&s.cwd)
+    }
+
     /// ¿Es `cwd` la carpeta de «consultas»? Por la ruta, no por el nombre de la sesión: una que
     /// se llame así en otra carpeta es como cualquier otra. Escrita de otra forma (con un enlace
     /// por medio), también; pero si la de «consultas» es ella misma un enlace (la API no la da),
@@ -755,6 +762,23 @@ pub fn set_mcp(paths: &Paths, on: bool) -> io::Result<()> {
     }
 }
 
+/// Lo que ningún Claude que lance nido puede leer ni tocar: la carpeta de los secretos (ver
+/// `secrets.rs`), el token de la consola, el registro de sesiones (con ellos podría hablar con
+/// nido como el usuario, o cambiarse la marca de privilegiada) y los tokens de los teléfonos.
+pub fn guard_rules(paths: &Paths) -> Vec<String> {
+    let mut rules = claude::secrets_rules(&paths.state.join("secrets"));
+    rules.extend(claude::file_rules(&paths.token()));
+    rules.extend(claude::file_rules(&paths.registry()));
+    // Los tokens de los dispositivos (los avisos al móvil).
+    rules.extend(claude::file_rules(&paths.data.join("phones.json")));
+    rules
+}
+
+/// En el entorno de una sesión privilegiada (`Session::privileged`), `1`: su `nido mcp` enseña
+/// las herramientas que solo tiene ella (`screen`, `type`, `keys`). Solo para enseñarlas: quien
+/// decide si puede usarlas es `nido serve`, con su registro.
+pub const PRIVILEGED_ENV: &str = "NIDO_PRIVILEGED";
+
 /// La configuración con la que arranca el guardián de esta sesión: la orden tal cual, o, si
 /// dentro hay un Claude con conversación, retomarla (directamente o escribiéndolo en la shell).
 /// Si la orden es `claude` y el MCP está encendido, con el channel de nido (`channel`).
@@ -781,8 +805,15 @@ pub fn holder_config(
     let mut initial_input = None;
     // Ningún Claude que lance nido lee ni toca los secretos (ver `secrets.rs`), lleve o no el
     // MCP de nido.
-    let rules = claude::secrets_rules(&paths.state.join("secrets"));
+    let rules = guard_rules(paths);
     let isolated = paths.is_consultas(&session.cwd);
+    // La de «consultas» de la voz no puede ser privilegiada (va aislada).
+    let privileged = paths.privileged(session);
+    // La marca para su `nido mcp` (ver `PRIVILEGED_ENV`): solo la pone nido.
+    env.retain(|(k, _)| k != PRIVILEGED_ENV);
+    if privileged {
+        env.push((PRIVILEGED_ENV.to_owned(), "1".to_owned()));
+    }
     if let Some(link) = &session.claude {
         let config_dir = link
             .config_dir
@@ -790,8 +821,8 @@ pub fn holder_config(
             .unwrap_or_else(|| claude::default_config_dir(&paths.home));
         if transcript_exists(&config_dir, &link.session_id) {
             if link.inside_shell {
-                initial_input =
-                    Some(format!("{}\r", claude::resume_line(link, &rules, isolated)).into_bytes());
+                let line = claude::resume_line(link, &rules, isolated, privileged);
+                initial_input = Some(format!("{line}\r").into_bytes());
             } else {
                 let (mut resume, resume_env) = claude::resume_argv(link);
                 // Las opciones propias con las que se lanzó (`--model`, `--mcp-config`…), también.
@@ -807,6 +838,9 @@ pub fn holder_config(
     if channel {
         argv = claude::with_nido_mcp(&argv, true);
     }
+    // La marca y el modo de permisos van juntos: sin ella, fuera lo que la dejaría sin permisos
+    // aunque lo lleve su orden (también lo propio que se añade al retomar).
+    argv = claude::with_privilege(&argv, privileged);
     if isolated {
         argv = claude::with_isolation(&argv);
     }
@@ -1109,6 +1143,7 @@ mod tests {
             seen: 0,
             opened_by: None,
             alerts: vec![],
+            privileged: false,
             claude: Some(ClaudeLink {
                 session_id: "sid-1".into(),
                 config_dir: None,
@@ -1125,7 +1160,7 @@ mod tests {
         let p = paths(tmp.path());
         let s = claude_session(false);
         // Con el MCP de nido y sin leer los secretos.
-        let rules = claude::secrets_rules(&p.state.join("secrets"));
+        let rules = guard_rules(&p);
         let launched = |argv: &[String]| {
             claude::with_secrets_guard(&claude::with_nido_mcp(argv, true), &rules)
         };
@@ -1154,7 +1189,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = paths(tmp.path());
         // Sin leer los secretos, y luego las del MCP de nido.
-        let rules = claude::secrets_rules(&p.state.join("secrets"));
+        let rules = guard_rules(&p);
         let mut guard = vec!["--disallowedTools"];
         guard.extend(rules.iter().map(String::as_str));
         let mut flags = guard.clone();
@@ -1429,7 +1464,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = paths(tmp.path());
         let s = consultas_session(&p, false);
-        let rules = claude::secrets_rules(&p.state.join("secrets"));
+        let rules = guard_rules(&p);
         // Sin leer los secretos, aislada y sin el MCP de nido (ni channel).
         let want = |rest: &[&str]| {
             let mut out = vec!["claude".to_owned(), "--disallowedTools".to_owned()];
@@ -1486,6 +1521,72 @@ mod tests {
             "{line:?}"
         );
         assert!(!cfg.channel);
+    }
+
+    #[test]
+    fn a_privileged_session_runs_without_permissions_and_says_so_to_its_mcp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let skip = "--dangerously-skip-permissions";
+        let privileged_env =
+            |cfg: &HolderConfig| cfg.env.iter().any(|(k, v)| k == PRIVILEGED_ENV && v == "1");
+        let mut s = claude_session(false);
+        s.privileged = true;
+        // Nueva: sin permisos y con la marca en el entorno (la que se ponga a mano, fuera).
+        s.env = vec![(PRIVILEGED_ENV.into(), "0".into())];
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        assert!(cfg.argv.iter().any(|a| a == skip), "{:?}", cfg.argv);
+        assert!(privileged_env(&cfg));
+        assert_eq!(
+            cfg.env.iter().filter(|(k, _)| k == PRIVILEGED_ENV).count(),
+            1
+        );
+        // Retomada, con un modo propio en su orden: el suyo no.
+        s.argv
+            .extend(["--permission-mode", "plan"].map(str::to_owned));
+        let proj = p.home.join(".claude/projects/w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sid-1.jsonl"), "{}").unwrap();
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        assert!(cfg.argv.iter().any(|a| a == "--resume"), "{:?}", cfg.argv);
+        assert!(cfg.argv.iter().any(|a| a == skip), "{:?}", cfg.argv);
+        assert!(
+            !has_any(&cfg.argv, &["--permission-mode"]),
+            "{:?}",
+            cfg.argv
+        );
+
+        // Sin la marca, lo que la dejaría sin permisos sale aunque lo lleve su orden, y su
+        // entorno no dice que lo sea.
+        s.privileged = false;
+        s.env = vec![(PRIVILEGED_ENV.into(), "1".into())];
+        s.argv
+            .extend([skip, "--allow-dangerously-skip-permissions"].map(str::to_owned));
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        assert!(
+            !has_any(&cfg.argv, &[skip, "--allow-dangerously-skip-permissions"]),
+            "{:?}",
+            cfg.argv
+        );
+        assert!(!cfg.env.iter().any(|(k, _)| k == PRIVILEGED_ENV));
+
+        // Escrita en una shell, también.
+        let mut sh = claude_session(true);
+        sh.privileged = true;
+        let cfg = holder_config(&p, &sh, 80, 24).unwrap();
+        let line = String::from_utf8(cfg.initial_input.clone().unwrap()).unwrap();
+        assert!(
+            line.contains(&format!(" {skip} --resume sid-1\r")),
+            "{line:?}"
+        );
+        assert!(privileged_env(&cfg));
+
+        // La de «consultas» de la voz, nunca: va aislada.
+        let mut c = consultas_session(&p, false);
+        c.privileged = true;
+        let cfg = holder_config(&p, &c, 80, 24).unwrap();
+        assert!(!cfg.argv.iter().any(|a| a == skip), "{:?}", cfg.argv);
+        assert!(!privileged_env(&cfg));
     }
 
     #[test]
@@ -1626,10 +1727,7 @@ mod tests {
         let cfg = holder_config(&p, &s, 80, 24).unwrap();
         assert!(cfg.argv.ends_with(&["bash".to_string()]));
         // Sin leer los secretos tampoco.
-        let rules: Vec<String> = claude::secrets_rules(&p.state.join("secrets"))
-            .iter()
-            .map(|r| format!("'{r}'"))
-            .collect();
+        let rules: Vec<String> = guard_rules(&p).iter().map(|r| format!("'{r}'")).collect();
         let line = format!(
             "claude --disallowedTools {} --resume sid-1\r",
             rules.join(" ")

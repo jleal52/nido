@@ -112,6 +112,7 @@ fn session(name: &str, cwd: &Path, claude: Option<ClaudeLink>) -> Session {
         opened_by: None,
         alerts: vec![],
         provider: None,
+        privileged: false,
     }
 }
 
@@ -610,9 +611,9 @@ async fn mcp_api_end_to_end() {
     let argv = &args[from..];
     // Con el MCP de nido delante de las opciones: tras las herramientas permitidas viene una
     // opción y el mensaje no se toma por otra. `open`, `answer` y `close` no van: piden permiso.
-    // Delante de todo, las reglas que no dejan leer ni tocar los secretos.
+    // Delante de todo, las reglas que no dejan leer ni tocar los secretos, el token, el registro ni los teléfonos.
     let mut guard = vec!["--disallowedTools".to_owned()];
-    guard.extend(nido::claude::secrets_rules(&paths.state.join("secrets")));
+    guard.extend(nido::launch::guard_rules(&paths));
     let n = guard.len();
     assert_eq!(argv[1..1 + n], guard, "{argv:?}");
     let want = [
