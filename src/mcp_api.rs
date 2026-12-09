@@ -3893,6 +3893,89 @@ mod tests {
         );
     }
 
+    /// `screen`, `type` y `keys` de una sesión de otro equipo se le piden a ese equipo, diciendo
+    /// que quien llama es privilegiada; los de una que no lo es, ni se piden.
+    #[tokio::test]
+    async fn the_privileged_tools_go_to_the_other_machine() {
+        let _limit = crate::watchdog::limit(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, s) = with_plan_session(tmp.path()).await;
+        st.group.add_member("lejano-id", "bWFj", "Lejano");
+        type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+        let asked: Asked = Default::default();
+        let n = asked.clone();
+        assert!(st.set_peer_link(Box::new(move |_, method, params| {
+            n.lock().unwrap().push((method, params));
+            Box::pin(async move { Ok(json!({"ok": true})) })
+        })));
+        let me = Machine::of(&st);
+        let mut director = s.clone();
+        director.privileged = true;
+        let director = Caller::session(&me, &director);
+        let normal = Caller::session(&me, &s);
+        let steps = json!([{"key": "Esc"}, {"text": "/mcp"}, {"key": "Enter"}]);
+        let calls = [
+            ("screen", json!({"session": "Lejano/abcd1234", "lines": 10})),
+            (
+                "type",
+                json!({"session": "Lejano/abcd1234", "text": "hola"}),
+            ),
+            ("keys", json!({"session": "Lejano/abcd1234", "keys": steps})),
+        ];
+        for (tool, args) in &calls {
+            let e = run_tool(&st, &me, &normal, tool, args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN, "{tool}");
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        for (tool, args) in &calls {
+            let r = run_tool(&st, &me, &director, tool, args.clone())
+                .await
+                .unwrap();
+            assert_eq!(r, json!({"ok": true}), "{tool}");
+        }
+        let who = json!({"id": s.id, "name": "api", "privileged": true});
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                (
+                    "screen".to_owned(),
+                    json!({"session": "abcd1234", "lines": 10, "caller": who})
+                ),
+                (
+                    "type".to_owned(),
+                    json!({"session": "abcd1234", "text": "hola", "caller": who})
+                ),
+                (
+                    "keys".to_owned(),
+                    json!({"session": "abcd1234", "keys": steps, "caller": who})
+                ),
+            ]
+        );
+        // Unas teclas que no existen, ni se piden.
+        let e = run_tool(
+            &st,
+            &me,
+            &director,
+            "keys",
+            json!({"session": "Lejano/abcd1234", "keys": [{"key": "F13"}]}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1, "tecla desconocida: «F13»");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        // Ni sobre sí misma escrita con su equipo.
+        let mine = format!("{}/{}", me.name, s.id);
+        let e = run_tool(&st, &me, &director, "screen", json!({"session": mine}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (StatusCode::BAD_REQUEST, "no puedes hacerlo sobre ti misma")
+        );
+    }
+
     fn remote(id: &str) -> Caller {
         Caller::remote(
             &me(Some("k123")),
