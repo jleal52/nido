@@ -4579,16 +4579,16 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
             .await
             .get(&s.id)
             .and_then(|x| claude_account(x, &st.paths.home));
-        let stopped = link
-            .and_then(|l| {
-                let config = l
-                    .config_dir
-                    .clone()
-                    .unwrap_or_else(|| claude::default_config_dir(&st.paths.home));
-                crate::transcript::find(&config, &l.session_id)
-            })
-            .is_some_and(|p| crate::transcript::stopped_by_limit(&p));
-        if !stopped {
+        let Some(path) = link.and_then(|l| {
+            let config = l
+                .config_dir
+                .clone()
+                .unwrap_or_else(|| claude::default_config_dir(&st.paths.home));
+            crate::transcript::find(&config, &l.session_id)
+        }) else {
+            continue;
+        };
+        if !crate::transcript::stopped_by_limit(&path) {
             continue;
         }
         let hello = Hello {
@@ -4602,7 +4602,12 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
         let (rd, wr) = crate::ipc::split(stream);
         let mut scr = prompt::Screen::new(rd, wr);
         let _one = st.turn(&s.id).await;
-        match prompt::resume_after_limit(&mut scr, stopped).await {
+        // Entretanto puede haber seguido (alguien le ha escrito, u otro la ha retomado): solo si
+        // sigue parada por el límite, como en `resume_other_account`.
+        let still = tokio::task::spawn_blocking(move || crate::transcript::stopped_by_limit(&path))
+            .await
+            .unwrap_or(false);
+        match prompt::resume_after_limit(&mut scr, still).await {
             Ok(r) => {
                 if r.other_account {
                     eprintln!("{}", other_account_said(&s.name));
