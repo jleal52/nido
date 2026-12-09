@@ -246,6 +246,10 @@ const TABLE: &[(&str, &str)] = &[
         "a utebo/ia session must be a Claude one",
     ),
     (
+        "no se encuentra el ejecutable de nido",
+        "the nido executable cannot be found",
+    ),
+    (
         "la clave de utebo/ia acaba de cambiar desde otro equipo: vuelve a mirarla",
         "the utebo/ia key has just changed from another machine: check it again",
     ),
@@ -1924,6 +1928,10 @@ mod tests {
         assert_eq!(
             english(crate::utebo::NO_CLAUDE),
             "a utebo/ia session must be a Claude one"
+        );
+        assert_eq!(
+            english(crate::utebo::NO_EXE),
+            "the nido executable cannot be found"
         );
         assert_eq!(
             english(crate::utebo::CHANGED_MEANWHILE),

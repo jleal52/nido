@@ -1767,10 +1767,15 @@ async fn status_of(st: &AppState, v: &SessionView) -> (Status, Option<Menu>) {
     if !v.alive {
         return (Status::Stopped, None);
     }
-    let menu = screen_of(st, &v.id)
-        .await
-        .as_deref()
-        .and_then(prompt::parse);
+    // El aviso del clasificador del modo auto de una de utebo/ia no es una pregunta: nido lo
+    // quita (ver `prompt::classifier_notice`).
+    let menu = screen_of(st, &v.id).await.as_deref().and_then(|t| {
+        if v.provider.is_some() && prompt::classifier_notice(t) {
+            None
+        } else {
+            prompt::parse(t)
+        }
+    });
     let c = v.claude.as_ref();
     let running = c.is_some_and(|c| c.running);
     let busy = c.is_some_and(|c| c.status.as_deref() == Some("busy"));

@@ -110,6 +110,14 @@ enum Cmd {
     /// (Interno) el guardián de una sesión.
     #[command(hide = true)]
     Holder { id: String },
+    /// (Interno) la orden de una sesión de utebo/ia, con su entorno (la clave, leída ahora), ya
+    /// pasado el perfil de la shell de login.
+    #[command(hide = true, name = "utebo-exec")]
+    UteboExec {
+        id: String,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// El MCP de nido en las sesiones de Claude: `on` u `off` (sin más, el servidor por stdio,
     /// que lanza Claude Code).
     Mcp {
@@ -305,6 +313,46 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `nido utebo-exec <id> -- <orden>…`: la orden de la sesión de utebo/ia `id` en su lugar (exec),
+/// con el entorno de utebo/ia (`utebo::session_env`, con la clave leída ahora de su fichero) y
+/// sin lo que la mandaría a otro sitio (`utebo::UNSET`). Lo lanza la shell de login de su
+/// guardián, después del perfil del usuario: así el perfil no puede cambiar ese entorno, y la
+/// clave no pasa por la shell ni por ninguna orden.
+fn utebo_exec(paths: &Paths, id: &str, argv: &[String]) -> ExitCode {
+    let registry = match Registry::load(&paths.registry()) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("registro: {e}")),
+    };
+    let Some(session) = registry.get(id) else {
+        return fail(format!("no hay ninguna sesión {id}"));
+    };
+    let env = match nido::utebo::session_env(paths, session) {
+        Some(Ok(env)) => env,
+        Some(Err(why)) => return fail(why),
+        None => return fail("no es una sesión de utebo/ia"),
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return fail("falta la orden");
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    for k in nido::utebo::UNSET {
+        cmd.env_remove(k);
+    }
+    cmd.envs(env);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = cmd.exec();
+        fail(format!("no se pudo lanzar {program}: {e}"))
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+        Err(e) => fail(format!("no se pudo lanzar {program}: {e}")),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let paths = Paths::from_env();
@@ -315,6 +363,7 @@ fn main() -> ExitCode {
             no_restore,
         } => serve(paths, bind, no_auth, no_restore),
         Cmd::Holder { id } => run_holder(paths, &id),
+        Cmd::UteboExec { id, argv } => utebo_exec(&paths, &id, &argv),
         Cmd::Mcp { action: Some(a) } => match mcp_switch(&paths, a) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(e),
@@ -1294,6 +1343,7 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
         Cmd::Utebo { action } => utebo_cmd(api, action)?,
         Cmd::Serve { .. }
         | Cmd::Holder { .. }
+        | Cmd::UteboExec { .. }
         | Cmd::Mcp { .. }
         | Cmd::Voice { .. }
         | Cmd::Secrets {

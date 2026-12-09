@@ -449,12 +449,8 @@ fn is_hint(l: &str) -> bool {
 
 const INPUTS: [&str; 2] = ["Type something", "Tell Claude what to change"];
 
-/// El menú que haya abajo en la pantalla, si hay uno. El aviso del clasificador del modo auto
-/// no: nido lo quita solo (ver [`classifier_notice`]).
+/// El menú que haya abajo en la pantalla, si hay uno.
 pub fn parse(screen: &str) -> Option<Menu> {
-    if classifier_notice(screen) {
-        return None;
-    }
     let plain = strip_sgr(screen);
     let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
     numbered(&lines).or_else(|| unnumbered(&lines))
@@ -2379,9 +2375,12 @@ pub fn startup(screen: &str) -> Startup {
 /// classifier requests in Claude Code. However, this session isn't eligible because your
 /// requests go through … These classifier requests will end by … Enter to continue · Esc to
 /// cancel». Sale con la primera acción que necesita el clasificador y para la sesión hasta que
-/// se pulsa Enter: nido lo pulsa (ver [`dismiss_classifier_notice`]), y no es una pregunta para
-/// el usuario. Abajo en la pantalla, en lugar de la caja de Claude: lo mismo citado en la
-/// conversación (con la caja debajo) no cuenta.
+/// se pulsa Enter: en las sesiones de utebo/ia, nido lo pulsa (ver
+/// [`dismiss_classifier_notice`]) y no es una pregunta para el usuario. Abajo en la pantalla, en
+/// lugar de la caja de Claude: lo mismo citado en la conversación (con la caja debajo) no cuenta.
+/// Desde la primera fila que habla del modo auto hasta su ayuda, tiene que hablar de las
+/// peticiones al clasificador y decir que esta sesión no entra («isn't eligible») o que dejan de
+/// cobrarse («no longer charge»).
 pub fn classifier_notice(screen: &str) -> bool {
     let plain = strip_sgr(screen);
     let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
@@ -2403,21 +2402,32 @@ pub fn classifier_notice(screen: &str) -> bool {
     {
         return false;
     }
-    // Encima, su texto, desde la caja de Claude (si se ve) o desde 30 filas más arriba. Partido
-    // en varias filas si la terminal es estrecha: se junta.
+    // Encima, su texto: desde la caja de Claude (si se ve) o desde 30 filas más arriba, a partir
+    // de la primera fila que habla del modo auto (su título). Partido en varias filas si la
+    // terminal es estrecha: se junta.
     let from = hint.saturating_sub(30);
     let above = &lines[from..hint];
-    let start = above
+    let after_box = above
         .windows(2)
         .rposition(|w| is_rule(w[0]) && w[1].trim_start().starts_with('❯'))
         .map_or(0, |i| i + 2);
+    let Some(start) =
+        (after_box..above.len()).find(|&i| above[i].to_ascii_lowercase().contains("auto mode"))
+    else {
+        return false;
+    };
     let text = above[start..]
         .iter()
         .map(|l| l.trim().trim_matches(|c: char| "│╭╮╰╯".contains(c)).trim())
         .collect::<Vec<_>>()
         .join(" ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.contains("auto mode") && text.contains("classifier requests")
+    let text = text
+        .replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.contains("classifier requests")
+        && (text.contains("isn't eligible") || text.contains("no longer charge"))
 }
 
 /// Quita el aviso del clasificador del modo auto ([`classifier_notice`]) con Enter: tras cada
@@ -6511,15 +6521,25 @@ mod classifier_tests {
             .replace("classifier requests in", "classifier\n requests in")
             .replace("auto mode to", "auto\n mode to");
         assert!(classifier_notice(&narrow));
-        // No es una pregunta para el usuario: ni menú.
-        assert!(parse(NOTICE).is_none());
-        // Con opciones numeradas, tampoco.
+        // Con opciones numeradas, también.
         let with_options = NOTICE.replace(
             " Enter to continue",
             " ❯ 1. Continue\n   2. Cancel\n\n Enter to continue",
         );
         assert!(classifier_notice(&with_options));
-        assert!(parse(&with_options).is_none());
+        // Con el apóstrofo tipográfico, también.
+        assert!(classifier_notice(&NOTICE.replace("isn't", "isn’t")));
+        // Sin decir que no entra ni que deja de cobrarse: no.
+        let other = NOTICE
+            .replace("isn't eligible", "is fine")
+            .replace("no longer charge", "charge");
+        assert!(!classifier_notice(&other));
+        // Sin la fila del modo auto: no.
+        assert!(!classifier_notice(
+            &NOTICE
+                .replace("auto mode", "something")
+                .replace("Auto mode", "Something")
+        ));
         // Citado en la conversación, con la caja de Claude debajo: no.
         let quoted = format!(
             "{NOTICE}\n● Eso es lo que salió.\n\n────────────\n❯ \n────────────\n  ⏵⏵ auto mode on\n"

@@ -6,10 +6,11 @@
 //!   `~/.claude-ia` (así no cuenta como de la cuenta de Claude: ver `server::default_account`).
 //! - **La clave:** en su propio fichero (`<state>/secrets/utebo/clave`, 0600), fuera de los
 //!   secretos que piden las sesiones (ni `secret`, ni `nido secrets run`, ni la lista la ven), pero
-//!   dentro de la carpeta que ningún Claude de nido puede leer. Solo la lee el guardián al arrancar
-//!   la sesión y le pone en su entorno (`session_env`): nunca en la orden, el registro, la vista ni
-//!   los errores. Su versión (`{at, set, fp}`, sin la clave) va aparte en `<state>/utebo.json`;
-//!   borrarla deja la hora del borrado (lápida).
+//!   dentro de la carpeta que ningún Claude de nido puede leer. Al arrancar la sesión, el
+//!   guardián comprueba que está, y `nido utebo-exec` (tras el perfil de la shell de login) la
+//!   pone en el entorno de Claude (`session_env`): nunca en la orden, la shell, el registro, la
+//!   vista ni los errores. Su versión (`{at, set, fp}`, sin la clave) va a su lado
+//!   (`secrets/utebo/version.json`); borrarla deja la hora del borrado (lápida).
 //! - **El reparto:** entre los equipos del grupo, por el canal cifrado entre nidos
 //!   (`e2e::MODE_PEER`, método [`SYNC_METHOD`]). Primero solo la versión; la clave viaja solo a
 //!   quien va por detrás, y gana la más nueva (también un borrado). Ver [`Utebo::sync_with`].
@@ -66,6 +67,7 @@ pub const BAD_KEY: &str = "la clave de utebo/ia no es válida";
 pub const BAD_FORMAT: &str = "la clave de utebo/ia tiene que empezar por sk-utebo-";
 pub const BAD_MODEL: &str = "ese modelo de utebo/ia no existe";
 pub const NO_CLAUDE: &str = "una sesión de utebo/ia tiene que ser de Claude";
+pub const NO_EXE: &str = "no se encuentra el ejecutable de nido";
 pub const CHANGED_MEANWHILE: &str =
     "la clave de utebo/ia acaba de cambiar desde otro equipo: vuelve a mirarla";
 
@@ -406,8 +408,24 @@ impl Utebo {
         *self.models.lock().expect("utebo") = Models::default();
     }
 
+    /// La versión, junto a la clave: lleva su huella, y nada derivado de la clave va fuera de la
+    /// carpeta que ningún Claude de nido puede leer.
     fn version_file(&self) -> PathBuf {
-        self.state_dir.join("utebo.json")
+        self.key_dir().join("version.json")
+    }
+
+    fn key_dir(&self) -> &Path {
+        self.key_file.parent().expect("carpeta de la clave")
+    }
+
+    /// La carpeta de la clave (y `secrets/`), creada y solo para el usuario.
+    fn private_key_dir(&self) -> io::Result<()> {
+        let dir = self.key_dir();
+        crate::sys::create_private_dir_all(dir)?;
+        if let Some(secrets) = dir.parent() {
+            crate::sys::private_dir(secrets)?;
+        }
+        crate::sys::private_dir(dir)
     }
 
     fn models_file(&self) -> PathBuf {
@@ -445,19 +463,14 @@ impl Utebo {
     }
 
     fn write_version(&self, v: &Version) -> io::Result<()> {
-        std::fs::create_dir_all(&self.state_dir)?;
+        self.private_key_dir()?;
         let json = serde_json::to_vec(v).map_err(io::Error::other)?;
         crate::secrets::write_private(&self.version_file(), &json)
     }
 
     /// La clave en su fichero, con sus carpetas solo para el usuario.
     fn write_key(&self, key: &str) -> io::Result<()> {
-        let dir = self.key_file.parent().expect("carpeta de la clave");
-        crate::sys::create_private_dir_all(dir)?;
-        if let Some(secrets) = dir.parent() {
-            crate::sys::private_dir(secrets)?;
-        }
-        crate::sys::private_dir(dir)?;
+        self.private_key_dir()?;
         crate::sys::write_private_atomic(&self.key_file, key.as_bytes())
     }
 
@@ -710,9 +723,21 @@ pub const UNSET: [&str; 5] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
-/// Cómo empiezan las copias del entorno de utebo/ia que la shell de login vuelve a poner después
-/// de leer el perfil del usuario (ver [`shell_prefix`]).
-pub const COPY_PREFIX: &str = "NIDO_UTEBO_ENV_";
+/// La orden interna que lanza la de una sesión de utebo/ia con su entorno, tras el perfil de la
+/// shell de login: `nido utebo-exec <id> -- <orden>…` (ver `launch::holder_config`).
+pub const EXEC_CMD: &str = "utebo-exec";
+
+/// La ventana de contexto con la que arranca una sesión de utebo/ia con `model` (`state`: la
+/// carpeta de estado de nido): la que dijo utebo/ia de ese modelo (la última lista conocida); si
+/// no, la de por defecto.
+pub fn context_for(state: &Path, model: &str) -> u64 {
+    std::fs::read(state.join("utebo-models.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Model>>(&b).ok())
+        .and_then(|l| l.into_iter().find(|m| m.id == model))
+        .and_then(|m| m.context)
+        .unwrap_or_else(|| default_context_from(std::env::var(CONTEXT_ENV).ok()))
+}
 
 /// El entorno con el que arranca una sesión de utebo/ia (`None`: no es de utebo/ia), como el
 /// script `claude-ia`, con la clave leída ahora de su fichero; sin clave (o si no es de Claude),
@@ -735,13 +760,7 @@ pub fn session_env(
     let model = Some(provider.model())
         .filter(|m| valid_model(m))
         .unwrap_or(DEFAULT_MODEL);
-    // La ventana de contexto del modelo, si utebo/ia la dijo; si no, la de por defecto.
-    let context = std::fs::read(paths.state.join("utebo-models.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<Model>>(&b).ok())
-        .and_then(|l| l.into_iter().find(|m| m.id == model))
-        .and_then(|m| m.context)
-        .unwrap_or_else(|| default_context_from(std::env::var(CONTEXT_ENV).ok()));
+    let context = context_for(&paths.state, model);
     let mut env = vec![
         (
             "CLAUDE_CONFIG_DIR".to_owned(),
@@ -773,31 +792,6 @@ pub fn session_env(
         context.to_string(),
     ));
     Some(Ok(env))
-}
-
-/// Las copias de `env` (el de [`session_env`]) con [`COPY_PREFIX`] delante del nombre.
-pub fn copies(env: &[(String, String)]) -> Vec<(String, String)> {
-    env.iter()
-        .map(|(k, v)| (format!("{COPY_PREFIX}{k}"), v.clone()))
-        .collect()
-}
-
-/// Lo que corre la shell de login antes de la orden (tras leer el perfil del usuario, que podría
-/// cambiar cualquiera de esas variables): las de `env` otra vez, desde sus copias ([`copies`]);
-/// fuera las copias y lo de [`UNSET`]. Solo nombres, nunca valores: la orden se ve en
-/// `/proc/<pid>/cmdline`.
-pub fn shell_prefix(env: &[(String, String)]) -> String {
-    let mut out = String::new();
-    for (k, _) in env {
-        out.push_str(&format!("export {k}=\"${COPY_PREFIX}{k}\"; "));
-    }
-    let gone: Vec<String> = env
-        .iter()
-        .map(|(k, _)| format!("{COPY_PREFIX}{k}"))
-        .chain(UNSET.iter().map(|k| (*k).to_owned()))
-        .collect();
-    out.push_str(&format!("unset {}; ", gone.join(" ")));
-    out
 }
 
 /// Cambia el modelo de la sesión de utebo/ia que se ve en `scr`: escribe `/model <id>` en su caja
@@ -1177,8 +1171,12 @@ mod tests {
             }
         );
         assert_eq!(fingerprint(KEY).len(), 8);
-        let state = std::fs::read_to_string(tmp.path().join("utebo.json")).unwrap();
-        assert!(!state.contains(KEY), "{state}");
+        // La versión (con la huella), junto a la clave; fuera de ahí, nada de ella.
+        let version =
+            std::fs::read_to_string(tmp.path().join("secrets/utebo/version.json")).unwrap();
+        assert!(!version.contains(KEY), "{version}");
+        assert!(version.contains(&fingerprint(KEY)), "{version}");
+        assert!(!tmp.path().join("utebo.json").exists());
         let file = tmp.path().join("secrets/utebo/clave");
         assert_eq!(key_file(tmp.path()), file);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), KEY);

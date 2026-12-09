@@ -789,16 +789,25 @@ pub fn holder_config(
     let mut argv = login_shell_wrap(argv);
     // Una de utebo/ia: el entorno del script `claude-ia`, con la clave, y sin lo que la mandaría a
     // otro sitio (`utebo::UNSET`). La shell de login lee el perfil del usuario antes de la orden, y
-    // el perfil podría cambiar esas variables: la orden las vuelve a poner desde sus copias
-    // (`utebo::shell_prefix`), sin valores.
+    // el perfil podría cambiar esas variables: la shell no las recibe, y lanza la orden por
+    // `nido utebo-exec`, que pone el entorno de utebo/ia (con la clave, leída entonces) después
+    // del perfil. En la orden, solo el id de la sesión. Sin shell de login (Windows), en el
+    // entorno.
     let mut env_remove = Vec::new();
     if let Some(utebo) = utebo {
-        if cfg!(unix) && argv.get(2).is_some_and(|a| a == SHELL_EXEC) {
-            argv[2] = format!("{}{SHELL_EXEC}", crate::utebo::shell_prefix(&utebo));
-            env.extend(crate::utebo::copies(&utebo));
-        }
-        env.extend(utebo);
         env_remove.extend(crate::utebo::UNSET.map(str::to_owned));
+        if cfg!(unix) && argv.get(2).is_some_and(|a| a == SHELL_EXEC) {
+            let nido = nido_exe().map_err(|_| crate::utebo::NO_EXE)?;
+            let exec = [
+                nido.to_string_lossy().into_owned(),
+                crate::utebo::EXEC_CMD.to_owned(),
+                session.id.clone(),
+                "--".to_owned(),
+            ];
+            argv.splice(4..4, exec);
+        } else {
+            env.extend(utebo);
+        }
     }
     Ok(HolderConfig {
         id: session.id.clone(),
@@ -1191,6 +1200,18 @@ mod tests {
             .unwrap();
     }
 
+    /// Lo que tendrá en su entorno el Claude que lance `cfg` (la configuración de `s`): en unix,
+    /// encima de lo del guardián, lo que pone `nido utebo-exec` (`utebo::session_env`).
+    fn launched_env(p: &Paths, s: &Session, cfg: &HolderConfig, k: &str) -> Option<String> {
+        if cfg.argv.iter().any(|a| a == crate::utebo::EXEC_CMD)
+            && let Some(Ok(env)) = crate::utebo::session_env(p, s)
+            && let Some((_, v)) = env.iter().rev().find(|(n, _)| n == k)
+        {
+            return Some(v.clone());
+        }
+        env_of(cfg, k).map(str::to_owned)
+    }
+
     fn env_of<'a>(cfg: &'a HolderConfig, k: &str) -> Option<&'a str> {
         cfg.env
             .iter()
@@ -1234,12 +1255,17 @@ mod tests {
         let cfg = holder_config(&p, &s, 80, 24).unwrap();
         let dir = crate::utebo::config_dir(&p.home);
         assert_eq!(
-            env_of(&cfg, "CLAUDE_CONFIG_DIR"),
+            launched_env(&p, &s, &cfg, "CLAUDE_CONFIG_DIR").as_deref(),
             Some(dir.to_str().unwrap())
         );
-        assert_eq!(env_of(&cfg, "ANTHROPIC_AUTH_TOKEN"), Some(UTEBO_KEY));
         assert_eq!(
-            env_of(&cfg, "ANTHROPIC_BASE_URL").unwrap(),
+            launched_env(&p, &s, &cfg, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+            Some(UTEBO_KEY)
+        );
+        assert_eq!(
+            launched_env(&p, &s, &cfg, "ANTHROPIC_BASE_URL")
+                .as_deref()
+                .unwrap(),
             crate::utebo::base_url()
         );
         for k in [
@@ -1247,21 +1273,25 @@ mod tests {
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
         ] {
-            assert_eq!(env_of(&cfg, k), Some("glm"), "{k}");
+            assert_eq!(launched_env(&p, &s, &cfg, k).as_deref(), Some("glm"), "{k}");
         }
         for k in [
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "ANTHROPIC_SMALL_FAST_MODEL",
         ] {
-            assert_eq!(env_of(&cfg, k), Some("chat-fast"), "{k}");
+            assert_eq!(
+                launched_env(&p, &s, &cfg, k).as_deref(),
+                Some("chat-fast"),
+                "{k}"
+            );
         }
         assert_eq!(
-            env_of(&cfg, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+            launched_env(&p, &s, &cfg, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").as_deref(),
             Some("1")
         );
         // Claude Code no conoce el modelo: la ventana de contexto, la de por defecto.
         assert_eq!(
-            env_of(&cfg, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            launched_env(&p, &s, &cfg, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
             Some(crate::utebo::DEFAULT_CONTEXT.to_string().as_str())
         );
         // Sin lo que la mandaría a otro sitio: ni lo del gestor ni lo que ponga el perfil de la
@@ -1269,26 +1299,21 @@ mod tests {
         // sus copias, por nombre).
         assert_eq!(cfg.env_remove, crate::utebo::UNSET);
         if cfg!(unix) {
-            assert_eq!(cfg.argv[1], "-lic");
-            let script = &cfg.argv[2];
-            assert!(script.ends_with("exec \"$@\""), "{script}");
-            for k in [
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "CLAUDE_CONFIG_DIR",
-            ] {
-                assert!(
-                    script.contains(&format!("export {k}=\"$NIDO_UTEBO_ENV_{k}\";")),
-                    "{script}"
-                );
-            }
-            for k in crate::utebo::UNSET {
-                assert!(script.contains(k), "{script}");
-            }
+            // La shell de login no recibe nada de utebo/ia: lo pone `nido utebo-exec` tras el
+            // perfil, y la orden solo lleva el id de la sesión.
+            assert_eq!(cfg.argv[1..4], ["-lic", "exec \"$@\"", "nido"]);
             assert_eq!(
-                env_of(&cfg, "NIDO_UTEBO_ENV_ANTHROPIC_AUTH_TOKEN"),
-                Some(UTEBO_KEY)
+                cfg.argv[4..8],
+                [
+                    nido_exe().unwrap().to_string_lossy().into_owned(),
+                    crate::utebo::EXEC_CMD.to_owned(),
+                    s.id.clone(),
+                    "--".to_owned()
+                ]
             );
+            for (k, _) in crate::utebo::session_env(&p, &s).unwrap().unwrap() {
+                assert_eq!(env_of(&cfg, &k), None, "{k}");
+            }
         }
         // La clave, en ningún argumento.
         assert!(
@@ -1313,9 +1338,12 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--resume", "sid-1"])
         );
-        assert_eq!(env_of(&cfg, "ANTHROPIC_AUTH_TOKEN"), Some(UTEBO_KEY));
         assert_eq!(
-            env_of(&cfg, "CLAUDE_CONFIG_DIR"),
+            launched_env(&p, &s, &cfg, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+            Some(UTEBO_KEY)
+        );
+        assert_eq!(
+            launched_env(&p, &s, &cfg, "CLAUDE_CONFIG_DIR").as_deref(),
             Some(dir.to_str().unwrap())
         );
         // Un modelo que no se puede poner en el entorno: el de por defecto.
@@ -1324,7 +1352,10 @@ mod tests {
             model: "a b".into(),
         });
         let cfg = holder_config(&p, &odd, 80, 24).unwrap();
-        assert_eq!(env_of(&cfg, "ANTHROPIC_MODEL"), Some("coder"));
+        assert_eq!(
+            launched_env(&p, &odd, &cfg, "ANTHROPIC_MODEL").as_deref(),
+            Some("coder")
+        );
         // Con la ventana de contexto que dijo utebo/ia del modelo, esa.
         std::fs::write(
             p.state.join("utebo-models.json"),
@@ -1333,7 +1364,7 @@ mod tests {
         .unwrap();
         let cfg = holder_config(&p, &s, 80, 24).unwrap();
         assert_eq!(
-            env_of(&cfg, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            launched_env(&p, &s, &cfg, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
             Some("200000")
         );
     }

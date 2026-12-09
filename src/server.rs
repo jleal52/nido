@@ -965,8 +965,13 @@ impl AppState {
                     kind: AlertKind::Waiting,
                 });
             }
-            // Se ha quedado esperando: puede ser el aviso del clasificador del modo auto.
-            if alive && status.as_deref() == Some("waiting") && prev.as_deref() != Some("waiting") {
+            // Una de utebo/ia se ha quedado esperando: puede ser el aviso del clasificador del modo
+            // auto.
+            if alive
+                && s.provider.is_some()
+                && status.as_deref() == Some("waiting")
+                && prev.as_deref() != Some("waiting")
+            {
                 self.watch_classifier_notice(&s.id, &s.name);
             }
             // La pregunta de una sesión que ya no vive se cierra: su Claude no puede recibir la
@@ -1248,15 +1253,29 @@ impl AppState {
         }
     }
 
-    /// La sesión `id` acaba de quedarse esperando: si es por el aviso del clasificador del modo
-    /// auto (`prompt::classifier_notice`), se quita. Se mira unos segundos: la pantalla puede
-    /// llegar después que el estado.
+    /// La sesión de utebo/ia `id` (`name`) acaba de quedarse esperando, o se ha visto en su
+    /// pantalla el aviso del clasificador del modo auto (`prompt::classifier_notice`): si está, se
+    /// quita. Se mira unos segundos: la pantalla puede llegar después que el estado. Una a la vez
+    /// por sesión.
     fn watch_classifier_notice(&self, id: &str, name: &str) {
+        static WATCHING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::LazyLock::new(Default::default);
+        struct Watching(String);
+        impl Drop for Watching {
+            fn drop(&mut self) {
+                WATCHING.lock().expect("aviso").remove(&self.0);
+            }
+        }
         let Some(st) = self.this.upgrade() else {
             return;
         };
+        if !WATCHING.lock().expect("aviso").insert(id.to_owned()) {
+            return;
+        }
+        let watching = Watching(id.to_owned());
         let (id, name) = (id.to_owned(), name.to_owned());
         tokio::spawn(async move {
+            let _watching = watching;
             let hello = Hello {
                 role: Role::Viewer,
                 cols: 80,
@@ -1631,12 +1650,10 @@ async fn watch_held(
     let cap = started + window * STARTUP_CAP;
     let mut was_trust = false;
     let mut trusting = Some(Trusting::new(st, id));
-    let name = st
-        .registry
-        .lock()
-        .await
-        .get(id)
-        .map_or_else(|| id.to_owned(), |s| s.name.clone());
+    let (name, utebo) = st.registry.lock().await.get(id).map_or_else(
+        || (id.to_owned(), false),
+        |s| (s.name.clone(), s.provider.is_some()),
+    );
     let mut scr: Option<HolderScreen> = None;
     let mut accepted = false;
     // Hasta ver a Claude ya esperando peticiones sin que diga que no tiene channel (con el aviso
@@ -1694,7 +1711,7 @@ async fn watch_held(
                 .max(deadline);
         }
         was_trust = trust;
-        if prompt::classifier_notice(&text) {
+        if utebo && prompt::classifier_notice(&text) {
             dismiss_classifier_notice(st, id, &name, s).await;
             continue;
         }
@@ -3530,7 +3547,7 @@ async fn utebo_changed(st: &AppState, key: bool) -> Response {
     };
     let mut v = serde_json::json!({ "key": key, "models": models });
     if running > 0 {
-        v["notice"] = crate::utebo::running_notice(key, running).into();
+        v["notice"] = tr(&crate::utebo::running_notice(key, running)).into();
     }
     Json(v).into_response()
 }
@@ -3624,6 +3641,25 @@ async fn utebo_model(st: &Arc<AppState>, s: &Session, want: &str) -> Response {
                 "Claude está trabajando: espera a que termine",
             );
         }
+        // La ventana de contexto va en su entorno (ver `utebo::session_env`), y `/model` no la
+        // cambia: con otra, se reinicia retomando su conversación, ya con el modelo nuevo.
+        let old = s
+            .provider
+            .as_ref()
+            .map_or(crate::utebo::DEFAULT_MODEL, |p| p.model());
+        let same = crate::utebo::context_for(&st.paths.state, old)
+            == crate::utebo::context_for(&st.paths.state, want);
+        if !same {
+            if let Err(r) = save_utebo_model(st, &s.id, want).await {
+                return r;
+            }
+            let r = api_restart(State(st.clone()), Path(s.id.clone())).await;
+            if !r.status().is_success() {
+                return r;
+            }
+            return Json(serde_json::json!({ "ok": true, "model": want, "restarted": true }))
+                .into_response();
+        }
         let id = want.to_owned();
         let done = typing(st, &s.id, move |_, mut scr| {
             Box::pin(async move { crate::utebo::type_model(&mut scr, &id).await })
@@ -3633,17 +3669,25 @@ async fn utebo_model(st: &Arc<AppState>, s: &Session, want: &str) -> Response {
             return r;
         }
     }
-    let model = want.to_owned();
-    let res = st.registry.lock().await.update(&s.id, |x| {
+    if let Err(r) = save_utebo_model(st, &s.id, want).await {
+        return r;
+    }
+    Json(serde_json::json!({ "ok": true, "model": want })).into_response()
+}
+
+/// Apunta `model` como el de la sesión de utebo/ia `id` (para su próximo arranque).
+async fn save_utebo_model(st: &AppState, id: &str, model: &str) -> Result<(), Response> {
+    let model = model.to_owned();
+    let res = st.registry.lock().await.update(id, |x| {
         if x.provider.is_some() {
             x.provider = Some(crate::utebo::Provider::Utebo { model });
         }
     });
     if let Err(e) = res {
-        return registry_error(e);
+        return Err(registry_error(e));
     }
     st.refresh.notify_one();
-    Json(serde_json::json!({ "ok": true, "model": want })).into_response()
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -6270,13 +6314,24 @@ async fn live(mut socket: WebSocket, st: Arc<AppState>, id: String, q: LiveQuery
                     screen_pending = false;
                     let text = String::from_utf8_lossy(&b).into_owned();
                     if last_screen.as_deref() != Some(text.as_str()) {
-                        // El aviso del clasificador del modo auto no se enseña como pregunta: se
-                        // quita (por si su Claude no dijo que esperaba, ver `scan`).
-                        if prompt::classifier_notice(&text) {
-                            st.watch_classifier_notice(&id, &id);
+                        // El aviso del clasificador del modo auto de una de utebo/ia no se enseña
+                        // como pregunta: se quita (por si su Claude no dijo que esperaba, ver
+                        // `scan`).
+                        let notice = if prompt::classifier_notice(&text) {
+                            st.registry
+                                .lock()
+                                .await
+                                .get(&id)
+                                .filter(|x| x.provider.is_some())
+                                .map(|x| x.name.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(name) = &notice {
+                            st.watch_classifier_notice(&id, name);
                         }
                         // El menú que haya (preguntas, permisos…), para contestarlo con botones.
-                        let mut menu = prompt::parse(&text);
+                        let mut menu = if notice.is_some() { None } else { prompt::parse(&text) };
                         if last_ask.is_none()
                             && !ask_looked
                             && menu.as_ref().is_some_and(|m| m.kind == prompt::Kind::Question)

@@ -454,10 +454,26 @@ async fn the_key_reaches_the_other_machines() {
     );
     nido::utebo::sync(&d).await;
     assert_eq!(d.utebo.key().as_deref(), Some("sk-utebo-nueva"));
-    // La clave no quedó en ningún fichero que no sea el suyo de secretos.
+    // Ni la clave ni su huella quedaron en ningún fichero fuera de `secrets/`.
+    let fp = nido::utebo::fingerprint("sk-utebo-nueva");
     for st in [&a, &b, &c, &d] {
-        let reg = std::fs::read_to_string(st.paths.state.join("utebo.json")).unwrap();
-        assert!(!reg.contains("sk-utebo"), "{reg}");
+        let mut dirs = vec![st.paths.state.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p != st.paths.state.join("secrets") {
+                        dirs.push(p);
+                    }
+                } else if let Ok(text) = std::fs::read_to_string(&p) {
+                    assert!(
+                        !text.contains("sk-utebo") && !text.contains(&fp),
+                        "{}",
+                        p.display()
+                    );
+                }
+            }
+        }
     }
 
     // Un nido de antes (no conoce el método): no se copia nada y aquí no cambia nada.
