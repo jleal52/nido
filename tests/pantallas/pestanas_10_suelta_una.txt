@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.340[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mcoder · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/home/ana/prueba[39m
+
+[38;5;220m⚠[39m [38;5;220mModel "coder" isn't recognized[38;5;246m · context assumed to be 1m tokens · update Claude Code, or see ]8;id=6mdv8p;https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id\the docs[39m]8;;\
+
+[38;5;246m[48;5;237m❯ [38;5;231mUsa la herramienta AskUserQuestion con UNA sola pregunta: 'Qué color prefieres?' cabecera 'Color', una sola [39m
+  [38;5;231mrespuesta, opciones Rojo y Azul. No hagas nada más.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mColor
+
+  Qué color prefieres?
+  [38;5;153m❯[39m [38;5;246m1.[39m [38;5;153mRojo[39m
+       [38;5;246mRojo[39m
+    [38;5;246m2.[39m Azul
+       [38;5;246mAzul[39m
+    [38;5;246m3. Type something else[39m
+
+  [38;5;246m↑/↓ to navigate · Enter to select · Esc to cancel[39m

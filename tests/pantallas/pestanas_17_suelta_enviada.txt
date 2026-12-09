@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.340[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mcoder · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/home/ana/prueba[39m
+
+[38;5;220m⚠[39m [38;5;220mModel "coder" isn't recognized[38;5;246m · context assumed to be 1m tokens · update Claude Code, or see ]8;id=6mdv8p;https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id\the docs[39m]8;;\
+
+[38;5;246m[48;5;237m❯ [38;5;231mUsa la herramienta AskUserQuestion con UNA sola pregunta: 'Qué color prefieres?' cabecera 'Color', una sola [39m
+  [38;5;231mrespuesta, opciones Rojo y Azul. No hagas nada más.[39m
+
+[38;5;246m[49m●[39m Answered Claude's questions:
+[38;5;246m  ⎿  · Qué color prefieres? → Azul[39m
+
+[38;5;231m●[39m Has elegido [1mAzul[0m.
+
+[38;5;246m✻[39m [38;5;246mCogitated for 4s · done 10:18 AM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mOtra vez AskUserQuestion con UNA sola pregunta: 'Qué frutas te gustan?' cabecera 'Frutas', multiSelect true, opciones[39m
+  [38;5;231mManzana, Pera, Uva. No hagas nada más.[39m
+
+[38;5;246m[49m●[39m Answered Claude's questions:
+[38;5;246m  ⎿  · Qué frutas te gustan? → Pera, Mango[39m
+
+  [38;5;246mThought for [1m1s[0m[38;5;246m [39m
+
+[38;5;231m●[39m Has elegido [1mPera[0m y [1mMango[0m (este último como opción personalizada).
+
+[38;5;246m✻[39m [38;5;246mBrewed for 2s · done 10:19 AM[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle)[39m
