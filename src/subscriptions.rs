@@ -394,6 +394,20 @@ pub fn changes(prev: Option<&Snap>, now: &Snap, asked: bool) -> Vec<Change> {
     }
 }
 
+/// Si ya se ha avisado de la espera de ahora, tras ver `now` con estos cambios. Lo que ya
+/// esperaba la primera vez que se ve (la línea base, p. ej. tras reiniciar nido) cuenta como
+/// avisado: si no, se repetiría a la vuelta siguiente.
+pub fn asked_after(prev: Option<&Snap>, now: &Snap, asked: bool, ch: &[Change]) -> bool {
+    if !now.waiting() {
+        return false;
+    }
+    prev.is_none()
+        || asked
+        || ch
+            .iter()
+            .any(|c| matches!(c, Change::Asked | Change::TurnEnd { waiting: true }))
+}
+
 /// Lo que se ve en la pantalla cuando una sesión espera: una pregunta o el menú del límite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -1083,17 +1097,11 @@ pub async fn observe(st: &AppState, snaps: Vec<Snap>) {
         }
         for now in snaps {
             let entry = seen.get(&now.id);
-            let ch = changes(entry.map(|e| &e.snap), &now, entry.is_some_and(|e| e.asked));
+            let (prev, asked) = (entry.map(|e| &e.snap), entry.is_some_and(|e| e.asked));
+            let ch = changes(prev, &now, asked);
+            let asked = asked_after(prev, &now, asked, &ch);
             let e = seen.entry(now.id.clone()).or_default();
-            if ch
-                .iter()
-                .any(|c| matches!(c, Change::Asked | Change::TurnEnd { waiting: true }))
-            {
-                e.asked = true;
-            }
-            if !now.waiting() {
-                e.asked = false;
-            }
+            e.asked = asked;
             e.snap = now.clone();
             if !ch.is_empty() {
                 found.push((now, ch));
@@ -1138,8 +1146,15 @@ async fn resolve(st: &AppState, now: &Snap, c: Change) -> Option<Vec<Detail>> {
                 return None;
             }
             let path = transcript_of(st, id).await;
+            // Lo de la transcripción, fuera del hilo (lee del disco).
+            let (stop, said) = match path.clone() {
+                Some(p) => tokio::task::spawn_blocking(move || (stop_of(&p), last_said(&p)))
+                    .await
+                    .unwrap_or_default(),
+                None => (None, None),
+            };
             // Una parada por el límite nueva (la misma no se cuenta dos veces).
-            let stop = path.as_deref().and_then(stop_of).filter(|(_, at)| {
+            let stop = stop.filter(|(_, at)| {
                 let mut seen = st.subscriptions.seen.lock().expect("suscripciones");
                 let e = seen.entry(id.to_owned()).or_default();
                 let key = (path.clone().unwrap_or_default(), *at);
@@ -1155,7 +1170,6 @@ async fn resolve(st: &AppState, now: &Snap, c: Change) -> Option<Vec<Detail>> {
                 (Screen::Unknown, None)
             };
             let events = choices(c, stop.is_some(), screen);
-            let said = || path.as_deref().and_then(last_said);
             Some(details(&events, stop.map(|(s, _)| s), question, said))
         }
         Change::Asked => {
@@ -1164,7 +1178,7 @@ async fn resolve(st: &AppState, now: &Snap, c: Change) -> Option<Vec<Detail>> {
             }
             let (screen, question) = read_screen(st, id).await;
             let events = choices(c, false, screen);
-            Some(details(&events, None, question, || None))
+            Some(details(&events, None, question, None))
         }
     }
 }
@@ -1174,16 +1188,13 @@ fn details(
     events: &[Event],
     stop: Option<Stop>,
     question: Option<crate::mcp_api::Question>,
-    said: impl FnOnce() -> Option<String>,
+    said: Option<String>,
 ) -> Vec<Detail> {
-    let mut said = Some(said);
     events
         .iter()
         .map(|e| match e {
             Event::Limit => Detail::Limit { stop: stop.clone() },
-            Event::TurnDone => Detail::TurnDone {
-                said: said.take().and_then(|f| f()),
-            },
+            Event::TurnDone => Detail::TurnDone { said: said.clone() },
             Event::Question => Detail::Question {
                 title: question.as_ref().and_then(|q| q.title.clone()),
                 options: question
@@ -2299,5 +2310,30 @@ mod tests {
             )),
             "you already have 50 subscriptions on that machine: end some of them"
         );
+    }
+
+    #[test]
+    fn a_wait_already_there_at_the_baseline_is_not_told() {
+        let asking = snap(true, Some("waiting"), 1);
+        let idle = snap(true, Some("idle"), 1);
+        // La primera vez, ya esperando: cuenta como avisada, y la vuelta siguiente no avisa.
+        let asked = asked_after(None, &asking, false, &[]);
+        assert!(asked);
+        assert!(changes(Some(&asking), &asking, asked).is_empty());
+        // Deja de esperar: la próxima espera sí se avisa.
+        let asked = asked_after(Some(&asking), &idle, asked, &[]);
+        assert!(!asked);
+        let ch = changes(Some(&idle), &asking, asked);
+        assert_eq!(ch, [Change::Asked]);
+        assert!(asked_after(Some(&idle), &asking, asked, &ch));
+        // Acabó un turno preguntando: avisada.
+        let busy = snap(true, Some("busy"), 1);
+        let ch = changes(Some(&busy), &snap(true, Some("waiting"), 2), false);
+        assert!(asked_after(
+            Some(&busy),
+            &snap(true, Some("waiting"), 2),
+            false,
+            &ch
+        ));
     }
 }
