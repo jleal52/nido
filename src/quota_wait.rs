@@ -3,12 +3,18 @@
 //! cupo (se reinicia la ventana que estaba al límite, o se pasa a otra cuenta con cupo, sola o a
 //! mano). Una espera por sesión, en `<datos>/quota_waits.json`, en el equipo de la sesión.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::accounts::Quota;
+use crate::inbox::{Msg, Notice, Refusal};
+use crate::server::AppState;
+use crate::subscriptions::Snap;
 
 /// Si al apuntarla ya había cupo (la sesión se equivocó), se espera a que una medida de al menos
 /// esto después lo confirme (ms).
@@ -202,6 +208,205 @@ impl QuotaWaits {
     }
 }
 
+/// El evento de los mensajes con los que nido la despierta.
+pub const EVENT: &str = "quota_available";
+/// Lo que se escribe en su caja si no tiene channel (lo mismo que tras un cambio de cuenta).
+pub const CONTINUE: &str = "continúa";
+/// Cada cuánto se mira, si hay alguna esperando.
+const TICK: Duration = Duration::from_secs(5);
+
+/// Cómo se la despierta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Un mensaje de nido en su bandeja: con channel, le llega ya; parada, al arrancar.
+    Inbox,
+    /// «continúa» escrito en su caja: viva y sin channel.
+    Type,
+    /// Ahora no (arrancando, sin su Claude, o con la conversación en segundo plano): en la
+    /// vuelta siguiente.
+    Later,
+}
+
+/// Como `send` (ver `mcp_api::decide`): parada o con channel, a la bandeja; viva sin channel, se
+/// escribe, pero no recién arrancada (aún puede tener channel) salvo que su pantalla ya haya
+/// dicho que no lo tendrá, ni sin su Claude, ni con la conversación en segundo plano.
+pub fn route(
+    alive: bool,
+    running: bool,
+    channel: bool,
+    started: Duration,
+    refused: Option<Refusal>,
+) -> Route {
+    if !alive || channel {
+        return Route::Inbox;
+    }
+    match refused {
+        Some(Refusal::NoClaude | Refusal::Parked) => Route::Later,
+        _ if !running => Route::Later,
+        None if started < crate::mcp_api::STARTUP => Route::Later,
+        _ => Route::Type,
+    }
+}
+
+/// Lo que le dice nido (en inglés, lo lee el modelo): la respuesta a su propio `wait_quota`, con
+/// la nota que dejó.
+pub fn wake_text(q: &Quota, note: Option<&str>) -> String {
+    let mut t = format!(
+        "[nido] Usage is available again (account {}, {}): continue with what you were doing. \
+         This answers your own earlier wait_quota call.",
+        q.number, q.name
+    );
+    if let Some(n) = note {
+        t.push_str(&format!(" Your note from then: {n}"));
+    }
+    t
+}
+
+/// El mensaje de nido que la despierta.
+pub fn wake_msg(id: &str, name: &str, q: &Quota, note: Option<&str>, at: u64) -> Msg {
+    Msg {
+        id: crate::server::uuid_v4(),
+        from: "nido".into(),
+        from_id: "nido".into(),
+        machine: String::new(),
+        text: wake_text(q, note),
+        at,
+        notice: Some(Notice {
+            event: EVENT.into(),
+            session: id.to_owned(),
+            session_name: name.to_owned(),
+            time: crate::subscriptions::time(at),
+        }),
+    }
+}
+
+/// Lo que pasó al escribirle «continúa».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    Done,
+    /// Ya trabaja (la retomó el usuario): no hace falta.
+    Working,
+    /// Hay algo escrito en su caja, un menú, o no se ve la caja: en la vuelta siguiente.
+    NotNow,
+}
+
+/// Le escribe «continúa» solo con la caja vacía, sin menú y Claude sin trabajar.
+pub async fn type_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    scr: &mut crate::prompt::Screen<R, W>,
+) -> Result<Typed, String> {
+    let t = scr.screen().await?;
+    if crate::prompt::working(&t) {
+        return Ok(Typed::Working);
+    }
+    if crate::prompt::parse(&t).is_some()
+        || crate::prompt::input_box(&t).is_none_or(|b| !b.is_empty())
+    {
+        return Ok(Typed::NotNow);
+    }
+    crate::prompt::send_message(scr, CONTINUE).await?;
+    Ok(Typed::Done)
+}
+
+/// Mira las esperas cada [`TICK`] (si hay alguna), con la cuenta activa de ahora.
+pub fn spawn(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if st.quota_waits.all().is_empty() {
+                continue;
+            }
+            let q = st.accounts.quota().await;
+            let (snaps, ids) = crate::subscriptions::snaps(&st).await;
+            step(&st, &snaps, &ids, q.as_ref()).await;
+        }
+    });
+}
+
+/// Una vuelta: fuera las de sesiones borradas o que han vuelto a trabajar solas; despierta las
+/// que toca (ya paradas tras apuntarla y sin trabajar). `ids`: las sesiones del registro.
+pub async fn step(st: &AppState, snaps: &[Snap], ids: &HashSet<String>, q: Option<&Quota>) {
+    for w in st.quota_waits.all() {
+        if !ids.contains(&w.session) {
+            st.quota_waits.forget(&w.session);
+            continue;
+        }
+        let Some(s) = snaps.iter().find(|s| s.id == w.session) else {
+            continue;
+        };
+        let busy = s.alive && s.running && s.status.as_deref() == Some("busy");
+        let due = st.quota_waits.update(&w.session, |w| {
+            if w.resumed_alone(busy, s.finished) {
+                return None;
+            }
+            Some(w.check(q) && w.stopped() && !busy)
+        });
+        match (due, q) {
+            (Some(None), _) => {
+                st.quota_waits.forget(&w.session);
+            }
+            (Some(Some(true)), Some(q)) => wake(st, s, q).await,
+            _ => {}
+        }
+    }
+}
+
+/// La despierta, de uno en uno con lo demás que se le escribe (`resume_limited`). Si ya no está
+/// (la retomó `resume_limited`), nada; si no se puede ahora, la espera vuelve.
+async fn wake(st: &AppState, s: &Snap, q: &Quota) {
+    let _one = st.turn(&s.id).await;
+    let Some(w) = st.quota_waits.take(&s.id) else {
+        return;
+    };
+    let holder = crate::launch::holder_started(&st.paths, &s.id)
+        .map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+    let started = crate::mcp_api::started(holder, st.inbox.uptime());
+    let how = route(
+        s.alive,
+        s.running,
+        st.inbox.channel(&s.id),
+        started,
+        st.inbox.refusal(&s.id),
+    );
+    let done = match how {
+        Route::Inbox => {
+            let msg = wake_msg(&s.id, &s.name, q, w.note.as_deref(), crate::oauth::now_ms());
+            st.inbox.push(&s.id, msg).is_ok()
+        }
+        Route::Later => false,
+        Route::Type => match type_here(st, &s.id).await {
+            Ok(Typed::Done | Typed::Working) => true,
+            Ok(Typed::NotNow) => false,
+            Err(e) => {
+                eprintln!("nido: no se pudo despertar a {} (wait_quota): {e}", s.name);
+                false
+            }
+        },
+    };
+    if done {
+        if how != Route::Later {
+            eprintln!("nido: {} despierta: ya hay uso (wait_quota)", s.name);
+        }
+    } else {
+        st.quota_waits.restore(w);
+    }
+}
+
+async fn type_here(st: &AppState, id: &str) -> Result<Typed, String> {
+    let hello = crate::proto::Hello {
+        role: crate::proto::Role::Viewer,
+        cols: 80,
+        rows: 24,
+    };
+    let stream = crate::server::holder_connect(st, id, hello)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (rd, wr) = crate::ipc::split(stream);
+    let mut scr = crate::prompt::Screen::new(rd, wr);
+    type_continue(&mut scr).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +518,92 @@ mod tests {
         std::fs::write(&path, b"{roto").unwrap();
         assert!(QuotaWaits::load(&path).all().is_empty());
         assert!(path.with_extension("json.bad").exists());
+    }
+
+    #[test]
+    fn how_to_wake_it_like_send() {
+        let old = Duration::from_secs(600);
+        let young = Duration::from_secs(5);
+        assert_eq!(
+            route(false, false, false, old, None),
+            Route::Inbox,
+            "parada"
+        );
+        assert_eq!(
+            route(true, true, true, young, None),
+            Route::Inbox,
+            "con channel"
+        );
+        assert_eq!(route(true, true, false, old, None), Route::Type);
+        assert_eq!(
+            route(true, true, false, young, None),
+            Route::Later,
+            "arrancando"
+        );
+        assert_eq!(
+            route(true, true, false, young, Some(Refusal::NoServer)),
+            Route::Type,
+            "ya se sabe que no tendrá channel"
+        );
+        assert_eq!(
+            route(true, false, false, old, None),
+            Route::Later,
+            "sin Claude"
+        );
+        for r in [Refusal::NoClaude, Refusal::Parked] {
+            assert_eq!(route(true, true, false, old, Some(r)), Route::Later);
+        }
+    }
+
+    #[test]
+    fn the_wake_message_answers_its_own_call() {
+        let m = wake_msg("s1", "obra", &q(2, Some(true), 0), Some("paso 3"), T0);
+        assert_eq!((m.from.as_str(), m.from_id.as_str()), ("nido", "nido"));
+        assert_eq!(
+            m.text,
+            "[nido] Usage is available again (account 2, c2@example.com): continue with what \
+             you were doing. This answers your own earlier wait_quota call. Your note from \
+             then: paso 3"
+        );
+        let n = m.notice.unwrap();
+        assert_eq!((n.event.as_str(), n.session.as_str()), (EVENT, "s1"));
+        assert_eq!(n.session_name, "obra");
+        assert_eq!(n.time, crate::subscriptions::time(T0));
+        assert!(!wake_text(&q(2, Some(true), 0), None).contains("note"));
+    }
+
+    fn fake(
+        f: impl FnOnce(&mut crate::prompt::fake::Claude),
+    ) -> Arc<std::sync::Mutex<crate::prompt::fake::Claude>> {
+        let mut c = crate::prompt::fake::Claude::default();
+        f(&mut c);
+        Arc::new(std::sync::Mutex::new(c))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continue_is_typed_only_into_an_empty_box_of_an_idle_claude() {
+        let c = fake(|_| {});
+        let mut scr = crate::prompt::fake::screen_of(&c);
+        assert_eq!(type_continue(&mut scr).await, Ok(Typed::Done));
+        let keys = c.lock().unwrap().keys.clone();
+        assert_eq!(
+            keys.first(),
+            Some(&"\x1b[200~continúa\x1b[201~".as_bytes().to_vec())
+        );
+        assert!(keys.iter().any(|k| k == b"\r"), "{keys:?}");
+        for (what, c) in [
+            ("trabajando", fake(|c| c.working = true)),
+            ("con algo escrito", fake(|c| c.input = "a medias".into())),
+            ("con un permiso", fake(|c| c.permission = true)),
+        ] {
+            let mut scr = crate::prompt::fake::screen_of(&c);
+            let want = if what == "trabajando" {
+                Typed::Working
+            } else {
+                Typed::NotNow
+            };
+            assert_eq!(type_continue(&mut scr).await, Ok(want), "{what}");
+            assert!(c.lock().unwrap().keys.is_empty(), "{what}: nada escrito");
+        }
     }
 }

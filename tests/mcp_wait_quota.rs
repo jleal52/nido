@@ -1,0 +1,208 @@
+//! Esperar a que haya cupo (`wait_quota`) contra un nido de verdad, en un directorio temporal y
+//! sin hub. La cuenta activa y las sesiones se simulan (`quota_wait::step` con su cupo y sus
+//! fotos): no hace falta ningún Claude ni ninguna cuenta.
+
+#![cfg(unix)]
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nido::accounts::Quota;
+use nido::client::Api;
+use nido::launch::{Launcher, Paths};
+use nido::quota_wait::{self, Wait};
+use nido::registry::{ClaudeLink, Session};
+use nido::server::{self, AppState};
+use nido::subscriptions::Snap;
+use serde_json::{Value, json};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+async fn tool(addr: SocketAddr, caller: &str, name: &str, args: Value) -> (u16, Value) {
+    let (caller, path) = (caller.to_owned(), format!("/api/v1/mcp/{name}"));
+    tokio::task::spawn_blocking(move || {
+        let api = Api {
+            addr,
+            token: Some(TOKEN.into()),
+        };
+        api.request_with(
+            "POST",
+            &path,
+            Some(&args),
+            &[("X-Nido-Session", caller.as_str())],
+            Some(Duration::from_secs(60)),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn serve(state: Arc<AppState>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = server::router(state).into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, app).await.unwrap()
+    });
+    addr
+}
+
+fn session(name: &str, cwd: &Path, claude: Option<ClaudeLink>) -> Session {
+    Session {
+        id: nido::registry::new_id(),
+        name: name.into(),
+        cwd: cwd.to_owned(),
+        argv: vec!["true".into()],
+        env: vec![],
+        autostart: false,
+        created: 0,
+        claude,
+        folder: None,
+        finished: 0,
+        stopped: 0,
+        seen: 0,
+        opened_by: None,
+        alerts: vec![],
+    }
+}
+
+fn claude(id: &str, config: Option<&Path>, account: Option<&str>) -> Option<ClaudeLink> {
+    Some(ClaudeLink {
+        session_id: id.into(),
+        config_dir: config.map(Path::to_owned),
+        account: account.map(str::to_owned),
+        inside_shell: false,
+    })
+}
+
+fn snap(id: &str, alive: bool, status: Option<&str>, finished: u64) -> Snap {
+    Snap {
+        id: id.into(),
+        name: "obra".into(),
+        alive,
+        running: status.is_some(),
+        status: status.map(str::to_owned),
+        finished,
+    }
+}
+
+fn quota(number: u32, room: Option<bool>, measured_s: u64) -> Quota {
+    Quota {
+        number,
+        name: format!("c{number}@example.com"),
+        room,
+        measured_at: Some(measured_s),
+    }
+}
+
+/// Los avisos de nido en la bandeja de `id`: (evento, texto).
+fn notices(st: &AppState, id: &str) -> Vec<(String, String)> {
+    st.inbox
+        .pending(id)
+        .into_iter()
+        .filter(|m| m.from == "nido")
+        .map(|m| (m.notice.expect("aviso").event, m.text))
+        .collect()
+}
+
+async fn ids(st: &AppState) -> HashSet<String> {
+    let reg = st.registry.lock().await;
+    reg.sessions().iter().map(|s| s.id.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_quota_wakes_a_session_once() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("aqui");
+    let paths = Paths {
+        runtime: root.join("run"),
+        data: root.join("data"),
+        state: root.join("state"),
+        config: root.join("config"),
+        home: tmp.path().join("home"),
+        server: None,
+    };
+    let st = AppState::new(paths, Launcher::Detached, Some(TOKEN.into()), true).unwrap();
+    let addr = serve(st.clone()).await;
+    let (obra, otra) = {
+        let mut reg = st.registry.lock().await;
+        let obra = reg.add(session("obra", tmp.path(), claude("c1", None, None)));
+        let otra = reg.add(session("otra", tmp.path(), claude("c2", None, None)));
+        (obra.unwrap().id, otra.unwrap().id)
+    };
+    let now_s = nido::oauth::now_ms() / 1000;
+    let since = (now_s - 5) * 1000;
+
+    // Al límite al apuntarla; aún en el turno en el que la llamó.
+    let full = quota(1, Some(false), now_s - 5);
+    st.quota_waits.put(Wait::new(
+        &obra,
+        Some("sigue con el paso 3"),
+        since,
+        Some(&full),
+    ));
+    let all = ids(&st).await;
+    let room = quota(1, Some(true), now_s);
+    quota_wait::step(
+        &st,
+        &[snap(&obra, true, Some("busy"), 10)],
+        &all,
+        Some(&room),
+    )
+    .await;
+    assert!(
+        notices(&st, &obra).is_empty(),
+        "aún trabaja: no se la despierta"
+    );
+    assert!(st.quota_waits.get(&obra).is_some());
+    // Se para (el proceso): con cupo, a su bandeja (se le entrega al arrancar), una vez.
+    let stopped = [snap(&obra, false, None, 11)];
+    quota_wait::step(&st, &stopped, &all, Some(&room)).await;
+    let got = notices(&st, &obra);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "quota_available");
+    assert_eq!(
+        got[0].1,
+        "[nido] Usage is available again (account 1, c1@example.com): continue with what you \
+         were doing. This answers your own earlier wait_quota call. Your note from then: sigue \
+         con el paso 3"
+    );
+    assert_eq!(st.quota_waits.get(&obra), None, "un solo aviso");
+    quota_wait::step(&st, &stopped, &all, Some(&room)).await;
+    assert_eq!(notices(&st, &obra).len(), 1);
+
+    // Viva, sin channel y recién arrancada (aún puede tenerlo): se espera a la vuelta siguiente.
+    st.quota_waits
+        .put(Wait::new(&otra, None, since, Some(&full)));
+    let alive = [snap(&otra, true, Some("idle"), 0)];
+    quota_wait::step(&st, &alive, &all, Some(&room)).await;
+    assert!(notices(&st, &otra).is_empty());
+    let w = st.quota_waits.get(&otra).expect("sigue esperando");
+    assert!(w.full && w.stopped());
+    // Sin saber el cupo, o sin él, nada.
+    quota_wait::step(&st, &alive, &all, None).await;
+    quota_wait::step(&st, &alive, &all, Some(&quota(1, None, now_s))).await;
+    assert!(st.quota_waits.get(&otra).is_some());
+    // Vuelve a trabajar sola (la retomó el usuario): se olvida.
+    quota_wait::step(
+        &st,
+        &[snap(&otra, true, Some("busy"), 0)],
+        &all,
+        Some(&full),
+    )
+    .await;
+    assert_eq!(st.quota_waits.get(&otra), None);
+    assert!(notices(&st, &otra).is_empty());
+
+    // Una sesión borrada: se olvida la suya.
+    st.quota_waits.put(Wait::new("borrada", None, since, None));
+    quota_wait::step(&st, &[], &all, Some(&room)).await;
+    assert_eq!(st.quota_waits.get("borrada"), None);
+    let _ = (addr, json!({}));
+    let _ = tool;
+}

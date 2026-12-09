@@ -1100,10 +1100,9 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
-/// Una vuelta: la foto de cada sesión de aquí (de la lista que publica el escaneo y del
-/// registro), y fuera las suscripciones de las sesiones que ya no están. Sin esperar a los
-/// avisos a otros equipos.
-pub async fn poll(st: &Arc<AppState>) {
+/// La foto de cada sesión de aquí (de la lista que publica el escaneo y del registro), y las
+/// que hay en el registro.
+pub(crate) async fn snaps(st: &AppState) -> (Vec<Snap>, HashSet<String>) {
     let views: Vec<crate::server::SessionView> = st.views.borrow().sessions.clone();
     let (finished, ids): (HashMap<String, u64>, HashSet<String>) = {
         let reg = st.registry.lock().await;
@@ -1129,6 +1128,14 @@ pub async fn poll(st: &Arc<AppState>) {
             }
         })
         .collect();
+    (snaps, ids)
+}
+
+/// Una vuelta: la foto de cada sesión de aquí (de la lista que publica el escaneo y del
+/// registro), y fuera las suscripciones de las sesiones que ya no están. Sin esperar a los
+/// avisos a otros equipos.
+pub async fn poll(st: &Arc<AppState>) {
+    let (snaps, ids) = snaps(st).await;
     drop(step(st, snaps).await);
     // Las de sesiones borradas (la observada, o la suscrita si es de aquí).
     let gone: HashSet<String> = st

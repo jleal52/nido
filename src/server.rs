@@ -37,7 +37,7 @@ pub struct AppState {
     /// Último estado de Claude visto en cada sesión, para notar cuándo termina de trabajar.
     last_status: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
     /// Las cuentas de Claude de este equipo y su uso.
-    accounts: Arc<accounts::Accounts>,
+    pub(crate) accounts: Arc<accounts::Accounts>,
     /// Contestar un menú de Claude es teclear paso a paso: de uno en uno en cada sesión (ver
     /// `turn`).
     turns: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
@@ -85,6 +85,8 @@ pub struct AppState {
     pub(crate) mcp_parents: crate::mcp_api::Parents,
     /// Las suscripciones entre sesiones (ver `subscriptions`).
     pub subscriptions: crate::subscriptions::Subscriptions,
+    /// Las sesiones que esperan a que haya cupo (ver `quota_wait`).
+    pub quota_waits: crate::quota_wait::QuotaWaits,
     /// Los avisos que esperan, callados, a que muera la madre de su sesión: uno por sesión y
     /// tipo (los que lleguen mientras, se juntan con ese).
     quiet: std::sync::Mutex<std::collections::HashSet<(String, AlertKind)>>,
@@ -759,6 +761,7 @@ impl AppState {
         let inbox = crate::inbox::Inbox::load(paths.state.join("inbox.json"));
         let subscriptions =
             crate::subscriptions::Subscriptions::load(paths.data.join("subscriptions.json"));
+        let quota_waits = crate::quota_wait::QuotaWaits::load(&paths.data.join("quota_waits.json"));
         let identity = e2e::Identity::load_or_create(&paths.config.join("hub.key"))
             .map_err(|e| RegistryError::Io(std::io::Error::other(e)))?;
         let phones = e2e::Phones::load(paths.data.join("phones.json"));
@@ -822,6 +825,7 @@ impl AppState {
             mcp_marks: Default::default(),
             mcp_parents: Default::default(),
             subscriptions,
+            quota_waits,
             quiet: Default::default(),
             peer_link: Default::default(),
             launched,
@@ -2916,7 +2920,7 @@ pub fn background_json(bg: &prompt::Background) -> serde_json::Value {
 
 /// La sesión va con la cuenta de Claude que cambia nido: sin perfil propio (`account`) y con la
 /// configuración de siempre (`~/.claude`).
-fn default_account(link: &ClaudeLink, home: &std::path::Path) -> bool {
+pub(crate) fn default_account(link: &ClaudeLink, home: &std::path::Path) -> bool {
     link.account.is_none()
         && link
             .config_dir
@@ -3142,6 +3146,8 @@ pub fn spawn_scanner(state: Arc<AppState>) {
     crate::board_progress::spawn(state.clone());
     // Los avisos de las suscripciones entre sesiones.
     crate::subscriptions::spawn(state.clone());
+    // Las sesiones que esperan a que haya cupo (`wait_quota`).
+    crate::quota_wait::spawn(state.clone());
     // Las cuentas de Claude: lo que gasta cada una, mirado de vez en cuando.
     state.accounts.spawn(state.paths.home.clone());
     // Tras un cambio automático de cuenta, las sesiones paradas por el límite siguen con la nueva.
@@ -3951,7 +3957,11 @@ async fn resume_limited(st: &AppState) -> Vec<String> {
         let mut scr = prompt::Screen::new(rd, wr);
         let _one = st.turn(&s.id).await;
         match prompt::resume_after_limit(&mut scr, stopped).await {
-            Ok(true) => resumed.push(s.name.clone()),
+            Ok(true) => {
+                // Ya retomada: si esperaba cupo (`wait_quota`), no se la despierta otra vez.
+                st.quota_waits.forget(&s.id);
+                resumed.push(s.name.clone());
+            }
             Ok(false) => {}
             Err(e) => eprintln!("nido: {} no se pudo retomar tras el límite: {e}", s.name),
         }
