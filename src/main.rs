@@ -210,11 +210,28 @@ enum Cmd {
         /// Nombre de la sesión; sin él, se elige de una lista.
         name: Option<String>,
     },
+    /// utebo/ia (sesiones de Claude con la IA de ia.utebo.info): sin más, si este equipo tiene la
+    /// clave y los modelos.
+    Utebo {
+        #[command(subcommand)]
+        action: Option<UteboCmd>,
+    },
     /// En Windows: que nido arranque solo al iniciar sesión (una tarea programada).
     #[cfg(windows)]
     Service {
         #[command(subcommand)]
         action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UteboCmd {
+    /// Pone la clave de utebo/ia (`sk-utebo-…`, se pide sin eco o se lee de la entrada estándar)
+    /// después de comprobarla, y la reparte a los demás equipos del grupo.
+    Clave {
+        /// Quitarla, aquí y en los demás equipos del grupo.
+        #[arg(long)]
+        borrar: bool,
     },
 }
 
@@ -341,6 +358,124 @@ fn main() -> ExitCode {
             match client_cmd(&api, &paths, cmd) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
+            }
+        }
+    }
+}
+
+/// `nido utebo [clave [--borrar]]`. La clave va al gestor por la API local y no sale nunca por
+/// la salida.
+fn utebo_cmd(api: &Api, action: Option<UteboCmd>) -> io::Result<()> {
+    // Comprobarla con utebo/ia puede tardar (el gestor espera hasta 20 s).
+    let wait = std::time::Duration::from_secs(45);
+    match action {
+        None => {
+            let v = api.call("GET", "/api/v1/utebo", None)?;
+            if v["key"] == true {
+                println!("utebo/ia: con clave");
+            } else {
+                println!("utebo/ia: sin clave (ponla con `nido utebo clave`)");
+            }
+            let models: Vec<&str> = v["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            println!("Modelos: {}", models.join(", "));
+        }
+        Some(UteboCmd::Clave { borrar: true }) => {
+            api.call_within("DELETE", "/api/v1/utebo/key", None, &[], wait)?;
+            println!("Clave de utebo/ia quitada; también en los demás equipos del grupo.");
+        }
+        Some(UteboCmd::Clave { borrar: false }) => {
+            let key = read_secret_line("Clave de utebo/ia (sk-utebo-…): ")?;
+            if key.trim().is_empty() {
+                return Err(io::Error::other("no se ha escrito ninguna clave"));
+            }
+            let body = serde_json::json!({ "key": key });
+            api.call_within("PUT", "/api/v1/utebo/key", Some(&body), &[], wait)?;
+            println!("Clave de utebo/ia guardada; se reparte a los demás equipos del grupo.");
+        }
+    }
+    Ok(())
+}
+
+/// Una línea sin enseñarla: en una terminal, la pide sin eco; si no, la lee de la entrada
+/// estándar (`nido utebo clave < fichero`).
+fn read_secret_line(prompt: &str) -> io::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = io::stdin();
+    let mut line = String::new();
+    if !stdin.is_terminal() {
+        stdin.lock().read_line(&mut line)?;
+        return Ok(line.trim().to_owned());
+    }
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let _quiet = NoEcho::enable();
+    stdin.lock().read_line(&mut line)?;
+    eprintln!();
+    Ok(line.trim().to_owned())
+}
+
+/// La terminal sin eco mientras viva (y como estaba al soltarse).
+struct NoEcho {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+    #[cfg(windows)]
+    saved: Option<u32>,
+}
+
+impl NoEcho {
+    #[cfg(unix)]
+    fn enable() -> Self {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } != 0 {
+            return Self { saved: None };
+        }
+        let saved = t;
+        t.c_lflag &= !libc::ECHO;
+        let ok = unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) } == 0;
+        Self {
+            saved: ok.then_some(saved),
+        }
+    }
+
+    #[cfg(windows)]
+    fn enable() -> Self {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0u32;
+            if GetConsoleMode(h, &mut mode) == 0 {
+                return Self { saved: None };
+            }
+            let ok = SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) != 0;
+            Self {
+                saved: ok.then_some(mode),
+            }
+        }
+    }
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(t) = self.saved {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(mode) = self.saved {
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+            };
+            unsafe {
+                SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
             }
         }
     }
@@ -1114,6 +1249,7 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
         Cmd::Attach { name } => return attach_cmd(api, paths, name),
         Cmd::Clip { file, title } => return clip_cmd(api, file, title),
         Cmd::Mcp { action: None } => nido::mcp::run(api.clone()),
+        Cmd::Utebo { action } => utebo_cmd(api, action)?,
         Cmd::Serve { .. }
         | Cmd::Holder { .. }
         | Cmd::Mcp { .. }

@@ -113,7 +113,7 @@ impl Api {
         self.call_within(method, path, body, &[], SESSION_OP_TIMEOUT)
     }
 
-    fn call_within(
+    pub fn call_within(
         &self,
         method: &str,
         path: &str,

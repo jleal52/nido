@@ -63,6 +63,9 @@ async fn nido(root: &Path) -> Nido {
         home: home.clone(),
         server: None,
     };
+    // El token de la consola (`nido utebo`), el de este nido (por `NIDO_HOME`).
+    std::fs::create_dir_all(&paths.config).unwrap();
+    std::fs::write(paths.token(), TOKEN).unwrap();
     let state = AppState::new(paths, Launcher::Detached, Some(TOKEN.into()), true).unwrap();
     state.utebo.set_base_url(&fake_utebo().await);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -441,4 +444,76 @@ async fn the_key_reaches_the_other_machines() {
     let (code, msg) = bad.unwrap_err();
     assert_eq!(code, 400);
     assert!(!msg.contains("sk-utebo"), "{msg}");
+}
+
+/// `nido utebo …` contra este nido, con `input` en la entrada estándar (no es una terminal: se lee
+/// de ahí, sin preguntar).
+async fn console(n: &Nido, root: &Path, args: &[&str], input: &str) -> std::process::Output {
+    let (args, input) = (
+        args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+        input.to_owned(),
+    );
+    let (home, addr) = (root.join("nido"), n.addr);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nido"))
+            .arg("utebo")
+            .args(&args)
+            .env("NIDO_HOME", home)
+            .env("NIDO_SERVER", addr.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// `nido utebo` dice si hay clave y los modelos; `nido utebo clave` la pone (la lee sin
+/// enseñarla) y `--borrar` la quita. La clave no sale nunca por la salida.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_sets_and_removes_the_key() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(60));
+    let tmp = tempfile::tempdir().unwrap();
+    let n = nido(tmp.path()).await;
+    let text = |o: &std::process::Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let o = console(&n, tmp.path(), &[], "").await;
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "utebo/ia: sin clave (ponla con `nido utebo clave`)\nModelos: coder\n"
+    );
+    // Una que no vale: falla y no la repite.
+    let o = console(&n, tmp.path(), &["clave"], "sk-utebo-mala-secreta\n").await;
+    assert!(!o.status.success());
+    assert!(text(&o).contains(nido::utebo::BAD_KEY), "{}", text(&o));
+    assert!(!text(&o).contains("secreta"), "{}", text(&o));
+    // Vacía: tampoco.
+    let o = console(&n, tmp.path(), &["clave"], "\n").await;
+    assert!(!o.status.success());
+    assert!(!n.state.utebo.has_key());
+
+    let o = console(&n, tmp.path(), &["clave"], &format!("{KEY}\n")).await;
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!text(&o).contains(KEY), "{}", text(&o));
+    assert_eq!(n.state.utebo.key().as_deref(), Some(KEY));
+    let o = console(&n, tmp.path(), &[], "").await;
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "utebo/ia: con clave\nModelos: coder, deepseek, glm\n"
+    );
+
+    let o = console(&n, tmp.path(), &["clave", "--borrar"], "").await;
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!n.state.utebo.has_key());
 }
