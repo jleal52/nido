@@ -61,6 +61,8 @@ nido import-tmux [--dry-run]     # registrar los Claude que corren en tmux
 nido accounts                    # las cuentas de Claude y lo que gasta cada una
 nido accounts use 3              # pasar Claude (todas las sesiones) a la cuenta 3
 nido accounts login [3]          # entrar en una cuenta nueva, o volver a entrar en la 3
+nido utebo                       # utebo/ia: si hay clave y sus modelos
+nido utebo clave [--borrar]      # poner (sin eco) o quitar la clave de utebo/ia en todo el grupo
 ```
 
 Las cuentas de Claude las lleva nido: para entrar da un enlace a la página de Claude (se puede
@@ -69,6 +71,14 @@ había cuentas de cswap (claude-swap), la primera vez se traen con sus números;
 usar cswap a la vez: cada uno renovaría las sesiones por su lado y las del otro dejarían de valer.
 Con `NIDO_ACCOUNTS=off`, un nido no toca las cuentas (para uno de pruebas o de demostración junto
 al de verdad).
+
+Además de con una cuenta de Claude, una sesión puede usar utebo/ia (como el script `claude-ia`):
+se elige al crearla, con su modelo. Su configuración de Claude va aparte (`~/.claude-ia`), no
+cuenta para el gasto de las cuentas ni la toca el cambio de cuenta. La clave (`sk-utebo-…`) se
+pone una vez (web, app o `nido utebo clave`), se guarda como secreto recordado del equipo y se
+reparte cifrada a los demás equipos del grupo; si un equipo no la tiene y existe
+`~/.config/claude-ia/clave`, la importa una vez. La sesión la recibe solo en su entorno. Otro
+servidor: `NIDO_UTEBO_URL` (por defecto `https://ia.utebo.net`).
 
 ### Desde Windows Terminal
 

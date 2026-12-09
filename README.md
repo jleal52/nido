@@ -62,6 +62,8 @@ nido import-tmux [--dry-run]     # register the Claudes running in tmux
 nido accounts                    # your Claude accounts and how much each one has used
 nido accounts use 3              # switch Claude (every session) to account 3
 nido accounts login [3]          # sign in to a new account, or sign in to account 3 again
+nido utebo                       # utebo/ia: whether there is a key, and its models
+nido utebo clave [--borrar]      # set (without echo) or remove the utebo/ia key for the whole group
 ```
 
 nido manages your Claude accounts: to sign in it gives you a link to Claude's page (it can be
@@ -70,6 +72,14 @@ had cswap (claude-swap) accounts, they are imported with their numbers the first
 better not to use cswap at the same time: each would renew the sessions on its own and invalidate
 the other's. With `NIDO_ACCOUNTS=off`, a nido leaves accounts alone (for a test or demo nido next
 to the real one).
+
+Instead of a Claude account, a session can use utebo/ia (like the `claude-ia` script): you choose
+it when creating the session, with its model. Its Claude configuration lives apart
+(`~/.claude-ia`), it does not count towards the accounts' usage and account switching leaves it
+alone. The key (`sk-utebo-…`) is set once (web, app or `nido utebo clave`), kept as a remembered
+secret of the computer and shared, encrypted, with the other computers of the group; a computer
+without it imports `~/.config/claude-ia/clave` once, if it exists. The session only gets it in its
+environment. Another server: `NIDO_UTEBO_URL` (default `https://ia.utebo.net`).
 
 ### From Windows Terminal
 
