@@ -387,9 +387,7 @@ async fn wake(st: &AppState, s: &Snap, q: &Quota) {
         },
     };
     if done {
-        if how != Route::Later {
-            eprintln!("nido: {} despierta: ya hay uso (wait_quota)", s.name);
-        }
+        eprintln!("nido: {} despierta: ya hay uso (wait_quota)", s.name);
     } else {
         st.quota_waits.restore(w);
     }
