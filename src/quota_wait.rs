@@ -475,7 +475,11 @@ pub enum Typed {
     NotNow,
 }
 
-/// Le escribe «continúa» solo con la caja vacía, sin menú y Claude sin trabajar.
+/// Le escribe «continúa» solo con la caja vacía, sin menú y Claude sin trabajar. Como al
+/// retomarla nido tras una parada por otra cuenta (`prompt::resume_after_other_account`): si
+/// Claude pregunta de qué cuenta es la conversación (ya estaba, o sale al mandarlo), sigue con la
+/// activa y, si Claude no lo manda él solo, lo vuelve a escribir, una vez y nunca encima de un
+/// borrador.
 pub async fn type_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     scr: &mut crate::prompt::Screen<R, W>,
 ) -> Result<Typed, String> {
@@ -483,13 +487,19 @@ pub async fn type_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if crate::prompt::working(&t) {
         return Ok(Typed::Working);
     }
-    if crate::prompt::parse(&t).is_some()
-        || crate::prompt::input_box(&t).is_none_or(|b| !b.is_empty())
+    // La pregunta de la cuenta tapa la caja: esa la contesta lo de abajo.
+    if crate::prompt::other_account(&t).is_none()
+        && (crate::prompt::parse(&t).is_some()
+            || crate::prompt::input_box(&t).is_none_or(|b| !b.is_empty()))
     {
         return Ok(Typed::NotNow);
     }
-    crate::prompt::send_message(scr, CONTINUE).await?;
-    Ok(Typed::Done)
+    let r = crate::prompt::resume_after_other_account(scr).await?;
+    Ok(if r.resumed {
+        Typed::Done
+    } else {
+        Typed::NotNow
+    })
 }
 
 /// Mira las esperas cada [`TICK`] (si hay alguna), con la cuenta activa de ahora.
@@ -1127,6 +1137,39 @@ mod tests {
             };
             assert_eq!(type_continue(&mut scr).await, Ok(want), "{what}");
             assert!(c.lock().unwrap().keys.is_empty(), "{what}: nada escrito");
+        }
+    }
+
+    /// Si Claude pregunta de qué cuenta es la conversación (ya en pantalla, o al mandarlo), se
+    /// sigue con la activa y «continúa» llega una sola vez, aunque Claude lo mande él solo.
+    #[tokio::test(start_paused = true)]
+    async fn continue_gets_past_the_other_account_question() {
+        let on_screen = |c: &mut crate::prompt::fake::Claude| c.account_ask = Some((false, 0));
+        let on_send = |c: &mut crate::prompt::fake::Claude| c.ask_account_on_send = true;
+        let resends = |c: &mut crate::prompt::fake::Claude| {
+            c.ask_account_on_send = true;
+            c.account_resends = Some(1);
+        };
+        for (what, c) in [
+            ("ya en pantalla", fake(on_screen)),
+            ("al mandarlo", fake(on_send)),
+            ("al mandarlo, y lo manda él", fake(resends)),
+        ] {
+            let mut scr = crate::prompt::fake::screen_of(&c);
+            assert_eq!(type_continue(&mut scr).await, Ok(Typed::Done), "{what}");
+            // Unas lecturas más: así ya le ha llegado todo lo escrito (y lo que manda él).
+            for _ in 0..30 {
+                scr.screen().await.unwrap();
+            }
+            let c = c.lock().unwrap();
+            assert_eq!(c.account_picked, ["don't ask again", "continue"], "{what}");
+            assert_eq!(
+                c.log.iter().filter(|l| *l == "❯ continúa").count(),
+                1,
+                "{what}: {:?}",
+                c.log
+            );
+            assert!(!c.keys.iter().any(|k| k == b"\x1b"), "{what}: sin Esc");
         }
     }
 }
