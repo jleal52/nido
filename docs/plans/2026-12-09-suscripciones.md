@@ -44,3 +44,26 @@ equipos en `peer_call`, las herramientas en `mcp.rs`, el aviso en `inbox::Msg` y
    transcripción de las observadas con `subagent_done`; lee la pantalla solo para el título y las
    opciones de una pregunta; borra las de sesiones que ya no están.
 8. **Cierre**: `cargo test` en Linux y Mac, clippy limpio, informe.
+
+## Esperar a que haya cupo (`wait_quota`)
+
+Una sesión que se para porque se le acaba el uso llama antes a `wait_quota {note?}`; nido la
+despierta una vez cuando la cuenta activa de su equipo vuelve a tener cupo. Va en
+`src/quota_wait.rs`; de lo compartido, solo un método de lectura en `accounts.rs`, el campo, la
+tarea y un olvido en `resume_limited` en `server.rs`, y la herramienta en `mcp.rs`, `mcp_api.rs`
+y `claude.rs`.
+
+9. **El cupo de la cuenta activa** (`accounts.rs`, función pura más su envoltorio): número,
+   nombre (alias o correo), si tiene cupo (medida reciente, lo más gastado por debajo de
+   `AUTO_PCT`, sin volver a entrar y sin estar agotada según una sesión) y cuándo se midió.
+10. **Almacén y decisión** (`quota_wait.rs`): una espera por sesión en `<datos>/quota_waits.json`
+    (llamarla otra vez la reemplaza), con la cuenta y si estaba sin cupo al apuntarla. Toca
+    despertar cuando hay cupo y: la cuenta activa es otra, o estuvo sin cupo desde que se apuntó
+    (reinicio de ventana), o una medida de al menos 10 min después de apuntarla lo confirma. Se
+    olvida si la sesión se borra o si, tras verla parada, vuelve a trabajar sola.
+11. **Despertar**: parada (proceso) o con channel, un mensaje de nido en su bandeja
+    (`event="quota_available"`, con la nota); viva sin channel, «continúa» escrito solo con la caja
+    vacía, sin menú y Claude sin trabajar (si no, se prueba en la vuelta siguiente). Un solo
+    aviso. Si `resume_limited` ya la ha retomado, se olvida.
+12. **Herramienta** `wait_quota` (MCP, sin permiso, en las instrucciones); a las sesiones con otra
+    configuración de Claude (o con las cuentas apagadas) les dice que no aplica.
