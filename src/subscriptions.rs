@@ -1036,6 +1036,11 @@ async fn dispatch(
             st.subscriptions.forget_session(&g.by.id);
             continue;
         }
+        // Viva y sin poder tener channel: no se le encola nada (no lo recogería nadie).
+        if deaf(st, &g.by.id).is_some() {
+            st.subscriptions.restore(g.spent);
+            continue;
+        }
         let msg = notice_msg(name, &me.shown(target), &me.name, &d, now);
         if st.inbox.push(&g.by.id, msg).is_err() {
             eprintln!(
@@ -1465,6 +1470,24 @@ struct NoticeArgs {
     at: Option<u64>,
 }
 
+/// La sesión de aquí `id` está viva y su pantalla ya dijo que no tendrá channel (su Claude no
+/// tiene el MCP de nido, es anterior a los channels o su organización no los permite): no
+/// recogería sus avisos. Por qué.
+fn deaf(st: &AppState, id: &str) -> Option<crate::inbox::Refusal> {
+    use crate::inbox::Refusal;
+    let r = st
+        .inbox
+        .refusal(id)
+        .filter(|r| matches!(r, Refusal::Blocked | Refusal::NoServer | Refusal::OldClaude))?;
+    let alive = st
+        .views
+        .borrow()
+        .sessions
+        .iter()
+        .any(|v| v.id == id && v.alive);
+    alive.then_some(r)
+}
+
 /// Quién llama, como suscrita.
 fn subscriber(caller: &Caller) -> Subscriber {
     Subscriber {
@@ -1551,6 +1574,17 @@ async fn subscribe(
     // Antes de buscarla: la que llama puede no ser de Claude.
     if caller.local && to_self(me, &a.session, &caller.id) {
         return Err(bad_request("no puedes suscribirte a ti misma".into()));
+    }
+    if caller.local
+        && let Some(r) = deaf(st, &caller.id)
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!(
+                "esta sesión no puede recibir avisos: no tiene channel ({})",
+                r.code()
+            ),
+        ));
     }
     match place(me, caller, &a.session)? {
         Where::Here(id) => {
@@ -1699,6 +1733,15 @@ async fn receive(
         .get(a.to.trim())
         .cloned()
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no existe esa sesión"))?;
+    if let Some(r) = deaf(st, &to.id) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!(
+                "esa sesión no puede recibir avisos: no tiene channel ({})",
+                r.code()
+            ),
+        ));
+    }
     let address = format!("{}/{}", me.label_of(member), caller.id);
     let msg = notice_msg(
         &caller.name,

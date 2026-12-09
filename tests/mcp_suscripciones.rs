@@ -15,9 +15,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use nido::client::Api;
 use nido::e2e::{Host, PeerResult};
 use nido::group::Member;
+use nido::inbox::Refusal;
 use nido::launch::{Launcher, Paths};
 use nido::registry::{ClaudeLink, Session};
-use nido::server::{self, AppState, PeerLink};
+use nido::server::{self, AppState, PeerLink, SessionView};
 use nido::subscriptions::{Detail, Event, Snap, Subscriber};
 use serde_json::{Value, json};
 
@@ -644,4 +645,61 @@ async fn subscriptions_across_the_group() {
     )
     .await;
     assert_eq!(c, 200, "{r}");
+
+    // Viva y sin poder tener channel (su Claude no tiene el MCP de nido, o su organización no
+    // permite channels): no se puede suscribir, y no se le encolan avisos, de aquí ni del Mac.
+    here.views
+        .send_modify(|l| l.sessions = vec![alive(&padre, "padre")]);
+    here.inbox.refuse(&padre, Refusal::Blocked);
+    let (c, r) = tool(
+        addr,
+        &padre,
+        "subscribe",
+        json!({"session": obra, "events": ["started"]}),
+    )
+    .await;
+    assert_eq!(c, 409, "{r}");
+    assert_eq!(
+        r["error"],
+        "this session cannot receive notices: it has no channel (blocked by org policy)"
+    );
+    here.inbox.forget(&padre);
+    here.inbox.refuse(&padre, Refusal::Blocked);
+    nido::subscriptions::announce(&here, &obra, "obra", &[Detail::Started]).await;
+    assert!(notices(&here, &padre).is_empty(), "nada encolado");
+    let r = nido::mcp_api::peer_call(
+        &here,
+        &from_mac,
+        nido::subscriptions::NOTICE_METHOD,
+        json!({"caller": {"id": lejana, "name": "lejana"}, "to": padre,
+            "detail": {"event": "started"}}),
+    )
+    .await;
+    assert_eq!(r.unwrap_err().0, 409);
+    assert!(notices(&here, &padre).is_empty());
+    // Parada, sí (al arrancar puede tenerlo).
+    here.views.send_modify(|l| l.sessions.clear());
+    nido::subscriptions::announce(&here, &obra, "obra", &[Detail::Started]).await;
+    assert_eq!(notices(&here, &padre).len(), 1);
+}
+
+fn alive(id: &str, name: &str) -> SessionView {
+    SessionView {
+        id: id.into(),
+        name: name.into(),
+        cwd: "/".into(),
+        argv: vec![],
+        autostart: false,
+        created: 0,
+        stopped: 0,
+        alive: true,
+        claude: None,
+        folder: None,
+        unread: false,
+        opened_by: None,
+        alerts: vec![],
+        items_rev: 0,
+        secret: None,
+        plan: None,
+    }
 }

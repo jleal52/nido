@@ -477,6 +477,14 @@ const TABLE: &[(&str, &str)] = &[
         "no tienes ninguna suscripción con ese id",
         "you have no subscription with that id",
     ),
+    (
+        "esta sesión no puede recibir avisos: no tiene channel ({})",
+        "this session cannot receive notices: it has no channel ({0})",
+    ),
+    (
+        "esa sesión no puede recibir avisos: no tiene channel ({})",
+        "that session cannot receive notices: it has no channel ({0})",
+    ),
     // quota_wait.rs
     (
         "wait_quota solo vale para la sesión que la llama",

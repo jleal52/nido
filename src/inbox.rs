@@ -119,8 +119,11 @@ impl Drop for Hold {
     }
 }
 
-/// Lo más que se encola para una sesión.
+/// Lo más que se encola para una sesión (sin contar los avisos de nido).
 pub const MAX_QUEUED: usize = 100;
+/// Lo más que se guarda de avisos de nido (los que llevan `notice`) para una sesión, aparte:
+/// con más, se tira el más viejo que aún no se le ha dado.
+pub const MAX_NOTICES: usize = 20;
 /// Cuánto espera `GET /api/v1/mcp/inbox` a que llegue algo.
 pub const POLL_WAIT: Duration = Duration::from_secs(25);
 /// Una sesión tiene channel si su `nido mcp` recogió la bandeja hace menos de esto (o la está
@@ -396,12 +399,22 @@ impl Inbox {
         }
     }
 
-    /// Encola `msg` para la sesión `to` y despierta a quien esté recogiendo.
+    /// Encola `msg` para la sesión `to` y despierta a quien esté recogiendo. Los mensajes de las
+    /// sesiones, hasta [`MAX_QUEUED`]; los avisos de nido, aparte, hasta [`MAX_NOTICES`] (sin
+    /// quitar sitio a los mensajes): con más, fuera el más viejo que aún no se ha dado.
     pub fn push(&self, to: &str, msg: Msg) -> Result<(), Full> {
         {
             let mut queues = self.queues.lock().expect("bandeja");
             let q = queues.entry(to.to_owned()).or_default();
-            if q.len() >= MAX_QUEUED {
+            if msg.notice.is_some() {
+                if q.iter().filter(|m| m.msg.notice.is_some()).count() >= MAX_NOTICES {
+                    let oldest = q
+                        .iter()
+                        .position(|m| m.msg.notice.is_some() && m.out.is_none())
+                        .ok_or(Full)?;
+                    q.remove(oldest);
+                }
+            } else if q.iter().filter(|m| m.msg.notice.is_none()).count() >= MAX_QUEUED {
                 return Err(Full);
             }
             q.push(Queued { msg, out: None });
@@ -1243,6 +1256,53 @@ mod tests {
         assert!(inbox.uptime() < Duration::from_secs(5));
         inbox.backdate(Duration::from_secs(300));
         assert!(inbox.uptime() >= Duration::from_secs(300));
+    }
+
+    #[test]
+    fn nido_notices_have_their_own_cap_and_drop_the_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = Inbox::load(dir.path().join("inbox.json"));
+        let notice = |id: &str| Msg {
+            from: "nido".into(),
+            from_id: "nido".into(),
+            notice: Some(Notice {
+                event: "turn_done".into(),
+                session: "s".into(),
+                session_name: "obra".into(),
+                time: String::new(),
+            }),
+            ..msg(id, "aviso")
+        };
+        // Los mensajes llenan su cupo; los avisos siguen entrando aparte.
+        for i in 0..MAX_QUEUED {
+            inbox.push("hija", msg(&format!("m{i}"), "x")).unwrap();
+        }
+        for i in 0..MAX_NOTICES + 5 {
+            inbox.push("hija", notice(&format!("n{i}"))).unwrap();
+        }
+        let ids = |inbox: &Inbox| -> Vec<String> {
+            inbox
+                .pending("hija")
+                .into_iter()
+                .filter(|m| m.notice.is_some())
+                .map(|m| m.id)
+                .collect()
+        };
+        let kept = ids(&inbox);
+        assert_eq!(kept.len(), MAX_NOTICES);
+        assert_eq!(
+            kept.first().map(String::as_str),
+            Some("n5"),
+            "fuera los más viejos"
+        );
+        assert_eq!(inbox.push("hija", msg("otro", "x")), Err(Full));
+        // Uno ya dado (a la espera de ver si llegó) no se tira: el más viejo de los demás.
+        inbox.ack("hija", &["n5".into()], true);
+        inbox.push("hija", notice("nuevo")).unwrap();
+        let kept = ids(&inbox);
+        assert_eq!(kept.len(), MAX_NOTICES);
+        assert_eq!(&kept[..2], ["n5", "n7"]);
+        assert_eq!(kept.last().map(String::as_str), Some("nuevo"));
     }
 
     #[test]
