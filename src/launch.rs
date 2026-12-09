@@ -321,6 +321,30 @@ pub fn write_exit_note(paths: &Paths, id: &str, token: &str, why: &str) {
     let _ = std::fs::write(exit_note_path(paths, id), format!("{token}\n{why}"));
 }
 
+/// Por qué `nido utebo-exec` no lanzó el programa de la sesión (falta la clave, o no es Claude).
+/// Lo lanza la shell del guardián, que solo ve «terminó con el código 1»: con esto, la nota de
+/// salida dice lo mismo que si hubiera fallado el guardián (`holder_config`), y la sesión se
+/// reintenta sola al volver la clave (`utebo::waiting_for_key`).
+fn exec_note_path(paths: &Paths, id: &str) -> PathBuf {
+    paths.session_state(id).join("utebo.exit")
+}
+
+/// Lo escribe `nido utebo-exec` si no puede lanzar el programa.
+pub fn write_exec_note(paths: &Paths, id: &str, why: &str) {
+    let _ = std::fs::write(exec_note_path(paths, id), why);
+}
+
+/// Lo que dejó `nido utebo-exec` (y lo borra): solo sus motivos conocidos, para que nada más pueda
+/// hacerse pasar por ellos.
+pub fn take_exec_note(paths: &Paths, id: &str) -> Option<&'static str> {
+    let path = exec_note_path(paths, id);
+    let note = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    [crate::utebo::MISSING_KEY, crate::utebo::NO_CLAUDE]
+        .into_iter()
+        .find(|why| note.trim() == *why)
+}
+
 /// Cómo va el guardián que se lanzó con la contraseña `token` (lo de otro arranque no cuenta,
 /// aunque no se pudiera borrar o lo escriba otro guardián a la vez).
 #[derive(Debug, PartialEq)]
@@ -362,6 +386,7 @@ pub fn launched(paths: &Paths, id: &str, token: &str) -> Launched {
 pub fn clear_launch_marks(paths: &Paths, id: &str) {
     let _ = std::fs::remove_file(exit_note_path(paths, id));
     let _ = std::fs::remove_file(ready_path(paths, id));
+    let _ = std::fs::remove_file(exec_note_path(paths, id));
 }
 
 /// Hay un guardián atendiendo en el socket de la sesión.

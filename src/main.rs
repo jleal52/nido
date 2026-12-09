@@ -328,7 +328,11 @@ fn utebo_exec(paths: &Paths, id: &str, argv: &[String]) -> ExitCode {
     };
     let env = match nido::utebo::session_env(paths, session) {
         Some(Ok(env)) => env,
-        Some(Err(why)) => return fail(why),
+        Some(Err(why)) => {
+            // Para la nota de salida del guardián, que solo vería el código.
+            launch::write_exec_note(paths, id, why);
+            return fail(why);
+        }
         None => return fail("no es una sesión de utebo/ia"),
     };
     let Some((program, args)) = argv.split_first() else {
@@ -752,6 +756,8 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     // Lo escribe `holder::run` cuando ya tiene el socket: si hay otro guardián, el suyo se queda.
     let pidfile = paths.pidfile(id);
     cfg.pidfile = Some(pidfile.clone());
+    // La de un arranque anterior no cuenta.
+    let _ = launch::take_exec_note(&paths, id);
     eprintln!(
         "nido holder {} ({}): {:?} en {}",
         session.name,
@@ -762,13 +768,16 @@ async fn run_holder(paths: Paths, id: &str) -> ExitCode {
     let res = holder::run(cfg).await;
     // La nota, antes de soltar el pidfile: quien espera a que este guardián acabe (al reiniciar)
     // deja de esperar al no verlo, y la nota ya tiene que estar.
-    let why = match &res {
-        Ok(Some(code)) => format!(
+    // Si `nido utebo-exec` no lanzó el programa, su motivo, como si lo hubiera dicho el guardián.
+    let exec_note = launch::take_exec_note(&paths, id);
+    let why = match (&res, exec_note) {
+        (Ok(_), Some(why)) => why.to_owned(),
+        (Ok(Some(code)), None) => format!(
             "el programa terminó con el código {}",
             exit_code_text(*code)
         ),
-        Ok(None) => "el programa terminó".to_owned(),
-        Err(e) => e.to_string(),
+        (Ok(None), None) => "el programa terminó".to_owned(),
+        (Err(e), _) => e.to_string(),
     };
     launch::write_exit_note(&paths, id, &token, &why);
     // Solo si es el nuestro: al reiniciar, el guardián nuevo ya puede haber escrito el suyo (y si

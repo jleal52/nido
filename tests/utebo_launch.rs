@@ -3,7 +3,8 @@
 //! reciben: la clave no pasa por la shell ni por ninguna orden (`/proc/<pid>/cmdline`); la pone
 //! `nido utebo-exec` en el entorno de Claude. Sin ella no arranca y se dice por qué. Luego con bash
 //! de verdad y un perfil que pone lo suyo: lo de utebo/ia gana. Y al cambiar a un modelo con otra
-//! ventana de contexto, la sesión se reinicia con el entorno nuevo.
+//! ventana de contexto, la sesión se reinicia con el entorno nuevo. Si la clave se va antes de
+//! llegar a Claude, la sesión queda esperándola como si el guardián no hubiera arrancado.
 
 // Con sh y /proc: solo en Linux.
 #![cfg(target_os = "linux")]
@@ -287,4 +288,37 @@ async fn the_key_goes_only_in_the_environment() {
     let reg = std::fs::read_to_string(paths.registry()).unwrap();
     assert!(reg.contains("deepseek"), "{reg}");
     stopped(&paths, &id).await;
+
+    // La clave se va entre el guardián y `nido utebo-exec` (aquí, la quita la shell): la nota de
+    // salida dice que falta, como si no hubiera arrancado el guardián, y la sesión espera a que
+    // vuelva para arrancar sola.
+    let shell = bin.join("shell-sin-clave");
+    executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\nrm -f '{}'\nshift 3\nexec \"$@\"\n",
+            nido::utebo::key_file(&paths.state).display()
+        ),
+    );
+    unsafe { std::env::set_var("SHELL", &shell) };
+    // La nota de la parada de antes no cuenta: el guardián de antes la escribe después de cerrar
+    // el socket y antes de soltar el pidfile.
+    for _ in 0..100 {
+        if !paths.pidfile(&id).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    launch::clear_launch_marks(&paths, &id);
+    launch::start(&paths, Launcher::Detached, &id, None).unwrap();
+    let mut why = None;
+    for _ in 0..100 {
+        why = launch::exit_reason(&paths, &id);
+        if why.is_some() && !paths.pidfile(&id).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(why.as_deref(), Some(nido::utebo::MISSING_KEY));
+    assert_eq!(nido::utebo::waiting_for_key(&state).await, vec![id.clone()]);
 }
