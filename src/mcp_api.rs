@@ -393,8 +393,10 @@ impl Act {
 /// (ni quien la abrió). `answer`, en las que abrió con `open`; una privilegiada, además,
 /// `answer`, `screen`, `type` y `keys` en cualquier sesión de Claude, salvo ella misma; `type` y
 /// `keys`, solo si es Claude directamente, sin una shell detrás (lo que se escribe iría a la
-/// shell, y la pregunta de confiar en la carpeta se podría contestar). Lo de otro equipo lo
-/// comprueba este con su registro: que `target` sea privilegiada no se toma de nadie.
+/// shell, y la pregunta de confiar en la carpeta se podría contestar); y nunca en una de utebo/ia
+/// (su Claude lleva la clave de utebo/ia en el entorno: bastaría un `!printenv`), aunque `screen`
+/// sí. Lo de otro equipo lo comprueba este con su registro: que `target` sea privilegiada no se
+/// toma de nadie.
 pub fn may_act(me: &Machine, caller: &Caller, target: &Session, act: Act) -> Result<(), Fail> {
     if act != Act::Answer {
         privileged_only(caller, act)?;
@@ -402,6 +404,8 @@ pub fn may_act(me: &Machine, caller: &Caller, target: &Session, act: Act) -> Res
     if caller.local && caller.id == target.id {
         return Err(bad_request("no puedes hacerlo sobre ti misma".into()));
     }
+    // La marca tal cual, no `Paths::privileged`: una marcada que no va como privilegiada (la de
+    // «consultas», una de utebo/ia) sigue protegida igual. Ante la duda, nadie actúa sobre ella.
     if target.privileged {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -423,6 +427,16 @@ pub fn may_act(me: &Machine, caller: &Caller, target: &Session, act: Act) -> Res
     }
     if target.claude.is_none() {
         return Err(bad_request("solo sobre sesiones de Claude".into()));
+    }
+    if matches!(act, Act::Type | Act::Keys) && target.provider.is_some() {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            format!(
+                "«{}» no vale en una sesión de utebo/ia: su Claude lleva la clave de utebo/ia en \
+                 el entorno",
+                act.tool()
+            ),
+        ));
     }
     if matches!(act, Act::Type | Act::Keys) && !claude::is_claude(&target.argv) {
         return Err(bad_request(format!(
@@ -4365,6 +4379,27 @@ mod tests {
             assert_eq!(
                 (e.0, e.1.as_str()),
                 (StatusCode::BAD_REQUEST, "solo sobre sesiones de Claude")
+            );
+        }
+        // Una de utebo/ia: `screen` y `answer`, sí; `type` y `keys`, no (la clave va en el
+        // entorno de su Claude).
+        let mut utebo = other.clone();
+        utebo.provider = Some(crate::utebo::Provider::Utebo {
+            model: "glm".into(),
+        });
+        for act in [Act::Answer, Act::Screen] {
+            assert!(may_act(&m, &director, &utebo, act).is_ok(), "{act:?}");
+        }
+        for act in [Act::Type, Act::Keys] {
+            let e = may_act(&m, &director, &utebo, act).unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN, "{act:?}");
+            assert_eq!(
+                e.1,
+                format!(
+                    "«{}» no vale en una sesión de utebo/ia: su Claude lleva la clave de \
+                     utebo/ia en el entorno",
+                    act.tool()
+                )
             );
         }
     }

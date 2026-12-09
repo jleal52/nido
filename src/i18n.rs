@@ -542,6 +542,12 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("solo sobre sesiones de Claude", "only on Claude sessions"),
     (
+        "«{}» no vale en una sesión de utebo/ia: su Claude lleva la clave de utebo/ia en el \
+         entorno",
+        "“{0}” does not work on a utebo/ia session: its Claude has the utebo/ia key in its \
+         environment",
+    ),
+    (
         "«{}» solo vale en una sesión que es Claude directamente, sin una shell detrás",
         "“{0}” only works on a session that runs Claude itself, not a shell",
     ),
@@ -1956,6 +1962,14 @@ mod tests {
         assert_eq!(
             english("solo sobre sesiones de Claude"),
             "only on Claude sessions"
+        );
+        assert_eq!(
+            english(
+                "«type» no vale en una sesión de utebo/ia: su Claude lleva la clave de utebo/ia \
+                 en el entorno"
+            ),
+            "“type” does not work on a utebo/ia session: its Claude has the utebo/ia key in its \
+             environment"
         );
         assert_eq!(
             english(

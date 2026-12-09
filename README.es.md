@@ -79,7 +79,9 @@ pone una vez (web, app o `nido utebo clave`), se guarda en su propio fichero (no
 secretos que piden las sesiones) y se reparte cifrada a los demás equipos del grupo; si un equipo
 no la tiene y existe `~/.config/claude-ia/clave`, la importa una vez si utebo/ia la acepta (y lo
 que haya en el grupo le gana). La sesión la recibe solo en su entorno, así que también la tiene
-todo lo que lance (órdenes, herramientas). Las sesiones en marcha siguen con la clave con la que
+todo lo que lance (órdenes, herramientas): por eso una sesión privilegiada puede leer la pantalla de
+una de utebo/ia y contestar sus preguntas, pero no escribir ni pulsar teclas en ella (`type` y
+`keys`), y una de utebo/ia no puede ser privilegiada. Las sesiones en marcha siguen con la clave con la que
 arrancaron hasta que se reinician. Expulsar un equipo del grupo no le quita la clave que ya
 tenía: si hace falta, cámbiala. La ventana de contexto que se le dice a Claude Code es la que
 diga utebo/ia del modelo o, si no la dice, 128000 tokens (`NIDO_UTEBO_CONTEXT` para otra). Otro

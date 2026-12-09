@@ -80,7 +80,9 @@ alone. The key (`sk-utebo-…`) is set once (web, app or `nido utebo clave`), ke
 (it is not one of the secrets sessions ask for) and shared, encrypted, with the other computers of
 the group; a computer without it imports `~/.config/claude-ia/clave` once, if it exists and
 utebo/ia accepts it (whatever the group has wins over it). The session only gets it in its
-environment, so everything it launches (commands, tools) has it too. Running sessions keep the
+environment, so everything it launches (commands, tools) has it too: that is why a privileged
+session can read the screen of a utebo/ia session and answer its questions, but not type or press
+keys in it (`type` and `keys`), and a utebo/ia session cannot be privileged itself. Running sessions keep the
 key they started with until they restart. Removing a computer from the group does not take away
 the key it already had: change the key if needed. The context window given to Claude Code is the
 one utebo/ia reports for the model or, if it reports none, 128000 tokens (`NIDO_UTEBO_CONTEXT` for
