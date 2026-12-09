@@ -186,6 +186,8 @@ struct Ask {
     deaf_space: bool,
     /// Escribir en el campo de texto de las de varias no lo marca.
     typing_unchecked: bool,
+    /// La pestaña «Submit» es otra cosa (no un menú con «Submit answers»).
+    odd_submit: bool,
     keys: Vec<Vec<u8>>,
 }
 
@@ -243,6 +245,7 @@ impl Ask {
             enter_toggles: false,
             deaf_space: false,
             typing_unchecked: false,
+            odd_submit: false,
             keys: Vec::new(),
         }
     }
@@ -286,6 +289,13 @@ impl Ask {
         out.push(String::new());
         let cur = |row: usize| if row == self.cursor { "❯" } else { " " };
         let Some(q) = self.qs.get(self.tab) else {
+            if self.odd_submit {
+                out.push("  Eventos → Terminó su turno".into());
+                out.push("  Duración → Not answered yet".into());
+                out.push(String::new());
+                out.push("  Enter to submit · Esc to cancel".into());
+                return out.join("\n");
+            }
             out.push("  Ready to submit your answers?".into());
             out.push(String::new());
             out.push(format!("  {} 1. Submit answers", cur(0)));
@@ -317,7 +327,16 @@ impl Ask {
         } else {
             text
         };
-        out.push(format!("  {} {}. {}{free}", cur(n), n + 1, boxed(n)));
+        // Lo escrito, si es largo, sigue debajo (como en una pantalla estrecha).
+        let head = format!("  {} {}. {}", cur(n), n + 1, boxed(n));
+        let col = head.chars().count();
+        match free.char_indices().rfind(|(i, c)| *c == ' ' && *i <= 24) {
+            Some((at, _)) if free.chars().count() > 30 => {
+                out.push(format!("{head}{}", &free[..at]));
+                out.push(format!("{}{}", " ".repeat(col), &free[at + 1..]));
+            }
+            _ => out.push(format!("{head}{free}")),
+        }
         if q.multi {
             out.push(format!("  {}    Next", cur(n + 1)));
         }
@@ -717,4 +736,77 @@ async fn typed_text_is_not_typed_twice() {
     ]);
     assert_eq!(answer(&mut scr, &req).await, Ok(()));
     assert_eq!(c.lock().unwrap().submitted, Some(want_sent()));
+}
+
+/// Un texto propio largo, partido en dos líneas en la pantalla: se reconoce igual (también al
+/// reintentar, ya escrito).
+#[tokio::test(start_paused = true)]
+async fn long_typed_text_split_in_two_lines() {
+    const LONG: &str =
+        "termina un subagente. de qué avisa lo puede elegir la sesión que se suscribe";
+    let c = Arc::new(Mutex::new(Ask::new()));
+    let mut scr = screen_of(&c);
+    let req = request(vec![
+        eventos(&["Terminó su turno"], Some(LONG)),
+        duracion("Siempre de un solo aviso"),
+    ]);
+    assert_eq!(answer(&mut scr, &req).await, Ok(()));
+    assert_eq!(
+        c.lock().unwrap().submitted,
+        Some(vec![
+            vec!["Terminó su turno".to_owned(), LONG.to_owned()],
+            vec!["Siempre de un solo aviso".to_owned()],
+        ])
+    );
+    // Lo que se ve con el texto ya escrito: sigue siendo el campo de texto, marcado.
+    let mut a = Ask::new();
+    a.text[0] = LONG.into();
+    a.checked[0][4] = true;
+    let m = parse(&a.screen()).unwrap();
+    assert!(m.options[4].input, "{m:#?}");
+    assert_eq!(m.options[4].checked, Some(true));
+    assert!(m.options[4].detail.is_some());
+    assert_eq!(m.nav_row(), Some(5));
+}
+
+/// Si tras la última pregunta Claude espera en «Submit» con algo que nido no reconoce, es un
+/// error (las respuestas no se han mandado), no un «hecho».
+#[tokio::test(start_paused = true)]
+async fn an_unknown_submit_tab_is_an_error() {
+    let c = Arc::new(Mutex::new(Ask::new()));
+    c.lock().unwrap().odd_submit = true;
+    let mut scr = screen_of(&c);
+    let req = request(vec![
+        eventos(&["Terminó su turno"], None),
+        duracion("Siempre de un solo aviso"),
+    ]);
+    assert_eq!(answer(&mut scr, &req).await, Err(SUBMIT_UNKNOWN.into()));
+    assert_eq!(c.lock().unwrap().submitted, None);
+}
+
+/// La pestaña activa, pasando por el emulador de la sesión como la pinta Claude (inverso con
+/// `ESC[7m`, o con color de fondo): sigue saliendo así de la pantalla que ve nido.
+#[test]
+fn active_tab_through_the_emulator() {
+    use crate::emu::Emu;
+    use crate::history::History;
+    for (on, off) in [
+        ("\x1b[7m", "\x1b[27m"),
+        ("\x1b[38;2;0;0;0;48;2;177;185;249m", "\x1b[39;49m"),
+    ] {
+        let mut emu = Emu::new(92, 30, History::in_memory(1 << 20));
+        let text = fixture("pregunta_pestanas")
+            .replace("\x1b[7m", on)
+            .replace("\x1b[m", off)
+            .replace('\n', "\r\n");
+        emu.process(text.as_bytes());
+        let m = parse(&emu.screen_text()).unwrap();
+        assert_eq!(
+            tabs(&m),
+            [("Eventos", false, true), ("Duración", false, false)],
+            "{on:?}"
+        );
+        assert_eq!(m.kind, Kind::Question);
+        assert!(m.multi);
+    }
 }

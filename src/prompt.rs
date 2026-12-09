@@ -663,8 +663,9 @@ fn numbered(lines: &[&str], raw: &[&str]) -> Option<Menu> {
                 && !options.iter().any(|o| o.input) =>
             {
                 let nav = rows.iter().position(|r| matches!(r, Row::Nav { .. }));
+                // (Lo escrito, si es largo, sigue en la línea de debajo: su `detail`.)
                 match nav.and_then(|r| r.checked_sub(1)).map(|r| rows[r]) {
-                    Some(Row::Opt(i)) if options[i].detail.is_none() => Some(i),
+                    Some(Row::Opt(i)) => Some(i),
                     _ => None,
                 }
             }
@@ -977,6 +978,23 @@ fn read_tabs(plain: &str, raw: &str) -> Option<(Vec<Tab>, bool)> {
         .filter(|t| !t.label.is_empty())
         .collect();
     Some((tabs, submit))
+}
+
+/// Lo que se dice si, contestadas las preguntas, Claude espera en «Submit» con una pantalla
+/// que nido no reconoce (las respuestas aún no se han mandado).
+const SUBMIT_UNKNOWN: &str =
+    "contestadas, pero falta mandarlas: en pantalla está «Submit» y nido no reconoce cómo";
+
+/// Si en la pantalla está resaltada la pestaña «Submit» (la línea de pestañas, abajo).
+fn submit_tab(screen: &str) -> bool {
+    let plain = strip_sgr(screen);
+    let lines: Vec<&str> = plain.lines().collect();
+    let raw: Vec<&str> = screen.lines().collect();
+    let from = lines.len().saturating_sub(60);
+    (from..lines.len()).rev().any(|i| {
+        read_tabs(lines[i].trim_end(), raw.get(i).copied().unwrap_or(lines[i]))
+            .is_some_and(|(_, submit)| submit)
+    })
 }
 
 /// De cada carácter de la línea (sin los colores, como la deja `strip_sgr`), si está resaltado:
@@ -3422,7 +3440,13 @@ async fn questions<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
     }
     // Contestada la última de varias, sale el repaso: mandar.
-    if let Some(m) = scr.menu().await?.filter(|m| m.kind == Kind::Review) {
+    let screen = scr.read().await?;
+    let review = parse(&screen).filter(|m| m.kind == Kind::Review);
+    if review.is_none() && submit_tab(&screen) {
+        // La pestaña «Submit» con algo que no se reconoce: decir que falta, no darlo por hecho.
+        return Err(SUBMIT_UNKNOWN.into());
+    }
+    if let Some(m) = review {
         let i = m
             .submit_option()
             .ok_or("no se encuentra «Submit answers»")?;
