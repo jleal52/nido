@@ -62,10 +62,14 @@ y `claude.rs`.
     una medida de después del reinicio de esa ventana, o lo más gastado ha bajado al menos 10
     puntos. Con el mismo uso no (una sesión que se paró al 95 % no se despierta cada poco para
     volver a pararse). El aviso dice el alias de la cuenta o su número, nunca su correo. Se
-    olvida si la sesión se borra o si, tras verla parada, vuelve a trabajar sola.
+    olvida si la sesión se borra o si, tras verla parada, acaba un turno que empezó el usuario
+    (le escribió directamente) o su propio trabajo (con cupo y sin acabar en el aviso de límite),
+    según su transcripción; un mensaje de otra sesión, un aviso de nido o contestar una pregunta
+    no la olvidan.
 11. **Despertar**: parada (proceso) o con channel, un mensaje de nido en su bandeja
     (`event="quota_available"`, con la nota); viva sin channel, «continúa» escrito solo con la caja
     vacía, sin menú y Claude sin trabajar (si no, se prueba en la vuelta siguiente). Un solo
-    aviso. Si `resume_limited` ya la ha retomado, se olvida.
+    aviso. Si `resume_limited` ya la ha retomado, se olvida; tras un cambio de cuenta, si se paró
+    por el límite, se le deja a `resume_limited` (no le llegan dos «continúa»).
 12. **Herramienta** `wait_quota` (MCP, sin permiso, en las instrucciones); a las sesiones con otra
     configuración de Claude (o con las cuentas apagadas) les dice que no aplica.

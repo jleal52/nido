@@ -108,6 +108,18 @@ fn quota(
     }
 }
 
+fn append(path: &Path, lines: &[Value]) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
 /// Los avisos de nido en la bandeja de `id`: (evento, texto).
 fn notices(st: &AppState, id: &str) -> Vec<(String, String)> {
     st.inbox
@@ -215,16 +227,128 @@ async fn wait_quota_wakes_a_session_once() {
     quota_wait::step(&st, &alive, &all, None).await;
     quota_wait::step(&st, &alive, &all, Some(&quota(1, None, now_s, None, 0))).await;
     assert!(st.quota_waits.get(&otra).is_some());
-    // Vuelve a trabajar sola (la retomó el usuario): se olvida.
+    // Trabaja otra vez: según qué empezó el turno (su transcripción). Un mensaje de otra
+    // sesión o un aviso de nido, contestar una pregunta o su propio trabajo sin cupo no la
+    // olvidan; que el usuario le escriba, sí.
+    let projects = tmp
+        .path()
+        .join("home")
+        .join(".claude")
+        .join("projects")
+        .join("-x");
+    std::fs::create_dir_all(&projects).unwrap();
+    let transcript = projects.join("c2.jsonl");
+    let stamp = nido::subscriptions::time(nido::oauth::now_ms());
+    let said = json!({"type": "assistant", "timestamp": stamp,
+        "message": {"content": [{"type": "text", "text": "hecho"}]}});
+    let turns = [
+        json!({"type": "user", "isMeta": true, "origin": {"kind": "channel"}, "timestamp": stamp,
+            "message": {"content": "<channel source=\"nido\" from=\"padre\">hola</channel>"}}),
+        json!({"type": "user", "isMeta": true, "origin": {"kind": "channel"}, "timestamp": stamp,
+            "message": {"content": "<channel source=\"nido\" from=\"nido\" \
+                event=\"turn_done\">aviso</channel>"}}),
+        json!({"type": "user", "timestamp": stamp, "message": {"content": [{"type": "tool_result",
+            "tool_use_id": "t1", "content": "Sí"}]}}),
+        json!({"type": "user", "origin": {"kind": "task-notification"}, "timestamp": stamp,
+            "message": {"content": "<task-notification>listo</task-notification>"}}),
+    ];
+    for (i, t) in turns.iter().enumerate() {
+        append(&transcript, &[t.clone(), said.clone()]);
+        let f = 10 + i as u64;
+        quota_wait::step(
+            &st,
+            &[snap(&otra, true, Some("busy"), f - 1)],
+            &all,
+            Some(&full),
+        )
+        .await;
+        quota_wait::step(
+            &st,
+            &[snap(&otra, true, Some("idle"), f)],
+            &all,
+            Some(&full),
+        )
+        .await;
+        assert!(st.quota_waits.get(&otra).is_some(), "turno {i}: {t}");
+    }
+    append(
+        &transcript,
+        &[
+            json!({"type": "user", "promptSource": "typed", "origin": {"kind": "human"},
+                "timestamp": stamp, "message": {"content": "sigue, que ya hay uso"}}),
+            said.clone(),
+        ],
+    );
     quota_wait::step(
         &st,
-        &[snap(&otra, true, Some("busy"), 0)],
+        &[snap(&otra, true, Some("idle"), 20)],
         &all,
         Some(&full),
     )
     .await;
+    assert_eq!(st.quota_waits.get(&otra), None, "se lo dijo el usuario");
+    assert!(notices(&st, &otra).is_empty());
+    // Su propio trabajo con cupo, acabando bien: también.
+    st.quota_waits
+        .put(Wait::new(&otra, None, since, Some(&full)));
+    quota_wait::step(
+        &st,
+        &[snap(&otra, true, Some("busy"), 20)],
+        &all,
+        Some(&full),
+    )
+    .await;
+    quota_wait::step(
+        &st,
+        &[snap(&otra, true, Some("idle"), 21)],
+        &all,
+        Some(&full),
+    )
+    .await;
+    assert!(
+        st.quota_waits.get(&otra).is_some(),
+        "la de antes no cuenta: es la línea base"
+    );
+    std::fs::write(&transcript, "").unwrap();
+    append(&transcript, &[turns[3].clone(), said.clone()]);
+    let low = quota(1, Some(true), now_s - 5, Some(40.0), now_s + 3600);
+    quota_wait::step(
+        &st,
+        &[snap(&otra, true, Some("idle"), 22)],
+        &all,
+        Some(&low),
+    )
+    .await;
+    assert_eq!(st.quota_waits.get(&otra), None);
+
+    // Tras un cambio de cuenta, una parada por el límite la retoma `resume_limited`: se olvida
+    // sin escribirle (no le llegan dos «continúa»). Sin cambio de cuenta, se la despierta.
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            json!({"type": "assistant", "error": "rate_limit", "isApiErrorMessage": true,
+                "timestamp": stamp, "message": {"model": "<synthetic>", "content": [{"type": "text",
+                "text": "You've hit your limit · resets 3pm (Europe/Madrid)"}]}})
+        ),
+    )
+    .unwrap();
+    let parada = [snap(&otra, false, None, 22)];
+    st.quota_waits
+        .put(Wait::new(&otra, None, since, Some(&full)));
+    let other = quota(2, Some(true), now_s, Some(10.0), now_s + 18000);
+    quota_wait::step(&st, &parada, &all, Some(&other)).await;
     assert_eq!(st.quota_waits.get(&otra), None);
     assert!(notices(&st, &otra).is_empty());
+    st.quota_waits
+        .put(Wait::new(&otra, None, since, Some(&full)));
+    quota_wait::step(&st, &parada, &all, Some(&room)).await;
+    assert_eq!(st.quota_waits.get(&otra), None);
+    let got = st.inbox.pending(&otra);
+    assert_eq!(got.len(), 1);
+    let n = got[0].notice.clone().unwrap();
+    assert_eq!(n.session, format!("{}/{otra}", got[0].machine));
+    assert!(!got[0].machine.is_empty());
 
     // Una sesión borrada: se olvida la suya.
     st.quota_waits.put(Wait::new("borrada", None, since, None));

@@ -422,13 +422,15 @@ impl Accounts {
     }
 
     /// La cuenta que usa Claude ahora y si tiene cupo (ver [`quota_of`]). `None` si no se sabe
-    /// cuál es, o con las cuentas apagadas.
+    /// cuál es, o con las cuentas apagadas. Solo lee quién es la cuenta (`~/.claude.json`), no
+    /// sus credenciales (en macOS, el llavero): se llama a menudo.
     pub async fn quota(&self) -> Option<Quota> {
         if disabled() {
             return None;
         }
-        let active = self.active_number().await?;
+        let identity = self.live_identity().await;
         let inner = self.inner.lock().await;
+        let active = number_of(&inner.file.accounts, identity.as_ref())?;
         quota_of(
             &inner.file.accounts,
             Some(active),

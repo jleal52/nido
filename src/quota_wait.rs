@@ -95,26 +95,176 @@ impl Wait {
         reset || dropped
     }
 
-    /// ¿Ha vuelto a trabajar sola (la retomó el usuario) desde que se paró tras apuntarla?
-    /// `busy`: su Claude trabaja ahora; `finished`: su último fin de turno según el registro. La
-    /// primera vez que se la ve sin trabajar es la línea base; luego, trabajar o un fin de turno
-    /// más (uno corto entre dos vueltas) es que volvió.
-    pub fn resumed_alone(&mut self, busy: bool, finished: u64) -> bool {
+    /// Lo que se sabe de la sesión ahora: `busy`, su Claude trabaja; `finished`, su último fin
+    /// de turno según el registro. La primera vez que se la ve sin trabajar tras apuntarla es la
+    /// línea base (el turno en el que la llamó acaba después, y no cuenta). Devuelve si desde la
+    /// línea base ha acabado otro turno (aunque sea uno corto entre dos vueltas): hay que mirar
+    /// qué lo empezó (ver [`forgets`]) y luego [`Self::turn_seen`].
+    pub fn turn_ended(&mut self, busy: bool, finished: u64) -> bool {
+        if busy {
+            return false;
+        }
         match self.idle_at {
             None => {
-                if !busy {
-                    self.idle_at = Some(finished);
-                }
+                self.idle_at = Some(finished);
                 false
             }
-            Some(base) => busy || finished > base,
+            Some(base) => finished > base,
         }
+    }
+
+    /// Ya se miró el turno que acabó en `finished`.
+    pub fn turn_seen(&mut self, finished: u64) {
+        self.idle_at = Some(finished);
     }
 
     /// Ya se ha parado tras apuntarla: se la puede despertar.
     pub fn stopped(&self) -> bool {
         self.idle_at.is_some()
     }
+}
+
+/// Qué empezó un turno de la sesión, según su transcripción.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// El usuario le escribió (en su caja, también mientras trabajaba).
+    Human,
+    /// Un mensaje de otra sesión o un aviso de nido (por el channel o entre sesiones).
+    Message,
+    /// Su propio trabajo: acabó una tarea en segundo plano, o Claude siguió solo.
+    Own,
+}
+
+/// Lo que empezó turnos en la conversación principal desde `since` (ms): si el usuario le
+/// escribió alguna vez, y qué empezó el último. Las respuestas (a una pregunta, a un permiso, el
+/// resultado de una herramienta) no empiezan turnos.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub human: bool,
+    pub last: Option<Origin>,
+}
+
+/// Qué empezó el turno de esta línea de la transcripción, si empezó uno.
+fn origin(v: &serde_json::Value) -> Option<Origin> {
+    if v["isSidechain"].as_bool() == Some(true) {
+        return None;
+    }
+    let by_kind = |k: &str| match k {
+        "human" => Some(Origin::Human),
+        "channel" | "peer" | "coordinator" => Some(Origin::Message),
+        _ => Some(Origin::Own),
+    };
+    let by_text = |t: &str| {
+        let t = t.trim_start();
+        if t.starts_with("<channel") || t.starts_with("<cross-session-message") {
+            Some(Origin::Message)
+        } else if t.starts_with("<task-notification") {
+            Some(Origin::Own)
+        } else if t.starts_with("[Request interrupted") {
+            None
+        } else {
+            Some(Origin::Human)
+        }
+    };
+    match v["type"].as_str()? {
+        "user" => {
+            let content = &v["message"]["content"];
+            let text = match content {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => {
+                    if parts.iter().any(|p| p["type"] == "tool_result") {
+                        return None;
+                    }
+                    parts
+                        .iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                _ => return None,
+            };
+            if let Some(k) = v["origin"]["kind"].as_str() {
+                return by_kind(k);
+            }
+            if v["promptSource"] == "typed" {
+                return Some(Origin::Human);
+            }
+            if v["isMeta"].as_bool() == Some(true) {
+                return None;
+            }
+            by_text(&text)
+        }
+        "attachment" if v["attachment"]["type"] == "queued_command" => {
+            let a = &v["attachment"];
+            if let Some(k) = a["origin"]["kind"].as_str() {
+                return by_kind(k);
+            }
+            if a["commandMode"] == "task-notification" {
+                return Some(Origin::Own);
+            }
+            by_text(a["prompt"].as_str().unwrap_or_default())
+        }
+        _ => None,
+    }
+}
+
+/// [`Activity`] de las líneas de una transcripción (`text`) desde `since` (ms; las que no dicen
+/// su hora no cuentan).
+pub fn activity(text: &str, since: u64) -> Activity {
+    let mut out = Activity::default();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let after = v["timestamp"]
+            .as_str()
+            .and_then(crate::oauth::ts)
+            .is_some_and(|t| t * 1000.0 > since as f64);
+        if !after {
+            continue;
+        }
+        if let Some(o) = origin(&v) {
+            out.human |= o == Origin::Human;
+            out.last = Some(o);
+        }
+    }
+    out
+}
+
+/// Cuánto del final de la transcripción se mira.
+const TAIL: u64 = 1024 * 1024;
+
+/// [`activity`] del final de la transcripción `path`, y si se paró por el límite de uso.
+fn read_activity(path: &Path, since: u64) -> (Activity, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut text = String::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let from = len.saturating_sub(TAIL);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(from)).is_ok() && f.read_to_end(&mut buf).is_ok() {
+            text = String::from_utf8_lossy(&buf).into_owned();
+            if from > 0 {
+                // La primera línea, a medias.
+                text = text
+                    .split_once('\n')
+                    .map(|(_, r)| r.to_owned())
+                    .unwrap_or_default();
+            }
+        }
+    }
+    (
+        activity(&text, since),
+        crate::transcript::stopped_by_limit(path),
+    )
+}
+
+/// Tras acabar un turno después de pararse, ¿se olvida la espera? Si el usuario le escribió
+/// directamente, o si hizo trabajo propio con cupo (lo empezó su propio trabajo, no acabó en el
+/// aviso de límite y la cuenta tiene cupo). Un mensaje de otra sesión, un aviso de nido o
+/// contestar una pregunta, no.
+pub fn forgets(a: Activity, limited: bool, room: Option<bool>) -> bool {
+    a.human || (a.last == Some(Origin::Own) && !limited && room == Some(true))
 }
 
 /// Las esperas de las sesiones de este equipo.
@@ -277,18 +427,26 @@ pub fn wake_text(q: &Quota, note: Option<&str>) -> String {
     t
 }
 
-/// El mensaje de nido que la despierta.
-pub fn wake_msg(id: &str, name: &str, q: &Quota, note: Option<&str>, at: u64) -> Msg {
+/// El mensaje de nido que la despierta: como los avisos de las suscripciones, con la sesión
+/// escrita entera (`address`, `equipo/id`) y el equipo.
+pub fn wake_msg(
+    address: &str,
+    machine: &str,
+    name: &str,
+    q: &Quota,
+    note: Option<&str>,
+    at: u64,
+) -> Msg {
     Msg {
         id: crate::server::uuid_v4(),
         from: "nido".into(),
         from_id: "nido".into(),
-        machine: String::new(),
+        machine: machine.to_owned(),
         text: wake_text(q, note),
         at,
         notice: Some(Notice {
             event: EVENT.into(),
-            session: id.to_owned(),
+            session: address.to_owned(),
             session_name: name.to_owned(),
             time: crate::subscriptions::time(at),
         }),
@@ -339,8 +497,9 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
-/// Una vuelta: fuera las de sesiones borradas o que han vuelto a trabajar solas; despierta las
-/// que toca (ya paradas tras apuntarla y sin trabajar). `ids`: las sesiones del registro.
+/// Una vuelta: fuera las de sesiones borradas o que el usuario ha retomado (ver [`forgets`]);
+/// despierta las que toca (ya paradas tras apuntarla y sin trabajar). `ids`: las sesiones del
+/// registro.
 pub async fn step(st: &AppState, snaps: &[Snap], ids: &HashSet<String>, q: Option<&Quota>) {
     for w in st.quota_waits.all() {
         if !ids.contains(&w.session) {
@@ -351,29 +510,63 @@ pub async fn step(st: &AppState, snaps: &[Snap], ids: &HashSet<String>, q: Optio
             continue;
         };
         let busy = s.alive && s.running && s.status.as_deref() == Some("busy");
-        let due = st.quota_waits.update(&w.session, |w| {
-            if w.resumed_alone(busy, s.finished) {
-                return None;
-            }
-            Some(w.check(q) && w.stopped() && !busy)
-        });
-        match (due, q) {
-            (Some(None), _) => {
+        let ended = st
+            .quota_waits
+            .update(&w.session, |w| w.turn_ended(busy, s.finished))
+            .unwrap_or(false);
+        if ended {
+            let (a, limited) = match crate::subscriptions::transcript_cached(st, &s.id).await {
+                Some(p) => {
+                    let since = w.since;
+                    tokio::task::spawn_blocking(move || read_activity(&p, since))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Default::default(),
+            };
+            if forgets(a, limited, q.and_then(|q| q.room)) {
                 st.quota_waits.forget(&w.session);
+                continue;
             }
-            (Some(Some(true)), Some(q)) => wake(st, s, q).await,
-            _ => {}
+            st.quota_waits
+                .update(&w.session, |w| w.turn_seen(s.finished));
+        }
+        let due = st.quota_waits.update(&w.session, |w| {
+            let due = w.check(q) && w.stopped() && !busy;
+            // Por un cambio de cuenta: de eso se encarga también `resume_limited`.
+            (
+                due,
+                w.account.is_some_and(|a| q.is_some_and(|q| q.number != a)),
+            )
+        });
+        if let (Some((true, switched)), Some(q)) = (due, q) {
+            wake(st, s, q, switched).await;
         }
     }
 }
 
 /// La despierta, de uno en uno con lo demás que se le escribe (`resume_limited`). Si ya no está
-/// (la retomó `resume_limited`), nada; si no se puede ahora, la espera vuelve.
-async fn wake(st: &AppState, s: &Snap, q: &Quota) {
+/// (la retomó `resume_limited`), nada; si no se puede ahora, la espera vuelve. Tras un cambio de
+/// cuenta (`switched`), una parada por el límite (según su transcripción) es de
+/// `resume_limited`, que la retoma con la cuenta nueva: se olvida sin escribirle nada (así no le
+/// llegan dos «continúa»).
+async fn wake(st: &AppState, s: &Snap, q: &Quota, switched: bool) {
     let _one = st.turn(&s.id).await;
     let Some(w) = st.quota_waits.take(&s.id) else {
         return;
     };
+    if switched && let Some(p) = crate::subscriptions::transcript_cached(st, &s.id).await {
+        let limited = tokio::task::spawn_blocking(move || crate::transcript::stopped_by_limit(&p))
+            .await
+            .unwrap_or(false);
+        if limited {
+            eprintln!(
+                "nido: {} se paró por el límite: la retoma el cambio de cuenta (wait_quota)",
+                s.name
+            );
+            return;
+        }
+    }
     let holder = crate::launch::holder_started(&st.paths, &s.id)
         .map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
     let started = crate::mcp_api::started(holder, st.inbox.uptime());
@@ -386,7 +579,15 @@ async fn wake(st: &AppState, s: &Snap, q: &Quota) {
     );
     let done = match how {
         Route::Inbox => {
-            let msg = wake_msg(&s.id, &s.name, q, w.note.as_deref(), crate::oauth::now_ms());
+            let me = crate::mcp_api::Machine::of(st);
+            let msg = wake_msg(
+                &me.shown(&s.id),
+                &me.name,
+                &s.name,
+                q,
+                w.note.as_deref(),
+                crate::oauth::now_ms(),
+            );
             st.inbox.push(&s.id, msg).is_ok()
         }
         Route::Later => false,
@@ -607,20 +808,165 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_that_called_it_does_not_count_as_resuming() {
+    fn the_turn_that_called_it_does_not_count() {
         let mut w = Wait::new("s", None, T0, None);
         assert!(!w.stopped());
         // Aún en el turno en el que la llamó.
-        assert!(!w.resumed_alone(true, 5));
-        assert!(!w.resumed_alone(true, 5));
+        assert!(!w.turn_ended(true, 5));
+        assert!(!w.turn_ended(true, 5));
         // Se para: línea base.
-        assert!(!w.resumed_alone(false, 7));
+        assert!(!w.turn_ended(false, 7));
         assert!(w.stopped());
         assert_eq!(w.idle_at, Some(7));
-        assert!(!w.resumed_alone(false, 7));
-        // Trabaja otra vez, o acabó un turno corto entre dos vueltas: la retomó el usuario.
-        assert!(w.clone().resumed_alone(true, 7));
-        assert!(w.resumed_alone(false, 9));
+        assert!(!w.turn_ended(false, 7));
+        // Trabajando no se mira nada; al acabar otro turno (aunque sea corto), sí, una vez.
+        assert!(!w.turn_ended(true, 7));
+        assert!(w.turn_ended(false, 9));
+        w.turn_seen(9);
+        assert!(!w.turn_ended(false, 9));
+    }
+
+    /// Una línea de la transcripción, de las `HH:MM` del 15/01/2027.
+    fn line(at: &str, mut v: serde_json::Value) -> String {
+        v["timestamp"] = format!("2027-01-15T{at}:00.000Z").into();
+        v.to_string()
+    }
+
+    #[test]
+    fn what_started_each_turn() {
+        // Las 08:00 del 15/01/2027, en ms.
+        let since = 1_800_000_000_000;
+        let user = |at, extra: serde_json::Value| {
+            let mut v = serde_json::json!({"type": "user", "message": {"content": "hola"}});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            line(at, v)
+        };
+        let typed = user(
+            "08:10",
+            serde_json::json!({"promptSource": "typed", "origin": {"kind": "human"}}),
+        );
+        let channel = user(
+            "08:10",
+            serde_json::json!({"isMeta": true, "origin": {"kind": "channel"},
+                "message": {"content": "<channel source=\"nido\" from=\"nido\">x</channel>"}}),
+        );
+        let peer = user(
+            "08:10",
+            serde_json::json!({"isMeta": true, "origin": {"kind": "peer"}}),
+        );
+        let task = user(
+            "08:10",
+            serde_json::json!({"origin": {"kind": "task-notification"},
+                "message": {"content": "<task-notification>…"}}),
+        );
+        let answer = user(
+            "08:10",
+            serde_json::json!({"message": {"content": [{"type": "tool_result", "tool_use_id": "t",
+                "content": "Sí"}]}}),
+        );
+        let queued_human = line(
+            "08:10",
+            serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command",
+                "prompt": "y esto", "commandMode": "prompt", "origin": {"kind": "human"}}}),
+        );
+        let queued_channel = line(
+            "08:10",
+            serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command",
+                "prompt": "<channel source=\"nido\">x</channel>", "commandMode": "prompt"}}),
+        );
+        let old_plain = user("08:10", serde_json::json!({}));
+        let before = user("07:50", serde_json::json!({"origin": {"kind": "human"}}));
+        let side = user(
+            "08:10",
+            serde_json::json!({"isSidechain": true, "origin": {"kind": "human"}}),
+        );
+        let a = |lines: &[&String]| {
+            activity(
+                &lines
+                    .iter()
+                    .map(|l| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                since,
+            )
+        };
+        let human = Activity {
+            human: true,
+            last: Some(Origin::Human),
+        };
+        assert_eq!(a(&[&typed]), human);
+        assert_eq!(a(&[&queued_human]), human);
+        assert_eq!(a(&[&old_plain]), human, "sin origen (Claude Code de antes)");
+        assert_eq!(
+            a(&[&channel]),
+            Activity {
+                human: false,
+                last: Some(Origin::Message)
+            }
+        );
+        assert_eq!(a(&[&peer]).last, Some(Origin::Message));
+        assert_eq!(a(&[&queued_channel]).last, Some(Origin::Message));
+        assert_eq!(
+            a(&[&task]),
+            Activity {
+                human: false,
+                last: Some(Origin::Own)
+            }
+        );
+        assert_eq!(
+            a(&[&answer]),
+            Activity::default(),
+            "contestar no empieza un turno"
+        );
+        assert_eq!(
+            a(&[&before, &side]),
+            Activity::default(),
+            "antes de apuntarla, o de un subagente"
+        );
+        assert_eq!(
+            a(&[&typed, &channel]),
+            Activity {
+                human: true,
+                last: Some(Origin::Message)
+            }
+        );
+        assert_eq!(a(&[&"{roto".to_owned()]), Activity::default());
+    }
+
+    #[test]
+    fn only_the_user_or_its_own_work_with_quota_forget_it() {
+        let human = Activity {
+            human: true,
+            last: Some(Origin::Message),
+        };
+        let msg = Activity {
+            human: false,
+            last: Some(Origin::Message),
+        };
+        let own = Activity {
+            human: false,
+            last: Some(Origin::Own),
+        };
+        let none = Activity::default();
+        // El usuario le escribió: siempre.
+        assert!(forgets(human, true, Some(false)));
+        // Un send, un aviso de nido, contestar una pregunta: nunca.
+        for limited in [false, true] {
+            for room in [None, Some(false), Some(true)] {
+                assert!(!forgets(msg, limited, room));
+                assert!(!forgets(none, limited, room));
+            }
+        }
+        // Su propio trabajo, solo si acabó bien y con cupo.
+        assert!(forgets(own, false, Some(true)));
+        assert!(
+            !forgets(own, true, Some(true)),
+            "acabó en el aviso de límite"
+        );
+        assert!(!forgets(own, false, Some(false)));
+        assert!(!forgets(own, false, None));
     }
 
     #[test]
@@ -693,7 +1039,8 @@ mod tests {
     #[test]
     fn the_wake_message_answers_its_own_call() {
         let mut q2 = q(2, Some(true), 0, None, 0);
-        let m = wake_msg("s1", "obra", &q2, Some("paso 3"), T0);
+        let m = wake_msg("Prueba/s1", "Prueba", "obra", &q2, Some("paso 3"), T0);
+        assert_eq!(m.machine, "Prueba");
         assert_eq!((m.from.as_str(), m.from_id.as_str()), ("nido", "nido"));
         assert_eq!(
             m.text,
@@ -706,7 +1053,7 @@ mod tests {
                 .starts_with("[nido] Usage is available again (account \"trabajo\"):")
         );
         let n = m.notice.unwrap();
-        assert_eq!((n.event.as_str(), n.session.as_str()), (EVENT, "s1"));
+        assert_eq!((n.event.as_str(), n.session.as_str()), (EVENT, "Prueba/s1"));
         assert_eq!(n.session_name, "obra");
         assert_eq!(n.time, crate::subscriptions::time(T0));
         assert!(!wake_text(&q2, None).contains("note"));

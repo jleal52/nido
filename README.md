@@ -215,9 +215,12 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
   The wake-up is a message from nido through the channel (`event="quota_available"`, with the
   note and the account's alias or number, never its email) or, without a channel, the same typed
   «continúa» nido uses after switching accounts (only with an empty input box and Claude not
-  working). It is forgotten if the session is deleted or starts working again on its own first.
-  One per session, in `<data>/quota_waits.json`; it doesn't apply to sessions with another Claude
-  configuration.
+  working). It is forgotten if the session is deleted, if you write to it directly, or if it
+  finishes a turn of its own work (a background task finished) while the account has usage and
+  without stopping at the limit; a message from another session, a nido notice or answering a
+  question don't count. After an account switch, a session stopped at the limit is resumed by the
+  switch itself, not by this. One per session, in `<data>/quota_waits.json`; it doesn't apply to
+  sessions with another Claude configuration.
 
 What nido changes in your Claude setup:
 
