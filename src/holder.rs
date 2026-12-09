@@ -207,10 +207,17 @@ pub async fn run(cfg: HolderConfig) -> io::Result<Option<i32>> {
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
     cmd.cwd(&cfg.cwd);
-    // La contraseña del arranque es del guardián y del gestor, no del programa.
-    for var in ["TMUX", "TMUX_PANE", crate::launch::LAUNCH_ENV]
-        .iter()
-        .chain(CLAUDE_CODE_SESSION_VARS)
+    // La contraseña del arranque es del guardián y del gestor, no del programa. La marca de
+    // privilegiada solo la pone nido (en el entorno de la sesión, `launch::holder_config`): no se
+    // hereda.
+    for var in [
+        "TMUX",
+        "TMUX_PANE",
+        crate::launch::LAUNCH_ENV,
+        crate::launch::PRIVILEGED_ENV,
+    ]
+    .iter()
+    .chain(CLAUDE_CODE_SESSION_VARS)
     {
         cmd.env_remove(var);
     }
