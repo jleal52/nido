@@ -194,6 +194,18 @@ Each Claude that nido launches gets nido's MCP server (`nido mcp`), with these t
 - `board`, `project`, `objective`, `join` and `leave`: the projects board of your hub account,
   which sessions can read and edit, and whose objectives they can join (see
   [The projects board](#the-projects-board)).
+- `subscribe`, `unsubscribe` and `subscriptions`: a session asks nido to tell it when something
+  happens to another one (on any computer in the group), so it doesn't depend on the other one
+  remembering to tell it: `turn_done` (it was working and finished: with the start of its last
+  message), `question` (it waits for an answer, a permission or a plan approval: with the question
+  and its options), `started`, `stopped` (with the reason, if nido knows it), `limit` (it stopped
+  at the usage limit, or because its conversation belongs to another account) and `subagent_done`
+  (one of its subagents finished, in the foreground or the background). Without `persistent`,
+  only the next event is told; with `persistent: true`, until it unsubscribes or either session
+  is deleted. The notice arrives through the channel as a message from nido (`from="nido"`, with
+  `event`, `session` and `session_name`), or waits in the inbox if the session is stopped. The
+  subscriptions are kept on the computer of the watched session (in `<data>/subscriptions.json`),
+  at most 50 per subscribed session on each computer.
 
 What nido changes in your Claude setup:
 
@@ -206,12 +218,13 @@ What nido changes in your Claude setup:
   `--allowedTools mcp__nido__sessions mcp__nido__read mcp__nido__send mcp__nido__alert
   mcp__nido__secret mcp__nido__clipboard mcp__nido__send_file mcp__nido__plan_set
   mcp__nido__plan_task mcp__nido__plan_get mcp__nido__plan_clear mcp__nido__board
-  mcp__nido__project mcp__nido__objective mcp__nido__join mcp__nido__leave`. When it loads a
+  mcp__nido__project mcp__nido__objective mcp__nido__join mcp__nido__leave mcp__nido__subscribe
+  mcp__nido__unsubscribe mcp__nido__subscriptions`. When it loads a
   development channel, Claude shows a warning at startup: nido accepts it for you, but only when
   the list is exactly `server:nido`.
-- Only those sixteen tools run without asking: they look, talk, or ask and send things to you
-  (`secret` is controlled by its own dialog), keep the session's own plan, or work on the account's
-  projects board. The board tools create and change what your other computers, the web app and the
+- Only those nineteen tools run without asking: they look, talk, or ask and send things to you
+  (`secret` is controlled by its own dialog), keep the session's own plan, ask to be told about
+  other sessions, or work on the account's projects board. The board tools create and change what your other computers, the web app and the
   phone app see, without asking: a change can be undone by hand, but there is no history, and a
   tricked session could empty descriptions and notes, rename or archive. They don't touch any
   session. `board_delete` (deleting from the board, cascading; a deletion can't be undone, and there
