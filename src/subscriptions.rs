@@ -148,6 +148,8 @@ struct Seen {
     stop: Option<(PathBuf, u64)>,
     /// Sus subagentes, si alguien quiere saber cuándo acaban.
     agents: Option<AgentWatch>,
+    /// Dónde está su transcripción, y de qué conversación (ver `transcript_cached`).
+    transcript: Option<(String, PathBuf)>,
 }
 
 impl Subscriptions {
@@ -1268,7 +1270,7 @@ async fn resolve(st: &AppState, now: &Snap, c: Change) -> Option<Vec<Detail>> {
             if !wants(&[Event::TurnDone, Event::Question, Event::Limit]) {
                 return None;
             }
-            let path = transcript_of(st, id).await;
+            let path = transcript_cached(st, id).await;
             // Lo de la transcripción, fuera del hilo (lee del disco).
             let (stop, said) = match path.clone() {
                 Some(p) => tokio::task::spawn_blocking(move || (stop_of(&p), last_said(&p)))
@@ -1336,8 +1338,7 @@ fn details(
 }
 
 /// La transcripción de la conversación de la sesión de aquí `id`, si se encuentra.
-async fn transcript_of(st: &AppState, id: &str) -> Option<PathBuf> {
-    let link = st.registry.lock().await.get(id)?.claude.clone()?;
+async fn transcript_of(st: &AppState, link: crate::registry::ClaudeLink) -> Option<PathBuf> {
     let home = st.paths.home.clone();
     tokio::task::spawn_blocking(move || {
         let config = link
@@ -1349,6 +1350,39 @@ async fn transcript_of(st: &AppState, id: &str) -> Option<PathBuf> {
     .await
     .ok()
     .flatten()
+}
+
+/// La transcripción de la sesión de aquí `id`: la que se encontró la última vez, mientras sea de
+/// la misma conversación y siga ahí; si no, se busca otra vez (recorre las carpetas de Claude).
+pub(crate) async fn transcript_cached(st: &AppState, id: &str) -> Option<PathBuf> {
+    let link = st.registry.lock().await.get(id)?.claude.clone()?;
+    let known = st
+        .subscriptions
+        .seen
+        .lock()
+        .expect("suscripciones")
+        .get(id)
+        .and_then(|e| e.transcript.clone())
+        .filter(|(sid, _)| *sid == link.session_id)
+        .map(|(_, p)| p);
+    if let Some(p) = known
+        && tokio::fs::metadata(&p).await.is_ok()
+    {
+        return Some(p);
+    }
+    let sid = link.session_id.clone();
+    let found = transcript_of(st, link).await;
+    // Solo en una sesión ya vista: una entrada nueva haría de foto anterior (vacía).
+    if let Some(e) = st
+        .subscriptions
+        .seen
+        .lock()
+        .expect("suscripciones")
+        .get_mut(id)
+    {
+        e.transcript = found.clone().map(|p| (sid, p));
+    }
+    found
 }
 
 /// Qué hay en la pantalla de la sesión de aquí `id`: una pregunta (con su título y sus
@@ -1401,7 +1435,7 @@ async fn agents(st: &Arc<AppState>) -> Vec<tokio::task::JoinHandle<()>> {
         }
     }
     for (id, name, mut w) in todo {
-        let found = match transcript_of(st, &id).await {
+        let found = match transcript_cached(st, &id).await {
             Some(path) => tokio::task::spawn_blocking(move || {
                 w.follow(&path);
                 let done = w.poll();

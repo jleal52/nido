@@ -557,6 +557,22 @@ async fn subscriptions_across_the_group() {
     let got = notices(&here, &padre);
     assert_eq!(got.len(), base + 5, "{got:?}");
     assert_eq!(got[base + 4].0, "turn_done");
+    // La transcripción se recuerda; si deja de estar ahí, se vuelve a buscar.
+    let moved_dir = config.join("projects").join("-tmp-y");
+    std::fs::create_dir_all(&moved_dir).unwrap();
+    let moved = moved_dir.join("c2.jsonl");
+    std::fs::rename(&transcript, &moved).unwrap();
+    append(
+        &moved,
+        &[json!({"type":"assistant","message":{"content":[{"type":"text","text":"Movida."}]}})],
+    );
+    nido::subscriptions::observe(&here, look("busy", 12)).await;
+    nido::subscriptions::observe(&here, look("idle", 13)).await;
+    let got = notices(&here, &padre);
+    assert_eq!(got.len(), base + 6, "{got:?}");
+    assert!(got[base + 5].2.contains("«Movida.»"), "{}", got[base + 5].2);
+    let transcript = moved;
+    let base = base + 1;
     // Los subagentes que acaban (se siguen desde que alguien lo pidió).
     append(
         &transcript,
@@ -567,7 +583,7 @@ async fn subscriptions_across_the_group() {
                 "tool_use_id":"t1","content":"bien"}]}}),
         ],
     );
-    nido::subscriptions::observe(&here, look("busy", 12)).await;
+    nido::subscriptions::observe(&here, look("busy", 13)).await;
     let got = notices(&here, &padre);
     assert_eq!(got.len(), base + 6, "{got:?}");
     assert_eq!(got[base + 5].0, "subagent_done");
@@ -576,11 +592,11 @@ async fn subscriptions_across_the_group() {
         "{}",
         got[base + 5].2
     );
-    nido::subscriptions::observe(&here, look("busy", 12)).await;
+    nido::subscriptions::observe(&here, look("busy", 13)).await;
     assert_eq!(notices(&here, &padre).len(), base + 6);
     // La para nido: se dice.
     here.inbox.stopped(&obra);
-    nido::subscriptions::observe(&here, vec![snap(&obra, "obra", false, None, 12)]).await;
+    nido::subscriptions::observe(&here, vec![snap(&obra, "obra", false, None, 13)]).await;
     let got = notices(&here, &padre);
     assert_eq!(got.len(), base + 7, "{got:?}");
     assert_eq!(got[base + 6].0, "stopped");
@@ -590,7 +606,7 @@ async fn subscriptions_across_the_group() {
         got[base + 6].2
     );
     // Se borra «obra» estando viva: «stopped» porque se borró, y fuera sus suscripciones.
-    nido::subscriptions::observe(&here, vec![snap(&obra, "obra", true, Some("idle"), 12)]).await;
+    nido::subscriptions::observe(&here, vec![snap(&obra, "obra", true, Some("idle"), 13)]).await;
     here.registry.lock().await.remove(&obra).unwrap();
     nido::subscriptions::observe(&here, vec![]).await;
     let got = notices(&here, &padre);
