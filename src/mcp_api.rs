@@ -2234,6 +2234,7 @@ async fn send_here(st: &AppState, me: &Machine, caller: &Caller, id: &str, text:
         machine: caller.machine_name.clone(),
         text: text.to_owned(),
         at: now_ms(),
+        notice: None,
     };
     let msg_id = msg.id.clone();
     // Dónde está su conversación antes de mandarlo: lo que escriba Claude después es la respuesta.

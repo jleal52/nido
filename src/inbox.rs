@@ -140,6 +140,20 @@ pub struct Msg {
     pub text: String,
     /// Cuándo se mandó (ms).
     pub at: u64,
+    /// Es un aviso de nido por una suscripción (`from` es «nido»), no un mensaje de otra sesión.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<Notice>,
+}
+
+/// De qué avisa nido a una sesión suscrita a otra (ver `subscriptions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// `turn_done`, `question`, `started`, `stopped`, `limit` o `subagent_done`.
+    pub event: String,
+    /// La sesión observada, como la escribe la suscrita (`equipo/id`).
+    pub session: String,
+    /// Su nombre.
+    pub session_name: String,
 }
 
 /// Dónde acababa la transcripción de una sesión: desde ahí se busca lo que entró después.
@@ -737,6 +751,15 @@ impl Inbox {
         self.arrived.send_replace(());
     }
 
+    /// ¿Se paró a mano (`stopped`) y no se ha vuelto a lanzar?
+    pub fn stopped_by_hand(&self, id: &str) -> bool {
+        self.channels
+            .lock()
+            .expect("channels")
+            .get(id)
+            .is_some_and(|c| c.stopped)
+    }
+
     /// Al final no se paró (su guardián sigue en marcha): se le vuelve a dar lo suyo. Solo quita
     /// la marca de `stopped`; lo demás de su channel sigue como estaba (no es otro arranque).
     pub fn not_stopped(&self, id: &str) {
@@ -1102,6 +1125,7 @@ mod tests {
             machine: "Portatil".into(),
             text: text.into(),
             at: 1,
+            notice: None,
         }
     }
 

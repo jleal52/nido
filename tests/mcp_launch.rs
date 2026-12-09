@@ -409,6 +409,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "hola".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -774,6 +775,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "hola".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -878,6 +880,7 @@ async fn claude_launches_with_the_nido_channel() {
                 machine: "Prueba".into(),
                 text: "otra vez".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
@@ -997,6 +1000,7 @@ done
                     machine: "Prueba".into(),
                     text: "hola".into(),
                     at: 1,
+                    notice: None,
                 },
             )
             .unwrap();
@@ -1154,6 +1158,7 @@ done
         machine: "Prueba".into(),
         text: "hola".into(),
         at: 1,
+        notice: None,
     };
     state.inbox.push(&s.id, msg("m1")).unwrap();
     // Parada (o arrancando, o el `nido mcp` de antes de reiniciarla): sin saber cuál es su

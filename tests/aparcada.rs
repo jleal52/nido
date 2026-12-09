@@ -343,6 +343,7 @@ async fn a_session_parked_in_the_background() {
                 machine: "Prueba".into(),
                 text: "hola".into(),
                 at: 1,
+                notice: None,
             },
         )
         .unwrap();
