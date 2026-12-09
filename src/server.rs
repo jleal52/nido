@@ -3104,6 +3104,25 @@ async fn resume_other_account(
     }
 }
 
+/// Lo que se le dice al usuario cuando Claude pregunta de qué cuenta es la conversación y nido
+/// no reconoce sus opciones (ver `prompt::OtherAccount::Unknown`).
+fn unknown_account_said(name: &str) -> String {
+    format!(
+        "{name}: Claude pregunta de qué cuenta es la conversación y nido no ha reconocido las \
+         opciones; contéstala tú en la terminal"
+    )
+}
+
+/// Avisa al usuario (un aviso normal, como los de las sesiones) de que en `id` Claude pregunta
+/// de qué cuenta es la conversación y nido no sabe contestarla.
+async fn tell_unknown_account(st: Arc<AppState>, id: String, name: String) {
+    let said = unknown_account_said(&name);
+    eprintln!("nido: {said}");
+    if let Some(text) = alert_text(&said) {
+        let _ = st.session_alert(&id, &text, Urgency::Normal).await;
+    }
+}
+
 /// La parada por otra cuenta de la sesión `id` según su transcripción (su hora, si lo último es
 /// ese aviso), cuándo arrancó su guardián (ms) y la transcripción. `None` si no se encuentra.
 async fn other_account_stop_of(
@@ -3148,6 +3167,9 @@ fn spawn_background(state: Arc<AppState>) {
         // Lo hecho con las paradas por otra cuenta de cada sesión; y desde cuándo valen.
         let resumes: Resumes = Default::default();
         let started = now_ms();
+        // Las que preguntan de qué cuenta es la conversación sin que se reconozcan sus opciones:
+        // cuántas vueltas seguidas (al pasar de una, se avisa al usuario, una vez por pregunta).
+        let mut unknown: std::collections::HashMap<String, u32> = Default::default();
         // Las que tenían el aviso del límite en pantalla la vez anterior (`None` la primera: lo
         // que ya estaba al arrancar nido no es nuevo).
         let mut limited: Option<std::collections::HashSet<String>> = None;
@@ -3184,7 +3206,21 @@ fn spawn_background(state: Arc<AppState>) {
                 unread.remove(&s.id);
                 // Tras un cambio de cuenta, Claude pregunta de quién es la conversación y deja la
                 // sesión parada: se sigue con la activa (con o sin cambio automático).
-                let asking = prompt::other_account(&text).is_some();
+                let account = prompt::other_account(&text);
+                let asking = account.is_some();
+                if account == Some(prompt::OtherAccount::Unknown) {
+                    let n = unknown.entry(s.id.clone()).or_default();
+                    *n += 1;
+                    if *n == 2 {
+                        tokio::spawn(tell_unknown_account(
+                            state.clone(),
+                            s.id.clone(),
+                            s.name.clone(),
+                        ));
+                    }
+                } else {
+                    unknown.remove(&s.id);
+                }
                 if asking {
                     tokio::spawn(accept_other_account(
                         state.clone(),
@@ -3242,6 +3278,11 @@ fn spawn_background(state: Arc<AppState>) {
                     .lock()
                     .expect("retomadas")
                     .retain(|id, _| ids.contains(id.as_str()));
+                account_failed
+                    .lock()
+                    .expect("otra cuenta")
+                    .retain(|id| ids.contains(id.as_str()));
+                unknown.retain(|id, _| ids.contains(id.as_str()));
             }
             // Las que no se han podido mirar esta vez siguen como estaban (si no, al volver a
             // verlas parecería un aviso nuevo).
@@ -6307,6 +6348,14 @@ mod tests {
             other_account_resume_due(Some(at), since, &old, now),
             Some(at)
         );
+    }
+
+    /// El aviso de una pregunta de la cuenta que nido no sabe contestar cabe entero en un aviso.
+    #[test]
+    fn the_unknown_account_question_is_told_whole() {
+        let said = unknown_account_said("utebo-web");
+        assert!(said.starts_with("utebo-web: Claude pregunta de qué cuenta"));
+        assert_eq!(alert_text(&said).as_deref(), Some(said.as_str()));
     }
 
     /// Lo que corre en `apply_group` entre la primera mirada a `board_kids` y la baja en

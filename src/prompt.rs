@@ -2472,6 +2472,16 @@ pub fn other_account(screen: &str) -> Option<OtherAccount> {
         // Hasta su ayuda («Enter to confirm · Esc to exit»): sin ella no es la pregunta.
         let hint = below.iter().position(|l| l.contains("Esc to exit"))?;
         let rows = &below[..hint];
+        let cursor: Vec<String> = rows
+            .iter()
+            .map(|l| account_option(l))
+            .filter(|(selected, _)| *selected)
+            .map(|(_, t)| squash(t))
+            .collect();
+        // El cursor, fuera de sus filas (debajo de la pregunta citada, en otro menú): no es ella.
+        let [at] = cursor.as_slice() else {
+            return None;
+        };
         // Todas sus opciones, en orden, aunque alguna venga partida en varias filas.
         let joined = squash(&rows.concat());
         let mut from = 0;
@@ -2481,15 +2491,6 @@ pub fn other_account(screen: &str) -> Option<OtherAccount> {
                 None => return Some(OtherAccount::Unknown),
             }
         }
-        let cursor: Vec<String> = rows
-            .iter()
-            .map(|l| account_option(l))
-            .filter(|(selected, _)| *selected)
-            .map(|(_, t)| squash(t))
-            .collect();
-        let [at] = cursor.as_slice() else {
-            return Some(OtherAccount::Unknown);
-        };
         // La fila del cursor es el principio de su opción (o, si la opción no cabe, su trozo).
         let at = OTHER_ACCOUNT_OPTIONS.iter().position(|o| {
             let o = squash(o);
@@ -2700,8 +2701,21 @@ async fn say_continue<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
     scr.keys(format!("\x1b[200~{CONTINUE}\x1b[201~").as_bytes())
         .await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    scr.keys(b"\r").await
+    // Enter solo si en la caja está exactamente lo pegado (si no, iría otra cosa).
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        tokio::time::sleep(STEP).await;
+        let t = scr.read().await?;
+        if input_box(&t).as_deref() == Some(CONTINUE) {
+            no_menu_over_box(&t)?;
+            return scr.keys(b"\r").await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "tras pegar «{CONTINUE}», la caja de Claude no lo dice: no se pulsa Enter"
+            ));
+        }
+    }
 }
 
 /// Tras cambiar de cuenta: si la sesión se quedó parada por el límite (`stopped`, según su
@@ -5750,6 +5764,14 @@ Compound command contains cd with write operation - manual approval required to 
             other_account(&curly),
             Some(OtherAccount::Choose { at: 2, to: 3 })
         );
+        // Citada sin cursor en sus filas y, debajo, un permiso de verdad (con el único cursor):
+        // no es ella, y el permiso se ve.
+        let permit = account_screen(false, 9, 80)
+            + "\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel";
+        assert_eq!(other_account(&permit), None);
+        assert!(parse(&permit).is_some());
+        let odd_permit = permit.replace("Change login", "Log out");
+        assert_eq!(other_account(&odd_permit), None);
         // Citada encima de otro menú (que tapa la caja): tampoco.
         let over = account_screen(false, 3, 80)
             + "\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel";
@@ -5990,6 +6012,25 @@ Compound command contains cd with write operation - manual approval required to 
             );
             assert!(keys(&c).is_empty());
         }
+    }
+
+    /// Tras pegar «continúa», Enter solo si la caja lo dice tal cual.
+    #[tokio::test(start_paused = true)]
+    async fn say_continue_presses_enter_only_with_it_in_the_box() {
+        let rule = "─".repeat(80);
+        let screen = format!("● Hecho.\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on\n");
+        let c = claude(|c| c.raw = Some(screen.clone()));
+        let mut scr = fake::screen_of(&c);
+        assert_eq!(say_continue(&mut scr).await, Ok(()));
+        scr.read().await.unwrap();
+        assert_eq!(keys(&c).last(), Some(&b"\r".to_vec()));
+        // La caja no enseña lo pegado (aquí, una fila que el falso no rellena): ni Enter.
+        let deaf = screen.replace("❯ \n", "❯\u{a0}\n");
+        let c = claude(|c| c.raw = Some(deaf));
+        let mut scr = fake::screen_of(&c);
+        assert!(say_continue(&mut scr).await.is_err());
+        scr.read().await.unwrap();
+        assert!(!keys(&c).contains(&b"\r".to_vec()), "{:?}", keys(&c));
     }
 
     /// Lo que hay en la caja tras seguir solo se manda si es exactamente lo que escribió nido:
@@ -6823,6 +6864,8 @@ pub(crate) mod fake {
         pub keys: Vec<Vec<u8>>,
         /// La pantalla fija (`raw`) que queda tras pulsar Esc.
         pub raw_after_esc: Option<String>,
+        /// Lo pegado con una pantalla fija: se ve en su caja (la fila `❯ ` vacía) hasta Enter.
+        raw_typed: String,
         /// Pregunta de qué cuenta es la conversación: (la confirmación, dónde está el cursor).
         pub account_ask: Option<(bool, usize)>,
         /// Al mandar lo escrito, en vez de mandarlo, pregunta de qué cuenta es la conversación
@@ -6938,6 +6981,7 @@ pub(crate) mod fake {
                 shift_tab_in_menu: false,
                 models_as_labels: false,
                 raw_after_esc: None,
+                raw_typed: String::new(),
                 account_ask: None,
                 ask_account_on_send: false,
                 account_picked: Vec::new(),
@@ -7050,7 +7094,10 @@ pub(crate) mod fake {
 
         pub fn screen(&self) -> String {
             if let Some(raw) = &self.raw {
-                return raw.clone();
+                if self.raw_typed.is_empty() {
+                    return raw.clone();
+                }
+                return raw.replacen("\n❯ \n", &format!("\n❯ {}\n", self.raw_typed), 1);
             }
             let mut out: Vec<String> = self.log.clone();
             if self.ticker {
@@ -7191,6 +7238,9 @@ pub(crate) mod fake {
                 }
                 return;
             }
+            if k == b"\r" && self.raw.is_some() {
+                self.raw_typed.clear();
+            }
             if k == b"\x1b"
                 && let Some(next) = self.raw_after_esc.take()
             {
@@ -7216,6 +7266,8 @@ pub(crate) mod fake {
                 };
                 if self.menu.is_none() && !self.permission && self.raw.is_none() {
                     self.input.push_str(&String::from_utf8_lossy(text));
+                } else if self.raw.is_some() {
+                    self.raw_typed.push_str(&String::from_utf8_lossy(text));
                 }
                 if !rest.is_empty() {
                     self.after_paste.push(rest.to_vec());
