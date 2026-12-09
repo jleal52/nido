@@ -245,6 +245,9 @@ pub struct Caller {
     pub name: String,
     /// Es de este equipo.
     pub local: bool,
+    /// Es privilegiada (`Session::privileged`): la de aquí, según el registro; la de otro equipo,
+    /// según lo que diga su equipo al reenviar (`CallerArg::privileged`).
+    pub privileged: bool,
 }
 
 /// `params.caller` de una petición de otro equipo. Lo que no conoce se deja: una versión más
@@ -254,6 +257,10 @@ struct CallerArg {
     id: String,
     #[serde(default)]
     name: String,
+    /// La dice su equipo, que la sabe por su registro (ver `Caller::forwarded`). Un nido de antes
+    /// no la manda: no lo es.
+    #[serde(default)]
+    privileged: bool,
 }
 
 /// Un nombre que llega de otro equipo: sin caracteres de control, sin espacios a los lados y de
@@ -272,7 +279,24 @@ impl Caller {
             id: id.to_owned(),
             name: name.to_owned(),
             local: true,
+            privileged: false,
         }
+    }
+
+    /// La sesión de este equipo `s` (la de `X-Nido-Session`), privilegiada si lo dice su registro.
+    pub fn session(me: &Machine, s: &Session) -> Self {
+        Self {
+            privileged: s.privileged,
+            ..Self::local(me, &s.id, &s.name)
+        }
+    }
+
+    /// Cómo va en `params.caller` lo que se reenvía a otro equipo de parte de ella (ver
+    /// `CallerArg`). Allí se le cree que es privilegiada, como se le cree quién es: el equipo es
+    /// del grupo (lo prueba su clave) y la marca sale de su registro, nunca de los argumentos de
+    /// la herramienta.
+    pub fn forwarded(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "privileged": self.privileged })
     }
 
     /// Una sesión de otro equipo del grupo. El equipo sale de su clave Noise, ya comprobada
@@ -310,6 +334,7 @@ impl Caller {
             name: if name.is_empty() { id.clone() } else { name },
             id,
             local: false,
+            privileged: c.privileged,
         })
     }
 
@@ -340,6 +365,55 @@ impl Caller {
             opened_by.is_some_and(|o| o.trim() == self.address())
         }
     }
+}
+
+/// Lo que hace una sesión sobre otra con las herramientas que lo permiten a una privilegiada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Answer,
+    Screen,
+    Type,
+    Keys,
+}
+
+impl Act {
+    pub fn tool(self) -> &'static str {
+        match self {
+            Act::Answer => "answer",
+            Act::Screen => "screen",
+            Act::Type => "type",
+            Act::Keys => "keys",
+        }
+    }
+}
+
+/// ¿Puede `caller` hacer `act` sobre la sesión de aquí `target`? `answer`, en las que abrió con
+/// `open`; una privilegiada, además, `answer`, `screen`, `type` y `keys` en cualquiera, salvo
+/// ella misma y las privilegiadas. Lo de otro equipo lo comprueba este con su registro: que
+/// `target` sea privilegiada no se toma de nadie.
+pub fn may_act(me: &Machine, caller: &Caller, target: &Session, act: Act) -> Result<(), Fail> {
+    if act == Act::Answer && caller.owns(me, target.opened_by.as_deref()) {
+        return Ok(());
+    }
+    if !caller.privileged {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            match act {
+                Act::Answer => "solo puedes contestar las sesiones que abriste".to_owned(),
+                _ => format!("solo una sesión privilegiada puede usar «{}»", act.tool()),
+            },
+        ));
+    }
+    if caller.local && caller.id == target.id {
+        return Err(bad_request("no puedes hacerlo sobre ti misma".into()));
+    }
+    if target.privileged {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "una sesión privilegiada no puede actuar sobre otra privilegiada",
+        ));
+    }
+    Ok(())
 }
 
 /// ¿La abrió la sesión `caller` de este equipo? `opened_by` se lee como dirección: se apuntó con
@@ -1191,7 +1265,7 @@ pub async fn api_mcp(
         "leave" => crate::board_tools::tool_leave(&st, &session, args).await,
         "board_delete" => crate::board_tools::tool_board_delete(&st, &session, args).await,
         _ => {
-            let caller = Caller::local(&me, &session.id, &session.name);
+            let caller = Caller::session(&me, &session);
             run_tool(&st, &me, &caller, &tool, args).await
         }
     };
@@ -1427,7 +1501,7 @@ async fn forward(
     method: &str,
     mut params: Value,
 ) -> Reply {
-    params["caller"] = json!({ "id": caller.id, "name": caller.name });
+    params["caller"] = caller.forwarded();
     let v = st
         .peer_member(machine, method, params)
         .await
@@ -1793,7 +1867,7 @@ async fn tool_sessions(st: &AppState, me: &Machine, caller: &Caller, args: Value
         // A otro equipo va en un solo mensaje Noise: con tope, y diciendo si se recortó.
         return Ok(fit_sessions(local_sessions(st, me, caller).await, MAX_READ));
     }
-    let who = json!({ "caller": { "id": caller.id, "name": caller.name } });
+    let who = json!({ "caller": caller.forwarded() });
     let (local, remote) = tokio::join!(
         local_sessions(st, me, caller),
         ask_others(st, me, "sessions", who)
@@ -2419,12 +2493,7 @@ async fn tool_answer(st: &AppState, me: &Machine, caller: &Caller, args: Value) 
         }
     };
     let s = session_here(st, id).await?;
-    if !caller.owns(me, s.opened_by.as_deref()) {
-        return Err(fail(
-            StatusCode::FORBIDDEN,
-            "solo puedes contestar las sesiones que abriste",
-        ));
-    }
+    may_act(me, caller, &s, Act::Answer)?;
     if a.option.is_none() && a.text.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "falta la opción o el texto"));
     }
@@ -3388,7 +3457,7 @@ mod tests {
             *asked.lock().unwrap(),
             [(
                 "plan_get".to_owned(),
-                json!({"session": "abcd1234", "caller": {"id": s.id, "name": "api"}})
+                json!({"session": "abcd1234", "caller": {"id": s.id, "name": "api", "privileged": false}})
             )]
         );
         let plan = json!({"plan": {"phases": [], "updated": 1}, "progress": "0/0"});
@@ -3456,6 +3525,115 @@ mod tests {
         // otro equipo por su dirección.
         assert_eq!(here.reader(), "padre1");
         assert_eq!(there.reader(), "mac-id/padre1");
+    }
+
+    #[test]
+    fn who_is_privileged_comes_from_the_registry_or_from_the_callers_machine() {
+        let m = me(Some("k123"));
+        // La de aquí: de su sesión en el registro.
+        let mut s = target("dir1", None, false);
+        assert!(!Caller::session(&m, &s).privileged);
+        s.privileged = true;
+        let here = Caller::session(&m, &s);
+        assert!(here.privileged && here.local);
+        assert_eq!(here.address(), format!("k123/{}", s.id));
+        // La de otro equipo: lo que diga su equipo; un nido de antes no lo dice (no lo es).
+        assert!(!remote("padre1").privileged);
+        let there = Caller::remote(
+            &m,
+            &mac(),
+            Some(json!({"id": "padre1", "name": "padre", "privileged": true})),
+        )
+        .unwrap();
+        assert!(there.privileged);
+        // Y lo que se manda al reenviar dice lo que es la de aquí.
+        assert_eq!(
+            here.forwarded(),
+            json!({"id": s.id, "name": "dir1", "privileged": true})
+        );
+    }
+
+    /// Una sesión de Claude de aquí, abierta por `opened_by`.
+    fn target(name: &str, opened_by: Option<&str>, privileged: bool) -> Session {
+        Session {
+            id: new_id(),
+            name: name.into(),
+            cwd: "/tmp".into(),
+            argv: vec!["claude".into()],
+            env: vec![],
+            autostart: false,
+            created: 0,
+            claude: None,
+            folder: None,
+            finished: 0,
+            stopped: 0,
+            seen: 0,
+            opened_by: opened_by.map(str::to_owned),
+            alerts: vec![],
+            privileged,
+        }
+    }
+
+    #[test]
+    fn what_each_session_may_do_to_another() {
+        let m = me(Some("k123"));
+        let director = Caller::session(&m, &target("directora", None, true));
+        let mother = Caller::local(&m, "padre1", "padre");
+        let child = target("hija", Some("k123/padre1"), false);
+        let other = target("otra", None, false);
+        let peer = target("par", None, true);
+        let code = |r: Result<(), Fail>| r.map_err(|f| (f.0, f.1)).err().map(|e| e.0);
+        // `answer`: la madre, las que abrió; la privilegiada, cualquiera que no lo sea.
+        assert!(may_act(&m, &mother, &child, Act::Answer).is_ok());
+        let e = may_act(&m, &mother, &other, Act::Answer).unwrap_err();
+        assert_eq!(
+            (e.0, e.1.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                "solo puedes contestar las sesiones que abriste"
+            )
+        );
+        assert!(may_act(&m, &director, &child, Act::Answer).is_ok());
+        assert!(may_act(&m, &director, &other, Act::Answer).is_ok());
+        // `screen`, `type` y `keys`: solo la privilegiada.
+        for act in [Act::Screen, Act::Type, Act::Keys] {
+            assert!(may_act(&m, &director, &other, act).is_ok());
+            let e = may_act(&m, &mother, &child, act).unwrap_err();
+            assert_eq!(e.0, StatusCode::FORBIDDEN);
+            assert_eq!(
+                e.1,
+                format!("solo una sesión privilegiada puede usar «{}»", act.tool())
+            );
+        }
+        // Ni contra otra privilegiada ni contra sí misma.
+        for act in [Act::Answer, Act::Screen, Act::Type, Act::Keys] {
+            let e = may_act(&m, &director, &peer, act).unwrap_err();
+            assert_eq!(
+                (e.0, e.1.as_str()),
+                (
+                    StatusCode::FORBIDDEN,
+                    "una sesión privilegiada no puede actuar sobre otra privilegiada"
+                )
+            );
+            let mut me_too = target("directora", None, false);
+            me_too.id = director.id.clone();
+            assert_eq!(
+                code(may_act(&m, &director, &me_too, act)),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        // La de otro equipo con el mismo id no es ella.
+        let remote_director = Caller::remote(
+            &m,
+            &mac(),
+            Some(json!({"id": other.id, "name": "x", "privileged": true})),
+        )
+        .unwrap();
+        assert!(may_act(&m, &remote_director, &other, Act::Keys).is_ok());
+        assert_eq!(
+            code(may_act(&m, &remote_director, &peer, Act::Keys)),
+            Some(StatusCode::FORBIDDEN)
+        );
     }
 
     #[test]
