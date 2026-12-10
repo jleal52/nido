@@ -91,6 +91,8 @@ La extensión contesta con un `tool_result` normal cuyo **único texto es un JSO
   - `kind` null.
   - `origin` que no sea `https://…` o `http://…` (p. ej. `null`, `file:`, `chrome-extension:`).
   - `url` que no sea de `origin` (no empieza por `origin` seguido de `/`, `?`, `#` o nada).
+  - `top_origin` que no sea `https://…` o `http://…` (si no viene, vale `origin`; si no viene
+    `top_url`, vale `url`).
   - JSON que no se entiende.
 - Para enseñarlo, nido recorta: `url`/`top_url` a 2048 caracteres, `title` y `label` a 200.
 
@@ -105,11 +107,18 @@ La extensión contesta con un `tool_result` normal cuyo **único texto es un JSO
 
   ```
   {"name": "github", "value": "…", "at": 1765400000000,
-   "approvals": [{"origin": "https://login.example.com", "kind": "password", "at": 1765400000000}]}
+   "approvals": [{"browser": "k3j9x2qa", "origin": "https://login.example.com",
+                  "kind": "password", "at": 1765400000000}]}
   ```
 
-- Una aprobación es un par (origen del documento del campo, tipo de campo).
-- No caduca: sale con `nido browser secrets rm` o `forget`.
+- Una aprobación es **(navegador, origen, tipo)**: el id de nido del navegador, el origen del
+  documento del campo y el tipo de campo.
+  - Un navegador nuevo, o el mismo reemparejado (con otro id), siempre pregunta.
+  - Si no fuera por navegador, una sesión (que tiene el token principal y puede hacer
+    `nido browser pair`) podría emparejar una extensión falsa con su propia clave, decir un
+    origen ya aprobado y recibir el valor sellado para ella, sin que nadie preguntara.
+- No caduca: sale con `nido browser secrets rm` o `forget`. Las de un navegador quitado
+  (`nido browser rm`) quedan sin efecto: su id no vuelve.
 
 ### Cuándo se pregunta
 
@@ -117,8 +126,8 @@ Con el `secret_target` ya comprobado:
 
 | Situación | Qué pasa |
 |---|---|
-| El secreto existe y el par (origin, kind) está aprobado | Sin preguntar: se sella y se escribe. |
-| El secreto existe y el par no está aprobado | Se pide **solo la aprobación**. |
+| El secreto existe y (navegador, origin, kind) está aprobado | Sin preguntar: se sella y se escribe. |
+| El secreto existe y eso no está aprobado | Se pide **solo la aprobación**. |
 | El secreto no existe | Se pide **el valor y la aprobación**. |
 | El usuario rechaza | Error: `the user did not approve «github» for https://login.example.com`. |
 | Nadie contesta en 15 min | Error: `nobody answered in 15 minutes`. |
@@ -144,7 +153,8 @@ nuevo, aparte de `secret`:
   "top_url": "https://www.example.com/",   // solo si top_origin ≠ origin
   "title": "Iniciar sesión",
   "field": {"kind": "password", "label": "Contraseña"},
-  "browser": {"id": "k3j9x2qa", "name": "Chrome del portátil", "machine": "mac"},
+  "browser": {"id": "k3j9x2qa", "name": "Chrome del portátil", "machine": "mac",
+              "paired_at": 1765300000000},   // cuándo se emparejó (ms)
   "session": {"id": "aaaa1111", "name": "deploy", "machine": "wsl"},
   "since": 1765400000000,
   "until": 1765400900000             // since + 15 min
@@ -167,12 +177,15 @@ Y un aviso al móvil, como el de `secret`:
 > Origen: https://login.example.com
 > Dentro de: https://www.example.com/ *(solo si `top_url` viene)*
 > Página: «Iniciar sesión»
-> Navegador: Chrome del portátil (mac)
+> Navegador: Chrome del portátil (mac), emparejado hace 3 días
+>
+> *(destacado, si `paired_at` es de hace menos de 24 h)* **Este navegador se emparejó hace
+> 5 minutos. Si no lo emparejaste tú, rechaza.**
 >
 > *(solo si `new`)* Este secreto aún no existe: escribe su valor. [campo de contraseña]
 >
 > Si apruebas, nido lo escribirá en los campos de **contraseña** de **https://login.example.com**
-> sin volver a preguntar. Claude no verá el valor.
+> **en este navegador** sin volver a preguntar. Claude no verá el valor.
 >
 > [Rechazar] [Aprobar]
 
@@ -204,9 +217,20 @@ POST /api/v1/sessions/{id}/browser-secret
 `nido browser secrets` (por la API local, `GET/DELETE /api/v1/browser-secrets…`). Nunca enseña
 valores:
 
-- `ls`: nombre y sus aprobaciones (origen y tipo).
-- `rm <nombre>`: borra el secreto y sus aprobaciones.
-- `forget <nombre> <origen>`: quita las aprobaciones de ese origen (todos los tipos).
+- `ls`: nombre y sus aprobaciones (navegador, origen y tipo).
+- `rm <nombre>`: borra el secreto y todas sus aprobaciones.
+- `forget <nombre> <origen>`: quita las aprobaciones de ese origen, en todos los navegadores y
+  de todos los tipos.
+
+### Aviso al emparejar un navegador
+
+Cada vez que se empareja un navegador (`nido browser pair` termina bien), nido manda un aviso
+al teléfono del usuario (normal, no urgente):
+
+- Título: `Navegador emparejado`.
+- Texto: `<nombre> en <equipo>`.
+
+Así, una extensión falsa que empareje una sesión no pasa desapercibida.
 
 ## 4. El sellado
 
@@ -326,8 +350,11 @@ La sesión está en A y el navegador en B:
 3. A pide a B la clave de la conexión del navegador con un método `MODE_PEER` nuevo:
 
    ```
-   browser_secret_key {browser_id} → {alg, pub, kid}
+   browser_secret_key {browser_id} → {alg, pub, kid, paired_at}
    ```
+
+   `paired_at` (ms) es cuándo se emparejó ese navegador en B: va a `browser.paired_at` de la
+   vista.
 
    Contesta 409 si el navegador no está conectado o no tiene clave.
 4. A sella con esa clave y el `id` que elige, y manda `fill_secret` por `browser_call` con
