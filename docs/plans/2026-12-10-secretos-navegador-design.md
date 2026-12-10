@@ -101,8 +101,9 @@ La extensión contesta con un `tool_result` normal cuyo **único texto es un JSO
 
 ### Almacén
 
-- En `<state>/secrets/navegador/`, dentro de la carpeta protegida de secretos (0700; ningún
-  Claude que lance nido la puede leer ni tocar). Ni `secret` ni `nido secrets` la ven: sus nombres
+- En `<state>/secrets/navegador/`, dentro de la carpeta protegida de secretos (0700; las
+  reglas de permisos que pone nido impiden que Claude la lea o la toque con sus herramientas,
+  pero no a un programa que lance a propósito: ver «Modelo de amenazas»). Ni `secret` ni `nido secrets` la ven: sus nombres
   van a `equipo/` y `sesiones/`.
 - Un fichero por secreto, `<nombre>.json` (0600, escrito entero o nada):
 
@@ -179,8 +180,9 @@ nuevo, aparte de `secret`:
 }
 ```
 
-- `first`: `true` si ningún secreto tiene una aprobación para ese id de navegador (nunca ha
-  recibido un secreto aprobado, o se le quitaron todas con `rm`/`forget`).
+- `first`: `true` si ningún secreto tiene una aprobación para ese navegador (mismo id, mismo
+  equipo y misma identidad): nunca ha recibido un secreto aprobado, o se le quitaron todas con
+  `rm`/`forget`.
 - Que el origen sea `http://` no va en ningún campo: la web y la app lo ven en `origin` (y en
   `top_url`).
 
@@ -498,5 +500,9 @@ conocidos:
   - clave cambiada (`secret_key_stale`) con un reintento;
   - llamada entre equipos;
   - la sesión no puede llamar a `secret_target` ni mandar `sealed`;
-  - otra identidad u otro `top_origin` vuelven a preguntar; `first`;
-  - avisos al emparejar un dispositivo y al entrar un equipo.
+  - otro `top_origin` vuelve a preguntar; `first`; un dispositivo demasiado nuevo; 409;
+  - errores de la extensión: solo pasa un código conocido;
+  - entre equipos, la aprobación queda ligada al equipo y a la identidad que da el otro.
+- Otro equipo u otra identidad vuelven a preguntar: en la prueba del almacén.
+- Los avisos al emparejar un teléfono y al entrar un equipo: en las pruebas de `e2e.rs` (que se
+  llama al aviso).

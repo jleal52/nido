@@ -596,11 +596,14 @@ impl Store {
         out
     }
 
-    /// `true` si algún secreto tiene una aprobación para el navegador `browser`.
-    pub fn has_approved(&self, browser: &str) -> bool {
-        self.list()
-            .iter()
-            .any(|s| s.approvals.iter().any(|a| a.browser == browser))
+    /// `true` si algún secreto tiene una aprobación para ese navegador: el mismo id, en el mismo
+    /// equipo y con la misma identidad (con otra, es otro navegador aunque diga el mismo id).
+    pub fn has_approved(&self, at: &Spot) -> bool {
+        self.list().iter().any(|s| {
+            s.approvals.iter().any(|a| {
+                a.browser == at.browser && a.machine == at.machine && a.identity == at.identity
+            })
+        })
     }
 
     /// Borra el secreto y todas sus aprobaciones.
@@ -1008,7 +1011,7 @@ pub async fn fill(
         let (st, name, spot) = (st.clone(), args.name.clone(), spot.clone());
         tokio::task::spawn_blocking(move || {
             let standing = st.browser_secrets.standing(&name, &spot)?;
-            io::Result::Ok((standing, !st.browser_secrets.has_approved(&spot.browser)))
+            io::Result::Ok((standing, !st.browser_secrets.has_approved(&spot)))
         })
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1541,9 +1544,10 @@ mod tests {
         };
         let pw = at("b1", o, Kind::Password);
         assert_eq!(s.standing("gh", &pw).unwrap(), Standing::Missing);
-        assert!(!s.has_approved("b1"));
+        assert!(!s.has_approved(&pw));
         s.create("gh", "s3cr3t", &pw, 1).unwrap();
-        assert!(s.has_approved("b1") && !s.has_approved("b2"));
+        assert!(s.has_approved(&pw) && s.has_approved(&at("b1", "https://x", Kind::Otp)));
+        assert!(!s.has_approved(&at("b2", o, Kind::Password)));
         assert_eq!(s.standing("gh", &pw).unwrap(), Standing::Approved);
         let user = at("b1", o, Kind::Username);
         assert_eq!(s.standing("gh", &user).unwrap(), Standing::NotApproved);
@@ -1573,6 +1577,9 @@ mod tests {
             assert_eq!(s.standing("gh", c).unwrap(), Standing::NotApproved, "{c:?}");
             assert!(s.value_for("gh", c).unwrap().is_none());
         }
+        // Con otro equipo u otra identidad, para `first` es otro navegador.
+        assert!(!s.has_approved(&changed[0]) && !s.has_approved(&changed[1]));
+        assert!(s.has_approved(&changed[2]) && s.has_approved(&changed[3]));
         assert!(s.value_for("gh", &other).unwrap().is_none());
         assert!(s.value_for("gh", &user).unwrap().is_none());
         assert_eq!(s.value_for("gh", &pw).unwrap().unwrap().as_str(), "s3cr3t");
