@@ -54,6 +54,7 @@ async fn nido_with(root: &Path, token: Option<&str>) -> (Arc<AppState>, SocketAd
     p.server = Some(addr);
     let st = AppState::new(p, Launcher::Detached, token.map(str::to_owned), true).unwrap();
     st.tunnel_addr.set(addr).unwrap();
+    server::serve_browsers(st.clone()).await.unwrap();
     {
         let st = st.clone();
         tokio::spawn(async move {
@@ -121,6 +122,12 @@ async fn session(st: &AppState, name: &str) -> String {
         browser: None,
     };
     st.registry.lock().await.add(s).unwrap().id
+}
+
+/// Lo que contesta a un navegador fuera de su WebSocket: 401 o 403 (`guard`, según el token) o
+/// 404 (su escucha no tiene más rutas). Nunca lo que hay detrás.
+fn refused(code: u16) -> bool {
+    matches!(code, 401 | 403 | 404)
 }
 
 fn param<'a>(uri: &'a str, k: &str) -> &'a str {
@@ -577,35 +584,36 @@ async fn a_browser_pairs_connects_and_is_driven_on_its_machine() {
     assert_eq!(ext.welcome["type"], "welcome");
     assert!(ext.welcome["machine"].is_string() && ext.welcome["group"].is_array());
 
-    // El alcance: con su token solo `/api/v1/browser`, por el túnel y directamente.
+    // El alcance: por su túnel solo llega a `/api/v1/browser` (lo demás no existe en su
+    // escucha), y con su token tampoco directamente.
     for path in [
         "/api/v1/sessions",
         "/api/v1/phones",
         "/api/v1/board/keys",
         "/api/v1/browsers",
     ] {
-        assert_eq!(tunnel.http("GET", path, Some(&token)).await, 403, "{path}");
-        assert_eq!(tunnel.http("GET", path, None).await, 403, "{path}");
-        assert_eq!(tunnel.http("GET", path, Some(TOKEN)).await, 403, "{path}");
+        assert!(
+            refused(tunnel.http("GET", path, Some(&token)).await),
+            "{path}"
+        );
+        assert!(refused(tunnel.http("GET", path, None).await), "{path}");
+        assert!(
+            refused(tunnel.http("GET", path, Some(TOKEN)).await),
+            "{path}"
+        );
         let (code, _) = request(addr, &token, "GET", path, None, None).await;
         assert_eq!(code, 403, "{path}");
     }
-    assert_eq!(
-        tunnel
-            .http("POST", "/api/v1/browsers/pair", Some(&token))
-            .await,
-        403
-    );
-    assert_eq!(
-        tunnel.http("POST", "/api/v1/mcp/send", Some(&token)).await,
-        403
-    );
-    assert_eq!(
-        tunnel
-            .http("DELETE", "/api/v1/phones/me", Some(&token))
-            .await,
-        403
-    );
+    for (method, path) in [
+        ("POST", "/api/v1/browsers/pair"),
+        ("POST", "/api/v1/mcp/send"),
+        ("DELETE", "/api/v1/phones/me"),
+    ] {
+        assert!(
+            refused(tunnel.http(method, path, Some(&token)).await),
+            "{path}"
+        );
+    }
     // Y su WebSocket no admite otro token (ni el de la consola).
     assert!(tunnel.browser_ws(TOKEN).await.is_err());
     assert!(tunnel.browser_ws("ffff").await.is_err());
@@ -1133,15 +1141,41 @@ async fn the_browser_scope_does_not_depend_on_the_token() {
         ("POST", "/api/v1/browsers/call"),
     ] {
         for t in [None, Some(token.as_str()), Some(TOKEN)] {
-            assert_eq!(
-                tunnel.http(method, path, t).await,
-                403,
+            assert!(
+                refused(tunnel.http(method, path, t).await),
                 "{method} {path} {t:?}"
             );
         }
     }
     // Su WebSocket, solo con su token.
     assert!(tunnel.browser_ws(TOKEN).await.is_err());
+    // Peticiones encadenadas en la misma conexión, y el túnel cortado justo después: ninguna
+    // llega a la API (crearía un código de emparejar).
+    let mut s = tunnel.flow().await;
+    let mut req = String::new();
+    for path in [
+        "/api/v1/browser",
+        "/api/v1/browsers/pair",
+        "/api/v1/browsers/pair",
+    ] {
+        req.push_str(&format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+        ));
+    }
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut raw))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw[..n]).into_owned();
+    assert!(!text.contains(" 200 "), "{text}");
+    drop(s);
+    let mut s2 = tunnel.flow().await;
+    s2.write_all(req.as_bytes()).await.unwrap();
+    drop(s2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!st.pairing().is_open());
     // Y la conexión de antes sigue viva.
     ext.send
         .send(Message::Text(r#"{"type":"ping"}"#.into()))

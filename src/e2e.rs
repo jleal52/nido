@@ -707,6 +707,11 @@ impl Pairing {
             .map(|s| s.expires)
     }
 
+    /// ¿Hay algún código de emparejar en vigor?
+    pub fn is_open(&self) -> bool {
+        !self.current().is_empty()
+    }
+
     /// Los secretos que valen ahora: el del QR y el reutilizable.
     fn current(&self) -> Vec<[u8; 32]> {
         let mut out: Vec<[u8; 32]> = self
@@ -777,6 +782,11 @@ pub trait Host: Send + Sync + 'static {
     fn phones(&self) -> &Mutex<Phones>;
     /// Dónde abrir los flujos (el servidor HTTP de nido en loopback).
     fn local_addr(&self) -> Option<SocketAddr>;
+    /// Dónde abrir los flujos de un navegador (`Scope::Browser`): una escucha aparte, en
+    /// loopback, que solo atiende `/api/v1/browser`. Sin ella, sus flujos se cierran.
+    fn browser_addr(&self) -> Option<SocketAddr> {
+        None
+    }
     /// Nombre del equipo, para que el teléfono lo enseñe.
     fn host_name(&self) -> String;
     /// El hub y el id de este nido en él, si está conectado (el teléfono lo apunta al conectar,
@@ -801,10 +811,6 @@ pub trait Host: Send + Sync + 'static {
     fn device_replaced(&self, _old_id: &str) {}
     /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
     fn browser_paired(&self, _phone: &Phone) {}
-    /// Un flujo del túnel de un navegador (`Scope::Browser`) se abre (`open`) o se cierra:
-    /// `addr` es su lado en la conexión con nido. Por ellos solo se llega a `/api/v1/browser`,
-    /// lleven el token que lleven (o ninguno).
-    fn scoped_flow(&self, _addr: SocketAddr, _open: bool) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -1391,8 +1397,9 @@ async fn tunnel<H: Host>(
     let mut flows: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut plain = vec![0u8; MAX_MSG];
     let mut cipher = vec![0u8; MAX_MSG];
-    // Los flujos de un navegador van marcados: el alcance no depende de lo que mande él.
-    let scoped = host
+    // Los flujos de un navegador van a su escucha aparte: por ellos no se llega a nada más,
+    // mande él lo que mande.
+    let browser = host
         .phones()
         .lock()
         .expect("teléfonos")
@@ -1411,14 +1418,14 @@ async fn tunnel<H: Host>(
                 let Some((kind, flow, data)) = parse_frame(&plain[..n]) else { break };
                 match kind {
                     FRAME_OPEN => {
-                        let Some(addr) = host.local_addr() else {
+                        let addr = if browser { host.browser_addr() } else { host.local_addr() };
+                        let Some(addr) = addr else {
                             let _ = out_tx.send(frame(FRAME_CLOSE, flow, &[])).await;
                             continue;
                         };
                         let (w_tx, w_rx) = mpsc::channel::<Vec<u8>>(32);
                         flows.insert(flow, w_tx);
-                        let scoped = scoped.then(|| host.clone());
-                        tokio::spawn(run_flow(addr, flow, w_rx, out_tx.clone(), scoped));
+                        tokio::spawn(run_flow(addr, flow, w_rx, out_tx.clone()));
                     }
                     FRAME_DATA => {
                         if let Some(w) = flows.get(&flow)
@@ -1447,28 +1454,15 @@ async fn tunnel<H: Host>(
 }
 
 /// Un flujo: conecta con nido y pasa los datos en los dos sentidos.
-async fn run_flow<H: Host>(
+async fn run_flow(
     addr: SocketAddr,
     flow: u32,
     mut from_phone: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Vec<u8>>,
-    scoped: Option<std::sync::Arc<H>>,
 ) {
     let Ok(stream) = tokio::net::TcpStream::connect(addr).await else {
         let _ = out.send(frame(FRAME_CLOSE, flow, &[])).await;
         return;
-    };
-    // Marcado antes de pasarle nada: nido no ve la petición hasta que llegan sus bytes.
-    let mark = match (&scoped, stream.local_addr()) {
-        (None, _) => None,
-        (Some(h), Ok(a)) => {
-            h.scoped_flow(a, true);
-            Some((h.clone(), a))
-        }
-        (Some(_), Err(_)) => {
-            let _ = out.send(frame(FRAME_CLOSE, flow, &[])).await;
-            return;
-        }
     };
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = stream.into_split();
@@ -1495,9 +1489,6 @@ async fn run_flow<H: Host>(
     // El teléfono cerró su lado: se cierra el nuestro y se espera a que nido termine.
     let _ = wr.shutdown().await;
     let _ = reader.await;
-    if let Some((h, a)) = mark {
-        h.scoped_flow(a, false);
-    }
 }
 
 #[cfg(test)]

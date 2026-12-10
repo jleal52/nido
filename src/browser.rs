@@ -167,9 +167,6 @@ pub struct Browsers {
     /// Los equipos (su clave) de los navegadores que usó cada sesión de aquí: a ellos se les
     /// dice `session_closed` al borrarla.
     used: std::sync::Mutex<HashMap<String, HashSet<String>>>,
-    /// Los flujos del túnel de los navegadores (su lado de la conexión con nido): por ellos
-    /// solo se llega a `/api/v1/browser` (`auth::guard`).
-    flows: std::sync::Mutex<HashSet<std::net::SocketAddr>>,
 }
 
 impl Browsers {
@@ -191,23 +188,7 @@ impl Browsers {
             puts: Default::default(),
             calls: Default::default(),
             used: Default::default(),
-            flows: Default::default(),
         }
-    }
-
-    /// Un flujo del túnel de un navegador se abre o se cierra.
-    pub fn mark_flow(&self, addr: std::net::SocketAddr, open: bool) {
-        let mut f = self.flows.lock().expect("flujos");
-        if open {
-            f.insert(addr);
-        } else {
-            f.remove(&addr);
-        }
-    }
-
-    /// ¿Esta conexión es un flujo del túnel de un navegador?
-    pub fn is_browser_flow(&self, addr: &std::net::SocketAddr) -> bool {
-        self.flows.lock().expect("flujos").contains(addr)
     }
 
     pub fn timings(&self) -> Timings {

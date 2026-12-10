@@ -75,26 +75,14 @@ fn unauthorized() -> Response {
 pub async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let h = req.headers();
     let path = req.uri().path();
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0);
-    // Un flujo del túnel de un navegador (`Scope::Browser`) solo llega a su WebSocket, mande el
-    // token que mande o ninguno (con `--no-auth`, o a lo que no pide token).
-    if peer.is_some_and(|p| st.browsers.is_browser_flow(&p))
-        && !browser_scope_allows(req.method(), path)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            tr("un navegador emparejado solo puede usar /api/v1/browser"),
-        )
-            .into_response();
-    }
     // El canal cifrado se identifica él mismo (Noise, con la clave del dispositivo).
     if path == "/api/v1/e2e" {
         return next.run(req).await;
     }
-    let local = peer.is_some_and(|p| p.ip().is_loopback());
+    let local = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|c| c.0.ip().is_loopback());
     if !local {
         return (
             StatusCode::FORBIDDEN,

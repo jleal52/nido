@@ -676,6 +676,11 @@ async fn serve(
     if let Ok(a) = tunnel.local_addr() {
         let _ = state.tunnel_addr.set(a);
     }
+    if let Err(e) = server::serve_browsers(state.clone()).await {
+        return fail(format!(
+            "no se pudo abrir la escucha de los navegadores: {e}"
+        ));
+    }
     let _ = state.direct.set(
         bind.iter()
             .filter(|a| !a.ip().is_loopback())

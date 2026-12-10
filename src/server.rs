@@ -71,6 +71,8 @@ pub struct AppState {
     pub phones: std::sync::Mutex<e2e::Phones>,
     /// La escucha interna en loopback a la que van los flujos del túnel.
     pub tunnel_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    /// La escucha interna de los flujos de los navegadores (`serve_browsers`).
+    pub browser_addr: std::sync::OnceLock<std::net::SocketAddr>,
     /// Direcciones por las que se llega a nido desde fuera (para el QR).
     pub direct: std::sync::OnceLock<Vec<String>>,
     /// El grupo de equipos y el aviso de que hay que sincronizarlo.
@@ -338,8 +340,8 @@ impl e2e::Host for AppState {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.tunnel_addr.get().copied()
     }
-    fn scoped_flow(&self, addr: std::net::SocketAddr, open: bool) {
-        self.browsers.mark_flow(addr, open);
+    fn browser_addr(&self) -> Option<std::net::SocketAddr> {
+        self.browser_addr.get().copied()
     }
     fn hub_info(&self) -> Option<(String, String)> {
         self.hub.pair_info()
@@ -853,6 +855,7 @@ impl AppState {
             pairing: e2e::Pairing::load(paths_config_pair),
             phones: std::sync::Mutex::new(phones),
             tunnel_addr: Default::default(),
+            browser_addr: Default::default(),
             direct: Default::default(),
             group,
             board_rotation_owed: Default::default(),
@@ -3701,8 +3704,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(api_remove_account),
         )
         .route("/api/v1/e2e", get(ws_e2e))
-        // La extensión de navegador (por el túnel del canal cifrado, con su token).
-        .route(crate::browser::WS_PATH, get(crate::browser::ws))
         .route("/api/v1/browsers", get(crate::browser::api_list))
         .route("/api/v1/browsers/pair", post(crate::browser::api_pair))
         .route("/api/v1/browsers/tools", get(crate::browser::api_tools))
@@ -3811,6 +3812,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Por fuera de todo (también de `guard`): el idioma de los mensajes, según la petición.
         .layer(middleware::from_fn(i18n::lang_layer))
         .with_state(state)
+}
+
+/// Lo único que atiende la escucha de los navegadores: su WebSocket.
+pub fn browser_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route(crate::browser::WS_PATH, get(crate::browser::ws))
+        .layer(middleware::from_fn_with_state(state.clone(), auth::guard))
+        .layer(middleware::from_fn(i18n::lang_layer))
+        .with_state(state)
+}
+
+/// La escucha interna (loopback, puerto efímero) a la que van los flujos del túnel de los
+/// navegadores: aparte de la de la API, para que por ellos no se llegue a nada más, ni con
+/// peticiones encadenadas en la misma conexión.
+pub async fn serve_browsers(state: Arc<AppState>) -> std::io::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    if state.browser_addr.set(addr).is_err() {
+        return Err(std::io::Error::other("ya había escucha de navegadores"));
+    }
+    let app = browser_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("nido: la escucha de los navegadores se cerró: {e}");
+        }
+    });
+    Ok(addr)
 }
 
 fn unknown_member(member: &str) -> (u16, String) {

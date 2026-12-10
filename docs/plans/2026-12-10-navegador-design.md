@@ -78,11 +78,12 @@ Exactamente como la web de nido:
   dispositivo. No hay comprobación de `Origin` ni lista de extensiones permitidas: no hace falta,
   porque nada entra sin pasar por el canal cifrado o sin el token.
 - **Alcance**: con el token de un dispositivo «browser» solo se llega a `GET /api/v1/browser`;
-  cualquier otra ruta de la API da 403. Y no depende del token: el túnel de un dispositivo
-  «browser» marca sus flujos (su lado de la conexión con nido) y `auth::guard` no deja pasar por
-  ellos nada más que `GET /api/v1/browser`, lleven el token que lleven o ninguno (con
-  `--no-auth`, o a lo que no pide token, como `/api/v1/e2e`). Fuera del túnel, el token de un
-  navegador tampoco abre nada más. Y `/api/v1/browser` solo admite el token de un dispositivo
+  cualquier otra ruta de la API da 403. Y no depende del token: los flujos del túnel de un
+  dispositivo «browser» no van a la escucha interna de la API sino a otra aparte (loopback,
+  puerto efímero) cuyo router solo tiene `GET /api/v1/browser`. Por ellos no se llega a nada
+  más, lleven el token que lleven o ninguno (con `--no-auth`, a `/api/v1/e2e`, o con peticiones
+  encadenadas en la misma conexión). Fuera del túnel, el token de un navegador tampoco abre nada
+  más. Y `/api/v1/browser` solo admite el token de un dispositivo
   «browser» (ni el de la consola ni el de un teléfono).
 - Un navegador queda **en el nido con el que se emparejó**: no entra en la lista de dispositivos
   del grupo (la que deja a un teléfono entrar por cualquier equipo), así que otro equipo del grupo
