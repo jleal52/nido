@@ -303,13 +303,15 @@ pub struct ToolsStamp {
 }
 
 /// Una versión de extensión válida: de 1 a 4 números separados por puntos, cada uno de menos de
-/// 10 000 (`0.1.0`, `1.2.3.4`). Con otra cosa la lista no se publica.
+/// 65 536, como las de Chrome (`0.1.0`, `1.2.3.4`). Con otra cosa la lista no se publica.
 pub fn valid_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     (1..=4).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        && parts.iter().all(|p| {
+            (1..=5).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok()
+        })
 }
 
 /// Una versión válida para compararla por números (de 4, con ceros detrás).

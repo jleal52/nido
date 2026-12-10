@@ -2212,13 +2212,14 @@ mod tests {
     #[test]
     fn the_tool_list_of_the_group() {
         use crate::group::{BrowserEntry, State, tools_winner, valid_version};
-        for ok in ["0.1.0", "1", "9999.0.0.1"] {
+        for ok in ["0.1.0", "1", "9999.0.0.1", "65535.65535.0.1"] {
             assert!(valid_version(ok), "{ok}");
         }
         for bad in [
             "",
             "18446744073709551615",
-            "10000.0.0",
+            "65536.0.0",
+            "123456",
             "1.2.3.4.5",
             "1.a",
             "v1",

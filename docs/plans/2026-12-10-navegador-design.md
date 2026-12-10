@@ -150,7 +150,8 @@ JSON por el WebSocket, un objeto por mensaje de texto.
   `notifications/tools/list_changed`.
 - La lista se comprueba al llegar (y al traerla de otro equipo): hasta 64 herramientas y 256 KB,
   nombres `[a-z0-9_]{1,64}` sin repetir, `inputSchema` objeto, y la versión del `hello` de 1 a 4
-  números de menos de 10 000 (`0.1.0`); si no, no se publica (el navegador sigue funcionando).
+  números de menos de 65 536, como las de Chrome (`0.1.0`); si no, no se publica (el navegador
+  sigue funcionando).
 - Cada navegador tiene su huella en el grupo (hash, hora, versión, su id y su equipo): la de su
   última lista, sea de la versión que sea. La que vale para todos sale de las de los navegadores
   **vivos**: la de versión mayor; a igual versión, la que llegó antes (otro navegador solo la
