@@ -792,13 +792,19 @@ pub fn set_mcp_browser(paths: &Paths, on: bool) -> io::Result<()> {
 /// El fichero de `--mcp-config` con `nido mcp-browser` (`<state>/mcp-browser.json`), escrito con
 /// la ruta de este nido.
 pub fn browser_mcp_config(paths: &Paths) -> io::Result<PathBuf> {
-    let file = paths.state.join(claude::BROWSER_MCP_FILE);
+    let file = browser_mcp_path(paths);
     let body = serde_json::to_vec_pretty(&crate::mcp_browser::mcp_config(&nido_exe()?))?;
     if std::fs::read(&file).ok().as_deref() != Some(&body[..]) {
         std::fs::create_dir_all(&paths.state)?;
         crate::sys::write_private_atomic(&file, &body)?;
     }
-    Ok(std::path::absolute(&file).unwrap_or(file))
+    Ok(file)
+}
+
+/// Dónde va ese fichero, con la ruta entera (la que lleva `--mcp-config`).
+pub fn browser_mcp_path(paths: &Paths) -> PathBuf {
+    let file = paths.state.join(claude::BROWSER_MCP_FILE);
+    std::path::absolute(&file).unwrap_or(file)
 }
 
 /// Lo que ningún Claude que lance nido puede leer ni tocar: la carpeta de los secretos (ver
@@ -880,6 +886,8 @@ pub fn holder_config(
         argv = claude::with_nido_mcp(&argv, true);
     }
     // Los navegadores (`nido mcp-browser on`), también solo en un `claude` lanzado directamente.
+    // Lo de nido sale antes (de una orden guardada, o al retomar): apagado, no se queda.
+    argv = claude::without_browser_mcp(&argv, &browser_mcp_path(paths));
     if !isolated && claude::is_claude(&argv) && mcp_browser_on(paths) {
         match browser_mcp_config(paths) {
             Ok(config) => argv = claude::with_browser_mcp(&argv, &config),
@@ -1276,6 +1284,13 @@ mod tests {
         set_mcp_browser(&p, false).unwrap();
         set_mcp_browser(&p, false).unwrap();
         assert!(!mcp_browser_on(&p));
+        // Apagado, sale también de la orden guardada; el de otro (mismo nombre, otra carpeta) se
+        // queda.
+        let theirs = "/otra/mcp-browser.json".to_owned();
+        s.argv.extend(["--mcp-config".to_owned(), theirs.clone()]);
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        assert!(!cfg.argv.contains(&file_s), "{:?}", cfg.argv);
+        assert!(cfg.argv.contains(&theirs), "{:?}", cfg.argv);
     }
 
     #[test]

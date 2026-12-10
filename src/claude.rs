@@ -1084,12 +1084,37 @@ pub fn with_nido_mcp(argv: &[String], on: bool) -> Vec<String> {
 /// `<state>` (ver `launch::browser_mcp_config`).
 pub const BROWSER_MCP_FILE: &str = "mcp-browser.json";
 
-/// ¿Es `value` (de `--mcp-config`) el de nido para los navegadores? Lo pone nido en cada arranque
-/// (si está encendido): al retomar no se copia.
-pub fn is_browser_mcp_config(value: &str) -> bool {
-    Path::new(value)
-        .file_name()
-        .is_some_and(|n| n == BROWSER_MCP_FILE)
+/// La orden sin el `--mcp-config` de nido para los navegadores (`config`, por su ruta entera: el
+/// de otro con el mismo nombre de fichero se queda). Lo pone nido en cada arranque si está
+/// encendido; apagado, sale también de una orden guardada que lo llevara.
+pub fn without_browser_mcp(argv: &[String], config: &Path) -> Vec<String> {
+    let ours = config.to_string_lossy();
+    let eq = format!("--mcp-config={ours}");
+    let mut out = Vec::with_capacity(argv.len());
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            out.extend_from_slice(&argv[i..]);
+            break;
+        }
+        if a == eq {
+            i += 1;
+            continue;
+        }
+        if a == "--mcp-config" && argv.get(i + 1).is_some_and(|v| *v == ours) {
+            // La opción admite varios valores: si detrás hay más, se queda con ellos.
+            let more = argv.get(i + 2).is_some_and(|v| !v.starts_with('-'));
+            if more {
+                out.push(a.to_owned());
+            }
+            i += 2;
+            continue;
+        }
+        out.push(a.to_owned());
+        i += 1;
+    }
+    out
 }
 
 /// La orden de una sesión de Claude con el MCP de navegadores de nido (`config`, el fichero de
@@ -1463,7 +1488,6 @@ pub fn extra_args(argv: &[String]) -> Vec<String> {
     // El valor que pone nido en cada arranque: ese sale, los demás de la opción se quedan.
     let nido_value = |opt: &str, value: &str| {
         (opt == CHANNELS_OPT && value == NIDO_CHANNEL)
-            || (opt == "--mcp-config" && is_browser_mcp_config(value))
             || (ALLOWED_OPTS.contains(&opt)
                 && (NIDO_TOOLS.contains(&value) || value == OLD_NIDO_TOOLS))
     };
@@ -1882,6 +1906,39 @@ mod tests {
         let mut environ = env.join("\0");
         environ.push('\0');
         std::fs::write(d.join("environ"), environ).unwrap();
+    }
+
+    /// El `--mcp-config` de nido para los navegadores sale por su ruta entera.
+    #[test]
+    fn the_browser_mcp_comes_out_by_its_full_path() {
+        let ours = Path::new("/estado/mcp-browser.json");
+        let argv = v(&[
+            "claude",
+            "--mcp-config",
+            "/estado/mcp-browser.json",
+            "--mcp-config=/estado/mcp-browser.json",
+            "--mcp-config",
+            "/otro/mcp-browser.json",
+            "--mcp-config",
+            "/estado/mcp-browser.json",
+            "/mio.json",
+            "--model",
+            "haiku",
+        ]);
+        assert_eq!(
+            without_browser_mcp(&argv, ours),
+            v(&[
+                "claude",
+                "--mcp-config",
+                "/otro/mcp-browser.json",
+                "--mcp-config",
+                "/mio.json",
+                "--model",
+                "haiku"
+            ])
+        );
+        let with = with_browser_mcp(&v(&["claude"]), ours);
+        assert_eq!(without_browser_mcp(&with, ours), v(&["claude"]));
     }
 
     #[test]

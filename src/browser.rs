@@ -995,16 +995,15 @@ pub fn reconcile(st: &AppState) {
     let own = st.group.own_key.clone();
     let entries = st.group.browsers();
     let mut changed = false;
-    for (id, name, added) in local_browsers(st) {
+    for (id, name, _) in local_browsers(st) {
         match entries.iter().find(|b| b.id == id && b.machine == own) {
-            Some(b) if b.removed && b.at > added * 1000 => {
+            // Dado de baja desde otro equipo (aunque su reloj vaya atrasado: el id es de este
+            // emparejamiento, así que la baja es de él).
+            Some(b) if b.removed => {
                 let _ = st.phones.lock().expect("teléfonos").remove(&id);
                 st.browsers.kick(&id);
+                st.hub.unsession(&id);
                 eprintln!("nido: navegador quitado desde otro equipo: {name}");
-            }
-            Some(b) if b.removed => {
-                st.group.set_browser(&id, &own, &name);
-                changed = true;
             }
             Some(b) if b.name != name => {
                 let _ = st.phones.lock().expect("teléfonos").rename(&id, &b.name);

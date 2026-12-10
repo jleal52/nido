@@ -843,12 +843,13 @@ impl Group {
     /// Apunta (o renueva) un navegador con su nombre, en el equipo de clave `machine`.
     pub fn set_browser(&self, id: &str, machine: &str, name: &str) {
         self.change(|st| {
+            let at = after(st, id);
             st.browsers.retain(|b| b.id != id);
             st.browsers.push(BrowserEntry {
                 id: id.into(),
                 machine: machine.into(),
                 name: clean(name),
-                at: now_ms(),
+                at,
                 removed: false,
             });
         });
@@ -858,9 +859,10 @@ impl Group {
     pub fn remove_browser(&self, id: &str) -> bool {
         let mut found = false;
         self.change(|st| {
+            let at = after(st, id);
             if let Some(b) = st.browsers.iter_mut().find(|b| b.id == id && !b.removed) {
                 b.removed = true;
-                b.at = now_ms();
+                b.at = at;
                 found = true;
             }
         });
@@ -1317,6 +1319,23 @@ fn clock(st: &State, now: u64) -> u64 {
     now.max(seen)
 }
 
+/// La hora para un cambio del navegador `id`: ahora, o justo después de la que tiene si esa va
+/// por delante (de un equipo con el reloj adelantado). Así una baja o un nombre nuevo siempre
+/// ganan a lo que había, aunque el reloj de aquí vaya atrasado.
+fn after(st: &State, id: &str) -> u64 {
+    let cur = st
+        .browsers
+        .iter()
+        .find(|b| b.id == id)
+        .map_or(0, |b| b.at.saturating_add(1));
+    now_ms().max(cur)
+}
+
+/// ¿Es la baja de un navegador que ya se puede podar por vieja? Como las lápidas de las claves.
+fn old_browser_tomb(b: &BrowserEntry, now: u64) -> bool {
+    b.removed && b.at.saturating_add(KEY_TOMB_LIFE_MS) < now
+}
+
 /// ¿Es una lápida que ya se puede podar por vieja?
 fn old_tomb(k: &BoardKey, now: u64) -> bool {
     k.removed && k.at.saturating_add(KEY_TOMB_LIFE_MS) < now
@@ -1325,6 +1344,7 @@ fn old_tomb(k: &BoardKey, now: u64) -> bool {
 /// Poda las lápidas viejas y, si el llavero pasa de `MAX_KEY_ENTRIES`, las más viejas que
 /// sobren (por `at` y `kid`, para que todos los equipos poden las mismas).
 fn prune_tombstones(st: &mut State, now: u64) {
+    st.browsers.retain(|b| !old_browser_tomb(b, now));
     st.keys.retain(|k| !old_tomb(k, now));
     let over = st.keys.len().saturating_sub(MAX_KEY_ENTRIES);
     if over > 0 {
@@ -1349,11 +1369,14 @@ fn without_old_tombs<'a>(
     now: u64,
 ) -> std::borrow::Cow<'a, State> {
     let skip = |k: &BoardKey| old_tomb(k, now) && !st.keys.iter().any(|x| x.kid == k.kid);
-    if !other.keys.iter().any(skip) {
+    let skip_browser =
+        |b: &BrowserEntry| old_browser_tomb(b, now) && !st.browsers.iter().any(|x| x.id == b.id);
+    if !other.keys.iter().any(skip) && !other.browsers.iter().any(skip_browser) {
         return other;
     }
     let mut other = other.into_owned();
     other.keys.retain(|k| !skip(k));
+    other.browsers.retain(|b| !skip_browser(b));
     std::borrow::Cow::Owned(other)
 }
 
@@ -2416,6 +2439,50 @@ mod tests {
     /// Una lápida de más de 30 días se poda, y la que vuelve de otro equipo no entra (si no,
     /// cada sincronización la traería otra vez). La reciente se queda. Y una lápida vieja de una
     /// clave que sí tenemos entra igual (quita el secreto).
+    /// La baja de un navegador gana a lo que había aunque eso venga de un reloj adelantado; las
+    /// bajas viejas se podan y no vuelven por la red.
+    #[test]
+    fn browser_removals_win_and_old_ones_go() {
+        let now = now_ms();
+        let dir = tempfile::tempdir().unwrap();
+        let g = Group::load(dir.path().join("group.json"), [1u8; 32]);
+        let entry = |id: &str, at: u64, removed: bool| BrowserEntry {
+            id: id.into(),
+            machine: "m".into(),
+            name: id.into(),
+            at,
+            removed,
+        };
+        let future = now + 3_600_000;
+        let st = State {
+            browsers: vec![entry("adelantado", future, false)],
+            ..Default::default()
+        };
+        assert!(g.merge(&st));
+        assert!(g.remove_browser("adelantado"));
+        let b = &g.browsers()[0];
+        assert!(b.removed && b.at > future);
+        // El otro equipo, al juntar, ve la baja.
+        let mut theirs = st.clone();
+        assert!(theirs.merge(&g.snapshot()));
+        assert!(theirs.browsers[0].removed);
+
+        let old = entry("viejo", now - 31 * DAY, true);
+        let st = State {
+            browsers: vec![old.clone(), entry("reciente", now - DAY, true)],
+            ..Default::default()
+        };
+        g.merge(&st);
+        g.tidy_board_keys();
+        let ids: Vec<String> = g.browsers().into_iter().map(|b| b.id).collect();
+        assert!(!ids.contains(&"viejo".to_owned()), "{ids:?}");
+        assert!(ids.contains(&"reciente".to_owned()));
+        assert!(!g.merge(&State {
+            browsers: vec![old],
+            ..Default::default()
+        }));
+    }
+
     #[test]
     fn old_tombstones_go_and_do_not_come_back() {
         let now = now_ms();

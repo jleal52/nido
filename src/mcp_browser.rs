@@ -353,11 +353,21 @@ pub fn read_uploads(guard: &Guard, mut input: Value) -> Result<Value, String> {
         if !meta.is_file() {
             return Err(format!("{p} is not a file"));
         }
-        total = total.saturating_add(meta.len() as usize);
-        if total > crate::browser::MAX_UPLOAD {
-            return Err("the files add up to more than 10 MB".into());
+        let too_big = || "the files add up to more than 10 MB".to_owned();
+        if total.saturating_add(meta.len() as usize) > crate::browser::MAX_UPLOAD {
+            return Err(too_big());
         }
-        let data = std::fs::read(&canon).map_err(|e| format!("cannot read {p}: {e}"))?;
+        // Con tope al leer también: el fichero puede crecer entre medias (o no tener tamaño, si
+        // no es uno normal de disco).
+        let left = crate::browser::MAX_UPLOAD - total;
+        let mut data = Vec::new();
+        std::fs::File::open(&canon)
+            .and_then(|f| io::Read::read_to_end(&mut io::Read::take(f, left as u64 + 1), &mut data))
+            .map_err(|e| format!("cannot read {p}: {e}"))?;
+        if data.len() > left {
+            return Err(too_big());
+        }
+        total += data.len();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -661,6 +671,7 @@ where
 /// No acaba (sale con el proceso).
 pub fn watch_tools(st: &State, emit: &dyn Fn(&Value), sleep: &dyn Fn(Duration)) {
     let mut wait = Duration::from_secs(2);
+    let mut first = true;
     loop {
         let since = st.published.lock().unwrap().clone();
         match st.api.tools(Some(&since)) {
@@ -669,8 +680,15 @@ pub fn watch_tools(st: &State, emit: &dyn Fn(&Value), sleep: &dyn Fn(Duration)) 
                 let hash = v.get("hash").and_then(Value::as_str).unwrap_or("");
                 if hash != since {
                     *st.published.lock().unwrap() = hash.to_owned();
-                    emit(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                    // Al arrancar, sin haber publicado aún nada (`tools/list` no ha llegado),
+                    // no ha cambiado nada: se apunta sin avisar.
+                    if !(first && since.is_empty()) {
+                        emit(
+                            &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+                        );
+                    }
                 }
+                first = false;
             }
             Err(_) => {
                 sleep(wait);
@@ -744,10 +762,18 @@ mod tests {
         calls: Mutex<Vec<(String, String, Value)>>,
         cancelled: Mutex<Vec<String>>,
         reply: Mutex<Option<Result<Value, String>>>,
+        /// Las veces que `tools` contesta bien (sin tope si no se dice).
+        tools_left: Mutex<Option<usize>>,
     }
 
     impl BrowserApi for Fake {
         fn tools(&self, _since: Option<&str>) -> Result<Value, String> {
+            if let Some(n) = self.tools_left.lock().unwrap().as_mut() {
+                if *n == 0 {
+                    return Err("sin más".into());
+                }
+                *n -= 1;
+            }
             Ok(self.tools.lock().unwrap().clone())
         }
         fn list(&self) -> Result<Value, String> {
@@ -1107,6 +1133,29 @@ mod tests {
             |_| {},
         );
         assert!(h.is_none());
+    }
+
+    /// Al arrancar, antes de `tools/list`, no se avisa de nada: la lista es la que se dará.
+    #[test]
+    fn no_change_is_announced_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        *fake.tools.lock().unwrap() = sample_tools();
+        let st = state(fake.clone(), tmp.path());
+        *fake.tools_left.lock().unwrap() = Some(2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // Tras dos vueltas el falso falla y la espera corta el bucle.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let seen = seen.clone();
+            watch_tools(
+                &st,
+                &move |v: &Value| seen.lock().unwrap().push(v.clone()),
+                &|_| panic!("fin"),
+            );
+        }));
+        assert!(r.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(*st.published.lock().unwrap(), "h1");
     }
 
     #[test]
