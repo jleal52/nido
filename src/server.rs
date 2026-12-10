@@ -71,6 +71,8 @@ pub struct AppState {
     pub phones: std::sync::Mutex<e2e::Phones>,
     /// La escucha interna en loopback a la que van los flujos del túnel.
     pub tunnel_addr: std::sync::OnceLock<std::net::SocketAddr>,
+    /// La escucha interna de los flujos de los navegadores (`serve_browsers`).
+    pub browser_addr: std::sync::OnceLock<std::net::SocketAddr>,
     /// Direcciones por las que se llega a nido desde fuera (para el QR).
     pub direct: std::sync::OnceLock<Vec<String>>,
     /// El grupo de equipos y el aviso de que hay que sincronizarlo.
@@ -163,6 +165,9 @@ pub struct AppState {
     /// El propio estado, para lo que sigue en segundo plano desde donde solo se tiene `&self`
     /// (ver `watch_slow_launch`).
     this: std::sync::Weak<AppState>,
+    /// Las extensiones de navegador de este equipo: conexiones, herramientas y trabajos de otros
+    /// equipos (ver `browser.rs`).
+    pub browsers: crate::browser::Browsers,
 }
 
 /// La conversación de una sesión, fijada en el registro mientras se para (ver `stop_and_wait`):
@@ -335,6 +340,9 @@ impl e2e::Host for AppState {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.tunnel_addr.get().copied()
     }
+    fn browser_addr(&self) -> Option<std::net::SocketAddr> {
+        self.browser_addr.get().copied()
+    }
     fn hub_info(&self) -> Option<(String, String)> {
         self.hub.pair_info()
     }
@@ -347,9 +355,29 @@ impl e2e::Host for AppState {
     fn group_changed(&self) {
         self.group_dirty.notify_one();
     }
-    fn device_replaced(&self, old_id: &str) {
+    fn device_replaced(&self, old: &e2e::Phone, now: e2e::Scope) {
         // Sus sesiones del hub iban a nombre del id viejo: con el nuevo ya no se podrían quitar.
-        self.hub.unsession(old_id);
+        self.hub.unsession(&old.id);
+        if old.scope == e2e::Scope::Browser {
+            // Era un navegador: el de antes, de baja en el grupo y fuera si sigue conectado.
+            self.browsers.kick(&old.id);
+            if self.group.remove_browser(&old.id) {
+                self.group_dirty.notify_one();
+            }
+            crate::browser::forget_tools(self, &old.id);
+        } else if now == e2e::Scope::Browser {
+            // Era un teléfono y ahora es un navegador: deja de ser dispositivo del grupo (con lo
+            // que entraría por cualquier equipo), como al quitarlo.
+            let (_, rotated) = self.group.remove_device_rotating(&old.key);
+            said_rotated(rotated);
+            self.rotate_if_given(&old.board_kids);
+            self.group_dirty.notify_one();
+        }
+    }
+    fn browser_paired(&self, phone: &e2e::Phone) {
+        self.group
+            .set_browser(&phone.id, &self.group.own_key, &phone.name);
+        self.group_dirty.notify_one();
     }
     fn sync_group_now(
         &self,
@@ -789,13 +817,32 @@ impl AppState {
             group.on_leave(move || board.clear());
         }
         // Los dispositivos emparejados antes de haber grupo, también en él.
+        // Los navegadores no: se quedan en este equipo (ver `browser.rs`).
         for p in phones.list() {
-            if !group.snapshot().devices.iter().any(|d| d.key == p.key)
+            if p.scope.is_full()
+                && !group.snapshot().devices.iter().any(|d| d.key == p.key)
                 && let Ok(k) =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &p.key)
             {
                 group.add_device(&k, &p.name);
             }
+        }
+        // Un teléfono que se volvió a emparejar como navegador deja de ser dispositivo del grupo
+        // (`device_replaced`). Si se cortó a medias (antes de darlo de baja, o con la clave aún en
+        // `phones.json`, que `Phones::load` ya quita), se termina aquí, con la rotación de siempre.
+        let stale: Vec<String> = {
+            let devices = group.snapshot().devices;
+            phones
+                .list()
+                .iter()
+                .filter(|p| !p.scope.is_full())
+                .filter(|p| devices.iter().any(|d| d.key == p.key && !d.removed))
+                .map(|p| p.key.clone())
+                .collect()
+        };
+        for key in stale {
+            let (_, rotated) = group.remove_device_rotating(&key);
+            said_rotated(rotated);
         }
         let accounts = accounts::Accounts::new(&paths.home, &paths.data);
         let secrets_dir = paths.state.join("secrets");
@@ -813,6 +860,7 @@ impl AppState {
         let models = load_models(&paths.state.join("models.json"));
         Ok(Arc::new_cyclic(|this| Self {
             this: this.clone(),
+            browsers: crate::browser::Browsers::load(paths.data.join("browser_tools.json")),
             paths,
             launcher,
             registry: Mutex::new(registry),
@@ -839,6 +887,7 @@ impl AppState {
             pairing: e2e::Pairing::load(paths_config_pair),
             phones: std::sync::Mutex::new(phones),
             tunnel_addr: Default::default(),
+            browser_addr: Default::default(),
             direct: Default::default(),
             group,
             board_rotation_owed: Default::default(),
@@ -1987,6 +2036,8 @@ pub fn peer_wait(method: &str) -> Duration {
         "start" | "stop" | "restart" | "close" => SESSION_OP_WORST * 2,
         // Pegar y esperar a que Claude lo coja; o muchas teclas, con su pausa.
         "type" | "keys" => Duration::from_secs(60),
+        // Las retiene el otro equipo hasta 20 s (ver `browser.rs`).
+        "browser_call" | "browser_wait" => crate::browser::PEER_WAIT,
         _ => Duration::from_secs(15),
     }
 }
@@ -2841,6 +2892,16 @@ impl AppState {
         self.peer_link.set(link).is_ok()
     }
 
+    /// ¿Puede llegar ahora a los demás equipos (por el hub, o el enlace de las pruebas)?
+    pub fn reaches_peers(&self) -> bool {
+        self.peer_link.get().is_some() || self.hub.status.borrow().connected
+    }
+
+    /// El propio estado, compartido (para lo que sigue en segundo plano).
+    pub(crate) fn this(&self) -> Option<Arc<AppState>> {
+        self.this.upgrade()
+    }
+
     /// Unirse al grupo de otro equipo con su código de `nido group invite`.
     pub async fn join_group(&self, code: &str) -> Result<Vec<crate::group::MemberView>, String> {
         let c = crate::group::parse_invite(code)?;
@@ -3626,6 +3687,8 @@ pub fn spawn_scanner(state: Arc<AppState>) {
     crate::board_progress::spawn(state.clone());
     // Los avisos de las suscripciones entre sesiones.
     crate::subscriptions::spawn(state.clone());
+    // Los navegadores, al día con el grupo.
+    crate::browser::spawn(state.clone());
     // Las sesiones que esperan a que haya cupo (`wait_quota`).
     crate::quota_wait::spawn(state.clone());
     // Las cuentas de Claude: lo que gasta cada una, mirado de vez en cuando.
@@ -3678,6 +3741,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(api_remove_account),
         )
         .route("/api/v1/e2e", get(ws_e2e))
+        .route("/api/v1/browsers", get(crate::browser::api_list))
+        .route("/api/v1/browsers/pair", post(crate::browser::api_pair))
+        .route("/api/v1/browsers/tools", get(crate::browser::api_tools))
+        .route("/api/v1/browsers/select", post(crate::browser::api_select))
+        .route(
+            "/api/v1/browsers/call",
+            post(crate::browser::api_call).layer(DefaultBodyLimit::max(crate::browser::CALL_BODY)),
+        )
+        .route("/api/v1/browsers/cancel", post(crate::browser::api_cancel))
+        .route(
+            "/api/v1/browsers/{id}",
+            axum::routing::delete(crate::browser::api_remove).patch(crate::browser::api_rename),
+        )
         .route("/api/v1/pair", post(api_pair).delete(api_pair_stop))
         .route("/api/v1/group", get(api_group))
         .route("/api/v1/group/invite", post(api_group_invite))
@@ -3773,6 +3849,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Por fuera de todo (también de `guard`): el idioma de los mensajes, según la petición.
         .layer(middleware::from_fn(i18n::lang_layer))
         .with_state(state)
+}
+
+/// Lo único que atiende la escucha de los navegadores: su WebSocket.
+pub fn browser_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route(crate::browser::WS_PATH, get(crate::browser::ws))
+        .layer(middleware::from_fn_with_state(state.clone(), auth::guard))
+        .layer(middleware::from_fn(i18n::lang_layer))
+        .with_state(state)
+}
+
+/// La escucha interna (loopback, puerto efímero) a la que van los flujos del túnel de los
+/// navegadores: aparte de la de la API, para que por ellos no se llegue a nada más, ni con
+/// peticiones encadenadas en la misma conexión.
+pub async fn serve_browsers(state: Arc<AppState>) -> std::io::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    if state.browser_addr.set(addr).is_err() {
+        return Err(std::io::Error::other("ya había escucha de navegadores"));
+    }
+    let app = browser_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("nido: la escucha de los navegadores se cerró: {e}");
+        }
+    });
+    Ok(addr)
 }
 
 fn unknown_member(member: &str) -> (u16, String) {
@@ -4820,6 +4923,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
         alerts: vec![],
         provider,
         privileged: false,
+        browser: None,
     };
     // Su configuración de Claude, con el MCP de nido (su channel lo necesita registrado allí).
     if session.provider.is_some() {
@@ -5971,6 +6075,10 @@ pub(crate) async fn delete_session(st: &AppState, id: &str) -> Result<Vec<String
     st.inbox.forget(id);
     st.launch_tokens.lock().expect("arranques").remove(id);
     st.asks.cancel_session(id);
+    // Los navegadores que usó pueden cerrar su grupo de pestañas.
+    if res.is_ok() {
+        crate::browser::session_gone(st, id);
+    }
     // Sus ficheros, sus secretos y sus envíos: se cerró. Borrar puede tardar: fuera del hilo.
     let (dir, secrets, outbox, plans) = (
         st.paths.session_state(id),
@@ -6460,6 +6568,20 @@ fn said_rotated(rotated: Option<crate::group::BoardKey>) {
 /// cambia la clave del tablero (`said_rotated`); por aquí pasa también el que se sale solo
 /// (`api_remove_me`).
 fn remove_phone(st: &AppState, id: &str) -> Response {
+    // Un navegador no está en los dispositivos del grupo: se quita como navegador.
+    let browser = st
+        .phones
+        .lock()
+        .expect("teléfonos")
+        .list()
+        .iter()
+        .any(|p| p.id == id && p.scope == e2e::Scope::Browser);
+    if browser {
+        return match crate::browser::remove(st, id) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(f) => f.into_response(),
+        };
+    }
     // Fuera de aquí antes de rotar: que no pueda pedir la clave nueva entre medias.
     let (key, given, removed) = {
         let mut phones = st.phones.lock().expect("teléfonos");
@@ -7080,6 +7202,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         assert_eq!(claude_account(&s, home), Some(link(None)));
         s.provider = Some(crate::utebo::Provider::Utebo {
@@ -8182,6 +8305,35 @@ mod tests {
         assert!(st.group.snapshot().keys.is_empty());
     }
 
+    /// Un teléfono que se volvía a emparejar como navegador y se cortó a medias (la clave ya en
+    /// `browsers.json` y aún en `phones.json` y en el grupo): al arrancar sale de los
+    /// dispositivos del grupo, con la clave del tablero rotada.
+    #[tokio::test]
+    async fn a_phone_half_turned_into_a_browser_leaves_the_group_on_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = hub_state(tmp.path());
+        let phone = board_device(&st, 1);
+        let key = st.group.ensure_board_key().unwrap();
+        drop(st);
+        let data = tmp.path().join("data");
+        let mut browser: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join("phones.json")).unwrap()).unwrap();
+        browser[0]["id"] = "nuevo".into();
+        browser[0]["token"] = "otro".into();
+        browser[0]["scope"] = "browser".into();
+        std::fs::write(data.join("browsers.json"), browser.to_string()).unwrap();
+        let st = hub_state(tmp.path());
+        let g = st.group.snapshot();
+        assert!(
+            g.devices.iter().any(|d| d.key == phone.key && d.removed),
+            "{g:?}"
+        );
+        assert_ne!(st.group.board_keys().current().unwrap().kid, key.kid);
+        let phones = st.phones.lock().unwrap();
+        assert_eq!(phones.list().len(), 1);
+        assert!(!phones.list()[0].scope.is_full());
+    }
+
     /// Si no se puede apuntar en su `Phone` qué claves se le dan, no se le da ninguna: tras un
     /// reinicio, `apply_group` no sabría que tiene la actual.
     #[tokio::test]
@@ -9160,6 +9312,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let claude = Arc::new(std::sync::Mutex::new(prompt::fake::Claude::default()));
@@ -10043,6 +10196,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let own = st.secrets.save_session(&id, "tok", b"v").unwrap();
@@ -10367,6 +10521,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         }
     }
 
@@ -10988,6 +11143,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         st.scan().await;

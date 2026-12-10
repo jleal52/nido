@@ -1413,6 +1413,7 @@ pub(crate) mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         }
     }
 

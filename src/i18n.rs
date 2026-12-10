@@ -1608,6 +1608,108 @@ const TABLE: &[(&str, &str)] = &[
         "the board is not available: {0}",
     ),
     ("el nido no tiene cuenta", "this nido has no account"),
+    // Los navegadores (la extensión nido-chrome; los lee sobre todo el modelo).
+    (
+        "un navegador emparejado solo puede usar /api/v1/browser",
+        "a paired browser can only use /api/v1/browser",
+    ),
+    (
+        "solo una extensión de navegador emparejada (nido browser pair)",
+        "only a paired browser extension (nido browser pair)",
+    ),
+    (
+        "No hay ningún navegador emparejado: instala la extensión nido-chrome y ejecuta `nido browser pair`",
+        "No browser is paired: install the nido-chrome extension and run `nido browser pair`",
+    ),
+    (
+        "el resultado del navegador pasa de 8 MB (las capturas, mejor en JPEG)",
+        "the browser's result is over 8 MB (screenshots are better as JPEG)",
+    ),
+    (
+        "se cortó la conexión con el navegador",
+        "the connection to the browser was lost",
+    ),
+    (
+        "el navegador no contestó a tiempo",
+        "the browser did not answer in time",
+    ),
+    ("llamada cancelada", "call cancelled"),
+    ("no hay ese trabajo", "no such job"),
+    (
+        "el navegador {} no está conectado",
+        "the browser {0} is not connected",
+    ),
+    (
+        "el navegador {} ({}) no está conectado",
+        "the browser {0} ({1}) is not connected",
+    ),
+    (
+        "el navegador {} ({}) no está conectado: {}",
+        "the browser {0} ({1}) is not connected: {2}",
+    ),
+    (
+        "este equipo no está conectado al hub",
+        "this machine is not connected to the hub",
+    ),
+    (
+        "el navegador {} ya no está emparejado: elige otro con select_browser",
+        "the browser {0} is no longer paired: choose another one with select_browser",
+    ),
+    (
+        "ningún navegador del grupo está conectado ahora",
+        "no browser of the group is connected now",
+    ),
+    (
+        "hay varios navegadores conectados ({}): elige uno con select_browser",
+        "several browsers are connected ({0}): choose one with select_browser",
+    ),
+    (
+        "no hay ningún navegador «{}» en el grupo",
+        "there is no browser “{0}” in the group",
+    ),
+    (
+        "hay varios navegadores «{}»: usa su id",
+        "there are several browsers “{0}”: use its id",
+    ),
+    (
+        "no hay ningún navegador con ese id",
+        "there is no browser with that id",
+    ),
+    ("nombre no válido", "invalid name"),
+    (
+        "el equipo de ese navegador ya no está en el grupo",
+        "that browser's machine is no longer in the group",
+    ),
+    (
+        "la entrada de la herramienta pasa de 10 MB",
+        "the tool's input is over 10 MB",
+    ),
+    (
+        "este equipo no tiene la lista de herramientas",
+        "this machine does not have the tool list",
+    ),
+    (
+        "ese navegador no está en este equipo",
+        "that browser is not on this machine",
+    ),
+    (
+        "faltan la herramienta o la sesión",
+        "the tool or the session is missing",
+    ),
+    ("falta la entrada subida", "the uploaded input is missing"),
+    ("entrada no válida", "invalid input"),
+    ("falta el trabajo", "the job is missing"),
+    ("trozo no válido", "invalid chunk"),
+    (
+        "se esperaba el trozo en {}",
+        "the chunk at {0} was expected",
+    ),
+    ("el trabajo no ha acabado", "the job has not finished"),
+    ("más allá del final", "past the end"),
+    (
+        "demasiados trabajos de navegador en curso desde ese equipo",
+        "too many browser jobs in progress from that machine",
+    ),
 ];
 
 #[cfg(test)]
@@ -1846,6 +1948,28 @@ mod tests {
             english("no hay ningún objetivo «Pruebas fallidas»"),
             "there is no objective “Pruebas fallidas”"
         );
+    }
+
+    /// Los de los navegadores (los lee el modelo, en inglés).
+    #[test]
+    fn browser_messages() {
+        assert_eq!(
+            english("el navegador a1b2 no está conectado"),
+            "the browser a1b2 is not connected"
+        );
+        assert_eq!(
+            english("el navegador Casa (a1b2) no está conectado"),
+            "the browser Casa (a1b2) is not connected"
+        );
+        assert_eq!(
+            english(
+                "hay varios navegadores conectados (a1 «casa» (mac), b2 «trabajo» (wsl)): elige \
+                 uno con select_browser"
+            ),
+            "several browsers are connected (a1 «casa» (mac), b2 «trabajo» (wsl)): choose one \
+             with select_browser"
+        );
+        assert_eq!(english("llamada cancelada"), "call cancelled");
     }
 
     /// Los de la memoria de la voz.

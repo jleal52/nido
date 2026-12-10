@@ -130,6 +130,26 @@ How it works:
 - **At home**, if nido listens on the LAN, the phone can connect directly, over the same encrypted
   channel.
 
+### Driving a browser (nido-chrome)
+
+The Claude sessions of the group can drive one or more Chrome browsers (or Edge, Brave…) through
+the nido-chrome extension (id `hdhakgigeopmjfmcnnnebkhgdplffnbi`): open tabs, navigate, read the
+page, click, type, take screenshots. The browser doesn't need nido on its computer: it pairs and
+connects like the web app, over the same encrypted channel (directly to a nido on its computer or
+network, or through the hub).
+
+```sh
+nido browser pair --name Home    # code to paste in the extension's options (10 minutes, once)
+nido browser ls                  # the group's browsers, connected or not
+nido browser rename <id> <name>  # `nido browser rm <id>` removes one
+nido mcp-browser on              # sessions started from now on get its tools; `off` (the default)
+```
+
+A paired browser can only use its own WebSocket (`/api/v1/browser`): any other route of the API
+answers 403. The sessions get the extension's tools as `mcp__nido-browser__…` (Claude Code asks
+for permission as with any other), plus `list_connected_browsers`, `select_browser` and
+`switch_browser`; a browser paired on another computer of the group works the same.
+
 ### Several computers
 
 ```sh

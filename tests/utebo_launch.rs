@@ -150,6 +150,7 @@ async fn the_key_goes_only_in_the_environment() {
             model: "glm".into(),
         }),
         privileged: false,
+        browser: None,
     };
     let id = state.registry.lock().await.add(session).unwrap().id;
 

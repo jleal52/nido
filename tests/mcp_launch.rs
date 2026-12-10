@@ -114,6 +114,7 @@ fn session(name: &str, cwd: &Path, argv: &[&str]) -> Session {
         alerts: vec![],
         provider: None,
         privileged: false,
+        browser: None,
     }
 }
 

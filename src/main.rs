@@ -65,6 +65,23 @@ enum GroupCmd {
 }
 
 #[derive(Subcommand)]
+enum BrowserCmd {
+    /// Un código para emparejar la extensión nido-chrome (vale 10 minutos y una vez): se pega en
+    /// sus opciones. Lo emparejado así solo puede usar el navegador, no el resto de nido.
+    Pair {
+        /// El nombre del navegador (si no, el que diga la extensión).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Los navegadores del grupo, conectados o no.
+    Ls,
+    /// Quita un navegador: deja de poder entrar y se cierra su conexión.
+    Rm { id: String },
+    /// Le cambia el nombre a un navegador.
+    Rename { id: String, name: String },
+}
+
+#[derive(Subcommand)]
 enum PhonesCmd {
     /// Quita un teléfono: deja de poder entrar en el momento.
     Rm { id: String },
@@ -123,6 +140,17 @@ enum Cmd {
     Mcp {
         #[command(subcommand)]
         action: Option<McpCmd>,
+    },
+    /// El MCP de navegadores (`nido-browser`) en las sesiones de Claude: `on` u `off` (sin más, el
+    /// servidor por stdio, que lanza Claude Code). Apagado por defecto.
+    McpBrowser {
+        #[command(subcommand)]
+        action: Option<McpCmd>,
+    },
+    /// Navegadores emparejados (la extensión nido-chrome): `pair`, `ls`, `rm`, `rename`.
+    Browser {
+        #[command(subcommand)]
+        action: Option<BrowserCmd>,
     },
     /// Lista las sesiones.
     Ls,
@@ -380,6 +408,10 @@ fn main() -> ExitCode {
         Cmd::Holder { id } => run_holder(paths, &id),
         Cmd::UteboExec { id, argv } => utebo_exec(&paths, &id, &argv),
         Cmd::Mcp { action: Some(a) } => match mcp_switch(&paths, a) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
+        Cmd::McpBrowser { action: Some(a) } => match mcp_browser_switch(&paths, a) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(e),
         },
@@ -643,6 +675,11 @@ async fn serve(
     };
     if let Ok(a) = tunnel.local_addr() {
         let _ = state.tunnel_addr.set(a);
+    }
+    if let Err(e) = server::serve_browsers(state.clone()).await {
+        return fail(format!(
+            "no se pudo abrir la escucha de los navegadores: {e}"
+        ));
     }
     let _ = state.direct.set(
         bind.iter()
@@ -968,11 +1005,18 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
                 println!("No hay teléfonos emparejados. Empareja uno con `nido pair`.");
             }
             for p in list {
+                let kind = if p["scope"] == "browser" {
+                    "navegador"
+                } else if p["push"] == true {
+                    "avisos"
+                } else {
+                    ""
+                };
                 println!(
                     "{}  {:<24} {}",
                     p["id"].as_str().unwrap_or(""),
                     p["name"].as_str().unwrap_or(""),
-                    if p["push"] == true { "avisos" } else { "" }
+                    kind
                 );
             }
         }
@@ -1390,11 +1434,14 @@ fn client_cmd(api: &Api, paths: &Paths, cmd: Cmd) -> io::Result<()> {
         Cmd::Attach { name } => return attach_cmd(api, paths, name),
         Cmd::Clip { file, title } => return clip_cmd(api, file, title),
         Cmd::Mcp { action: None } => nido::mcp::run(api.clone()),
+        Cmd::McpBrowser { action: None } => nido::mcp_browser::run(api.clone()),
+        Cmd::Browser { action } => browser_cmd(api, paths, action)?,
         Cmd::Utebo { action } => utebo_cmd(api, action)?,
         Cmd::Serve { .. }
         | Cmd::Holder { .. }
         | Cmd::UteboExec { .. }
         | Cmd::Mcp { .. }
+        | Cmd::McpBrowser { .. }
         | Cmd::Voice { .. }
         | Cmd::Secrets {
             action: Some(SecretsCmd::Run { .. }),
@@ -1489,6 +1536,139 @@ fn clip_send(
         &[("X-Nido-Session", &session), ("Accept-Language", accept)],
     )?;
     Ok(r["size"].as_u64().unwrap_or(0).div_ceil(1024).max(1))
+}
+
+/// `nido mcp-browser on|off`: crea o borra `<config>/mcp-browser-on`. Vale para las sesiones que
+/// arranquen luego.
+fn mcp_browser_switch(paths: &Paths, action: McpCmd) -> io::Result<()> {
+    let on = matches!(action, McpCmd::On);
+    launch::set_mcp_browser(paths, on)?;
+    if on {
+        println!(
+            "MCP de navegadores encendido: las próximas sesiones de Claude tendrán las \
+             herramientas del navegador (mcp__nido-browser__…), que piden permiso como cualquier \
+             otra. Las que ya están en marcha, al reiniciarlas."
+        );
+    } else {
+        println!(
+            "MCP de navegadores apagado: las próximas sesiones de Claude arrancarán sin él (las \
+             que ya están en marcha siguen igual)."
+        );
+    }
+    Ok(())
+}
+
+/// `nido browser …`: emparejar, ver, quitar y renombrar navegadores (la extensión nido-chrome).
+fn browser_cmd(api: &Api, paths: &Paths, action: Option<BrowserCmd>) -> io::Result<()> {
+    match action {
+        None | Some(BrowserCmd::Ls) => {
+            let r = api.call("GET", "/api/v1/browsers", None)?;
+            let list = r["browsers"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!(
+                    "No hay navegadores emparejados. Instala la extensión nido-chrome y \
+                     empareja con `nido browser pair`."
+                );
+            }
+            for b in list {
+                let state = match (b["connected"] == true, b["error"].as_str()) {
+                    (true, _) => "conectado".to_owned(),
+                    (false, Some(e)) => format!("? ({e})"),
+                    (false, None) => "desconectado".to_owned(),
+                };
+                println!(
+                    "{}  {:<24} {:<16} {}",
+                    b["id"].as_str().unwrap_or(""),
+                    b["name"].as_str().unwrap_or(""),
+                    b["machine"].as_str().unwrap_or(""),
+                    state
+                );
+            }
+        }
+        Some(BrowserCmd::Pair { name }) => {
+            let before: Vec<String> = api.call("GET", "/api/v1/browsers", None)?["browsers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b["id"].as_str().map(str::to_owned))
+                .collect();
+            let body = serde_json::json!({ "name": name });
+            let r = api.call("POST", "/api/v1/browsers/pair", Some(&body))?;
+            let uri = r["uri"].as_str().unwrap_or_default();
+            println!(
+                "Pega este código en las opciones de la extensión nido-chrome:
+
+{uri}
+"
+            );
+            println!("Vale 10 minutos y una sola vez.");
+            let local: Vec<&str> = r["local"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str())
+                .collect();
+            if !local.is_empty() {
+                println!("La extensión lo buscará en: {}", local.join(", "));
+            }
+            match r["hub"].as_str() {
+                Some(h) => println!("Y, si no llega, por el hub {h}."),
+                None => println!(
+                    "Ojo: no hay hub (`nido hub set`): solo llegará un navegador de este equipo."
+                ),
+            }
+            if !launch::mcp_browser_on(paths) {
+                println!(
+                    "Las sesiones de Claude tendrán sus herramientas tras `nido mcp-browser on` \
+                     (y reiniciarlas)."
+                );
+            }
+            // Espera a que se empareje (o a que caduque).
+            let until = r["expires"].as_u64().unwrap_or(0);
+            println!("Esperando a la extensión (Ctrl+C para dejar de esperar)…");
+            loop {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if now >= until {
+                    println!("El código ha caducado.");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Ok(r) = api.call("GET", "/api/v1/browsers", None) else {
+                    continue;
+                };
+                let new = r["browsers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|b| {
+                        b["id"]
+                            .as_str()
+                            .is_some_and(|id| !before.iter().any(|x| x == id))
+                    })
+                    .cloned();
+                if let Some(b) = new {
+                    println!(
+                        "Navegador emparejado: {} ({}).",
+                        b["name"].as_str().unwrap_or(""),
+                        b["id"].as_str().unwrap_or("")
+                    );
+                    break;
+                }
+            }
+        }
+        Some(BrowserCmd::Rm { id }) => {
+            api.call("DELETE", &format!("/api/v1/browsers/{id}"), None)?;
+            println!("Navegador quitado.");
+        }
+        Some(BrowserCmd::Rename { id, name }) => {
+            let body = serde_json::json!({ "name": name });
+            api.call("PATCH", &format!("/api/v1/browsers/{id}"), Some(&body))?;
+            println!("Navegador renombrado.");
+        }
+    }
+    Ok(())
 }
 
 /// `nido mcp on|off`: crea o borra `<config>/mcp-off`. Vale para las sesiones que arranquen luego.

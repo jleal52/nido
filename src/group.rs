@@ -221,6 +221,145 @@ pub struct State {
     /// juntar es una unión, no borra las nuestras.
     #[serde(default)]
     pub keys: Vec<BoardKey>,
+    /// Los navegadores emparejados en cada equipo (ver `browser.rs`). Un nido de antes no los
+    /// conoce: le llegan y los suelta, y como juntar es una unión, no se pierden.
+    /// Se lee con tolerancia (`lenient_vec`): lo que no se entiende se queda fuera, no el grupo.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_browsers"
+    )]
+    pub browsers: Vec<BrowserEntry>,
+    /// La huella de la última lista de herramientas de cada navegador vivo del grupo (la lista
+    /// entera la pide cada equipo al que la tiene: no cabe aquí con holgura). La que vale para
+    /// todos sale de aquí (`tools_winner`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_tools"
+    )]
+    pub browser_tools: Vec<ToolsStamp>,
+}
+
+/// Una lista leída con tolerancia: si no es una lista, vacía; de sus elementos, solo los que se
+/// entienden. Lo que sobra se dice en el registro (sin el texto de serde, que puede repetir
+/// valores). Para los campos nuevos (los de los navegadores), que con otro formato no pueden
+/// costar el fichero entero.
+pub fn lenient_vec<T: serde::de::DeserializeOwned>(what: &str, v: serde_json::Value) -> Vec<T> {
+    let serde_json::Value::Array(items) = v else {
+        if !v.is_null() {
+            eprintln!("nido: {what}: no se entiende el formato; se deja vacío");
+        }
+        return Vec::new();
+    };
+    let total = items.len();
+    let out: Vec<T> = items
+        .into_iter()
+        .filter_map(|i| serde_json::from_value(i).ok())
+        .collect();
+    if out.len() != total {
+        eprintln!(
+            "nido: {what}: {} de {total} no se entienden; se dejan fuera",
+            total - out.len()
+        );
+    }
+    out
+}
+
+fn lenient_browsers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BrowserEntry>, D::Error> {
+    let v = <serde_json::Value as Deserialize>::deserialize(d)?;
+    Ok(lenient_vec("los navegadores del grupo", v))
+}
+
+fn lenient_tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ToolsStamp>, D::Error> {
+    let v = <serde_json::Value as Deserialize>::deserialize(d)?;
+    Ok(lenient_vec("las listas de herramientas del grupo", v))
+}
+
+/// Un navegador emparejado en un equipo del grupo. Lo apunta su equipo; quitarlo o renombrarlo
+/// en otro deja aquí la baja o el nombre nuevo, y su equipo lo aplica al enterarse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEntry {
+    /// Su id de dispositivo en su equipo.
+    pub id: String,
+    /// La clave pública del equipo en el que está emparejado, base64 (como `Member::key`).
+    pub machine: String,
+    pub name: String,
+    /// Último cambio (ms).
+    pub at: u64,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+/// La huella de la última lista de herramientas de un navegador: su hash, cuándo llegó (ms), el
+/// navegador que la mandó (su id), su equipo (su clave) y la versión de su extensión.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsStamp {
+    pub hash: String,
+    pub at: u64,
+    pub machine: String,
+    pub version: String,
+    pub browser: String,
+}
+
+/// Una versión de extensión válida: de 1 a 4 números separados por puntos, cada uno de menos de
+/// 65 536, como las de Chrome (`0.1.0`, `1.2.3.4`). Con otra cosa la lista no se publica.
+pub fn valid_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    (1..=4).contains(&parts.len())
+        && parts.iter().all(|p| {
+            (1..=5).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok()
+        })
+}
+
+/// Una versión válida para compararla por números (de 4, con ceros detrás).
+pub fn version_key(v: &str) -> [u16; 4] {
+    let mut out = [0u16; 4];
+    for (o, p) in out.iter_mut().zip(v.split('.')) {
+        *o = p.parse().unwrap_or(0);
+    }
+    out
+}
+
+/// La lista de herramientas que vale para todo el grupo, entre las de los navegadores vivos: la
+/// de la extensión de versión mayor; a igual versión, la que llegó antes (otro navegador solo la
+/// quita con una versión mayor), y luego por id. Al cambiar de versión, un navegador cambia su
+/// propia huella (mayor o menor). Es una función del estado (no de lo que llegó antes), así que
+/// todos los equipos eligen la misma; y al quitar un navegador, su lista deja de contar.
+pub fn tools_winner(st: &State) -> Option<&ToolsStamp> {
+    st.browser_tools
+        .iter()
+        .filter(|t| valid_version(&t.version) && live_browser(st, &t.browser, &t.machine))
+        .min_by(|a, b| {
+            version_key(&b.version)
+                .cmp(&version_key(&a.version))
+                .then(a.at.cmp(&b.at))
+                .then(a.browser.cmp(&b.browser))
+                .then(a.hash.cmp(&b.hash))
+        })
+}
+
+/// Fuera las huellas de navegadores que ya no están vivos. Devuelve si quitó alguna.
+fn drop_dead_stamps(st: &mut State) -> bool {
+    let live: BTreeSet<(String, String)> = st
+        .browsers
+        .iter()
+        .filter(|b| !b.removed)
+        .map(|b| (b.id.clone(), b.machine.clone()))
+        .collect();
+    let before = st.browser_tools.len();
+    st.browser_tools
+        .retain(|t| live.contains(&(t.browser.clone(), t.machine.clone())));
+    st.browser_tools.len() != before
+}
+
+/// ¿Está vivo ese navegador en ese equipo?
+fn live_browser(st: &State, id: &str, machine: &str) -> bool {
+    st.browsers
+        .iter()
+        .any(|b| b.id == id && b.machine == machine && !b.removed)
 }
 
 /// Por qué no se entiende un group.json, sin el texto de serde_json, que puede repetir un valor
@@ -283,6 +422,40 @@ impl State {
             }
         }
         self.keys = keys.into_values().collect();
+        let mut browsers: BTreeMap<String, BrowserEntry> =
+            self.browsers.drain(..).map(|b| (b.id.clone(), b)).collect();
+        for b in &other.browsers {
+            match browsers.get(&b.id) {
+                Some(cur) if !newer(cur.at, cur.removed, b.at, b.removed) => {}
+                _ => {
+                    browsers.insert(b.id.clone(), b.clone());
+                    changed = true;
+                }
+            }
+        }
+        self.browsers = browsers.into_values().collect();
+        // La huella de cada navegador: la más reciente (la pone su equipo); solo de los vivos.
+        for t in &other.browser_tools {
+            if !live_browser(self, &t.browser, &t.machine) {
+                continue;
+            }
+            match self
+                .browser_tools
+                .iter_mut()
+                .find(|c| c.browser == t.browser)
+            {
+                Some(c) if (c.at, &c.hash) >= (t.at, &t.hash) => {}
+                Some(c) => {
+                    *c = t.clone();
+                    changed = true;
+                }
+                None => {
+                    self.browser_tools.push(t.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed |= drop_dead_stamps(self);
         changed
     }
 
@@ -761,6 +934,59 @@ impl Group {
         found
     }
 
+    /// Los navegadores del grupo, también las bajas.
+    pub fn browsers(&self) -> Vec<BrowserEntry> {
+        self.snapshot().browsers
+    }
+
+    /// Apunta (o renueva) un navegador con su nombre, en el equipo de clave `machine`.
+    pub fn set_browser(&self, id: &str, machine: &str, name: &str) {
+        self.change(|st| {
+            let at = after(st, id);
+            st.browsers.retain(|b| b.id != id);
+            st.browsers.push(BrowserEntry {
+                id: id.into(),
+                machine: machine.into(),
+                name: clean(name),
+                at,
+                removed: false,
+            });
+        });
+    }
+
+    /// Da de baja un navegador en el grupo. Devuelve si estaba vivo.
+    pub fn remove_browser(&self, id: &str) -> bool {
+        let mut found = false;
+        self.change(|st| {
+            let at = after(st, id);
+            if let Some(b) = st.browsers.iter_mut().find(|b| b.id == id && !b.removed) {
+                b.removed = true;
+                b.at = at;
+                found = true;
+            }
+            // Su lista deja de contar.
+            drop_dead_stamps(st);
+        });
+        found
+    }
+
+    /// La huella de la lista de herramientas que vale ahora en el grupo (`tools_winner`).
+    pub fn browser_tools(&self) -> Option<ToolsStamp> {
+        tools_winner(&self.state.lock().expect("grupo")).cloned()
+    }
+
+    /// Apunta la huella de la lista que acaba de mandar un navegador de aquí (sustituye la suya
+    /// de antes, sea de la versión que sea).
+    pub fn set_browser_tools(&self, mut stamp: ToolsStamp) {
+        self.change(|st| {
+            if let Some(cur) = st.browser_tools.iter().find(|c| c.browser == stamp.browser) {
+                stamp.at = stamp.at.max(cur.at.saturating_add(1));
+            }
+            st.browser_tools.retain(|c| c.browser != stamp.browser);
+            st.browser_tools.push(stamp);
+        });
+    }
+
     /// ¿Está autorizado en el grupo? Devuelve su nombre.
     pub fn device_name(&self, key: &[u8]) -> Option<String> {
         self.snapshot()
@@ -1201,6 +1427,23 @@ fn clock(st: &State, now: u64) -> u64 {
     now.max(seen)
 }
 
+/// La hora para un cambio del navegador `id`: ahora, o justo después de la que tiene si esa va
+/// por delante (de un equipo con el reloj adelantado). Así una baja o un nombre nuevo siempre
+/// ganan a lo que había, aunque el reloj de aquí vaya atrasado.
+fn after(st: &State, id: &str) -> u64 {
+    let cur = st
+        .browsers
+        .iter()
+        .find(|b| b.id == id)
+        .map_or(0, |b| b.at.saturating_add(1));
+    now_ms().max(cur)
+}
+
+/// ¿Es la baja de un navegador que ya se puede podar por vieja? Como las lápidas de las claves.
+fn old_browser_tomb(b: &BrowserEntry, now: u64) -> bool {
+    b.removed && b.at.saturating_add(KEY_TOMB_LIFE_MS) < now
+}
+
 /// ¿Es una lápida que ya se puede podar por vieja?
 fn old_tomb(k: &BoardKey, now: u64) -> bool {
     k.removed && k.at.saturating_add(KEY_TOMB_LIFE_MS) < now
@@ -1209,6 +1452,8 @@ fn old_tomb(k: &BoardKey, now: u64) -> bool {
 /// Poda las lápidas viejas y, si el llavero pasa de `MAX_KEY_ENTRIES`, las más viejas que
 /// sobren (por `at` y `kid`, para que todos los equipos poden las mismas).
 fn prune_tombstones(st: &mut State, now: u64) {
+    st.browsers.retain(|b| !old_browser_tomb(b, now));
+    drop_dead_stamps(st);
     st.keys.retain(|k| !old_tomb(k, now));
     let over = st.keys.len().saturating_sub(MAX_KEY_ENTRIES);
     if over > 0 {
@@ -1233,11 +1478,14 @@ fn without_old_tombs<'a>(
     now: u64,
 ) -> std::borrow::Cow<'a, State> {
     let skip = |k: &BoardKey| old_tomb(k, now) && !st.keys.iter().any(|x| x.kid == k.kid);
-    if !other.keys.iter().any(skip) {
+    let skip_browser =
+        |b: &BrowserEntry| old_browser_tomb(b, now) && !st.browsers.iter().any(|x| x.id == b.id);
+    if !other.keys.iter().any(skip) && !other.browsers.iter().any(skip_browser) {
         return other;
     }
     let mut other = other.into_owned();
     other.keys.retain(|k| !skip(k));
+    other.browsers.retain(|b| !skip_browser(b));
     std::borrow::Cow::Owned(other)
 }
 
@@ -1351,11 +1599,15 @@ mod tests {
             members: vec![member("wsl", 10, false)],
             devices: vec![device("iphone", 10, false), device("chrome", 20, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: vec![],
         };
         let b = State {
             members: vec![member("mac", 15, false)],
             devices: vec![device("iphone", 30, true), device("chrome", 20, true)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: vec![],
         };
         assert!(a.merge(&b));
         assert_eq!(a.live_members().count(), 2);
@@ -1368,6 +1620,8 @@ mod tests {
             members: vec![member("wsl", 10, false)],
             devices: vec![device("iphone", 10, false), device("chrome", 20, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: vec![],
         });
         assert_eq!(c, a);
         // Un emparejamiento posterior lo vuelve a autorizar.
@@ -1375,6 +1629,8 @@ mod tests {
             members: vec![],
             devices: vec![device("iphone", 40, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: vec![],
         }));
         assert!(a.device("iphone").is_some());
     }
@@ -1522,6 +1778,8 @@ mod tests {
             members: vec![member("mac", now_ms() + 1, false)],
             devices: vec![],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: vec![],
         };
         assert!(g.merge(&theirs));
         bumped(&mut rx, "merge con cambios");
@@ -1963,6 +2221,8 @@ mod tests {
             ],
             devices: vec![device("colado", later, false)],
             keys: vec![BoardKey::generate(later).unwrap()],
+            browsers: vec![],
+            browser_tools: vec![],
         };
         assert!(matches!(g.peer_state("k-mac"), Some(PeerState::Live(_))));
         assert!(matches!(
@@ -2288,6 +2548,98 @@ mod tests {
     /// Una lápida de más de 30 días se poda, y la que vuelve de otro equipo no entra (si no,
     /// cada sincronización la traería otra vez). La reciente se queda. Y una lápida vieja de una
     /// clave que sí tenemos entra igual (quita el secreto).
+    /// Un group.json de main 0.13.2 (sin navegadores) y uno con el formato viejo de esta rama
+    /// (`browser_tools` como un solo objeto) se leen sin perder el grupo: lo de los navegadores
+    /// que no se entiende se queda vacío.
+    #[test]
+    fn browser_fields_never_cost_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.json");
+        let base = serde_json::to_value(State {
+            members: vec![member("wsl", 10, false), member("mac", 11, false)],
+            devices: vec![device("iphone", 10, false)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(base.get("browsers").is_none() && base.get("browser_tools").is_none());
+        let bads = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".bad"))
+                .count()
+        };
+        // De main 0.13.2.
+        std::fs::write(&path, serde_json::to_vec_pretty(&base).unwrap()).unwrap();
+        let g = Group::load(path.clone(), [1u8; 32]);
+        assert_eq!(g.snapshot().members.len(), 2);
+        assert_eq!(g.snapshot().devices.len(), 1);
+        assert!(g.snapshot().browsers.is_empty());
+        // De la rama, con `browser_tools` como objeto y un navegador que no se entiende.
+        let mut old = base.clone();
+        old["browsers"] = serde_json::json!([
+            {"id": "b1", "machine": "m", "name": "Chrome", "at": 5, "removed": false},
+            {"id": 7}
+        ]);
+        old["browser_tools"] =
+            serde_json::json!({"hash": "h", "at": 1, "machine": "m", "version": "0.1.0"});
+        std::fs::write(&path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let g = Group::load(path.clone(), [1u8; 32]);
+        let st = g.snapshot();
+        assert_eq!(st.members.len(), 2);
+        assert_eq!(st.browsers.len(), 1);
+        assert_eq!(st.browsers[0].id, "b1");
+        assert!(st.browser_tools.is_empty());
+        // Y lo mismo por la red.
+        let theirs: State = serde_json::from_value(old).unwrap();
+        assert_eq!(theirs.members.len(), 2);
+        assert_eq!(bads(), 0);
+    }
+
+    /// La baja de un navegador gana a lo que había aunque eso venga de un reloj adelantado; las
+    /// bajas viejas se podan y no vuelven por la red.
+    #[test]
+    fn browser_removals_win_and_old_ones_go() {
+        let now = now_ms();
+        let dir = tempfile::tempdir().unwrap();
+        let g = Group::load(dir.path().join("group.json"), [1u8; 32]);
+        let entry = |id: &str, at: u64, removed: bool| BrowserEntry {
+            id: id.into(),
+            machine: "m".into(),
+            name: id.into(),
+            at,
+            removed,
+        };
+        let future = now + 3_600_000;
+        let st = State {
+            browsers: vec![entry("adelantado", future, false)],
+            ..Default::default()
+        };
+        assert!(g.merge(&st));
+        assert!(g.remove_browser("adelantado"));
+        let b = &g.browsers()[0];
+        assert!(b.removed && b.at > future);
+        // El otro equipo, al juntar, ve la baja.
+        let mut theirs = st.clone();
+        assert!(theirs.merge(&g.snapshot()));
+        assert!(theirs.browsers[0].removed);
+
+        let old = entry("viejo", now - 31 * DAY, true);
+        let st = State {
+            browsers: vec![old.clone(), entry("reciente", now - DAY, true)],
+            ..Default::default()
+        };
+        g.merge(&st);
+        g.tidy_board_keys();
+        let ids: Vec<String> = g.browsers().into_iter().map(|b| b.id).collect();
+        assert!(!ids.contains(&"viejo".to_owned()), "{ids:?}");
+        assert!(ids.contains(&"reciente".to_owned()));
+        assert!(!g.merge(&State {
+            browsers: vec![old],
+            ..Default::default()
+        }));
+    }
+
     #[test]
     fn old_tombstones_go_and_do_not_come_back() {
         let now = now_ms();

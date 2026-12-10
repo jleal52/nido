@@ -69,6 +69,7 @@ fn session(name: &str, cwd: &Path, claude: Option<ClaudeLink>) -> Session {
         alerts: vec![],
         provider: None,
         privileged: false,
+        browser: None,
     }
 }
 

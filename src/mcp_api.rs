@@ -1504,7 +1504,7 @@ impl IntoResponse for Fail {
 }
 
 /// El error que contestó otro equipo, con su código si es de error (400 a 599); si no, 502.
-fn peer_fail((code, msg): (u16, String)) -> Fail {
+pub(crate) fn peer_fail((code, msg): (u16, String)) -> Fail {
     let code = StatusCode::from_u16(code)
         .ok()
         .filter(|c| c.is_client_error() || c.is_server_error())
@@ -1606,6 +1606,10 @@ pub async fn peer_call(
     mut params: Value,
 ) -> e2e::PeerResult {
     let code = |f: Fail| (f.0.as_u16(), f.1);
+    // Los navegadores: listas, herramientas y trabajos con trozos (ver `browser.rs`).
+    if let Some(r) = crate::browser::peer_call(st, member, method, &params).await {
+        return r;
+    }
     // Las suscripciones: sus herramientas y los avisos que vuelven a la suscrita.
     if let Some(r) = crate::subscriptions::peer_call(st, member, method, &mut params).await {
         return r.map_err(code);
@@ -2018,13 +2022,13 @@ async fn own_claude(st: &AppState, id: &str, headers: &HeaderMap) -> Result<Clai
 
 /// Con el token principal (las sesiones van con el de la consola, no con el de un teléfono) y
 /// desde una sesión de aquí: cuál.
-async fn authorize(st: &AppState, headers: &HeaderMap) -> Result<Session, Fail> {
+pub(crate) async fn authorize(st: &AppState, headers: &HeaderMap) -> Result<Session, Fail> {
     main_token(st, headers)?;
     caller(st, headers).await
 }
 
 /// Con el token principal, el de la consola (no el de un teléfono).
-fn main_token(st: &AppState, headers: &HeaderMap) -> Result<(), Fail> {
+pub(crate) fn main_token(st: &AppState, headers: &HeaderMap) -> Result<(), Fail> {
     if let Some(token) = &st.token {
         let given = headers
             .get(header::AUTHORIZATION)
@@ -2816,6 +2820,7 @@ fn opened_session(
         alerts: vec![],
         provider: None,
         privileged: false,
+        browser: None,
     }
 }
 
@@ -3991,6 +3996,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let s = st.registry.lock().await.add(s).unwrap();
         (st, s)
@@ -4388,6 +4394,7 @@ mod tests {
             alerts: vec![],
             privileged,
             provider: None,
+            browser: None,
         }
     }
 

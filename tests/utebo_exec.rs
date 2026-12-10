@@ -39,6 +39,7 @@ fn session(name: &str, cwd: &Path, claude: bool, utebo: bool) -> Session {
             model: "glm".into(),
         }),
         privileged: false,
+        browser: None,
     }
 }
 

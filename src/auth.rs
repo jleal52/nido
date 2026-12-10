@@ -93,6 +93,24 @@ pub async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) ->
     if st.loopback_only && !header(h, header::HOST).is_some_and(host_is_loopback) {
         return (StatusCode::FORBIDDEN, tr("Host no permitido")).into_response();
     }
+    // El token de una extensión de navegador (`Scope::Browser`) solo llega a su WebSocket,
+    // también sin token principal (`--no-auth`).
+    if let Some(given) = bearer(h)
+        && !st.token.as_deref().is_some_and(|t| ct_eq(given, t))
+        && st
+            .phones
+            .lock()
+            .expect("teléfonos")
+            .by_token(given)
+            .is_some_and(|p| p.scope == crate::e2e::Scope::Browser)
+        && !browser_scope_allows(req.method(), path)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            tr("un navegador emparejado solo puede usar /api/v1/browser"),
+        )
+            .into_response();
+    }
     if let Some(token) = &st.token {
         let Some(given) = bearer(h) else {
             return unauthorized();
@@ -103,6 +121,11 @@ pub async fn guard(State(st): State<Arc<AppState>>, req: Request, next: Next) ->
         }
     }
     next.run(req).await
+}
+
+/// Lo único que puede pedir un navegador emparejado (`Scope::Browser`): abrir su WebSocket.
+pub fn browser_scope_allows(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && path == crate::browser::WS_PATH
 }
 
 #[cfg(test)]
@@ -116,5 +139,22 @@ mod tests {
         assert!(host_is_loopback("[::1]:7690"));
         assert!(!host_is_loopback("evil.com:7690"));
         assert!(!host_is_loopback("localhost.evil.com"));
+    }
+
+    #[test]
+    fn a_browser_only_reaches_its_websocket() {
+        use axum::http::Method;
+        assert!(browser_scope_allows(&Method::GET, "/api/v1/browser"));
+        for (m, p) in [
+            (Method::POST, "/api/v1/browser"),
+            (Method::GET, "/api/v1/browser/"),
+            (Method::GET, "/api/v1/browsers"),
+            (Method::GET, "/api/v1/sessions"),
+            (Method::GET, "/api/v1/board/keys"),
+            (Method::POST, "/api/v1/mcp/send"),
+            (Method::GET, "/api/v1/e2e"),
+        ] {
+            assert!(!browser_scope_allows(&m, p), "{m} {p}");
+        }
     }
 }
