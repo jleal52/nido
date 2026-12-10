@@ -144,6 +144,55 @@ pub struct ToolsFile {
     /// Cuándo llegó (ms).
     pub at: u64,
     pub tools: Value,
+    /// La versión de la extensión que la mandó.
+    #[serde(default)]
+    pub version: String,
+}
+
+impl ToolsFile {
+    /// Como `ToolsStamp::rank`.
+    pub fn rank(&self) -> (Vec<u64>, &str) {
+        (crate::group::version_key(&self.version), &self.hash)
+    }
+}
+
+/// Topes de la lista de herramientas de una extensión.
+pub const MAX_TOOLS: usize = 64;
+pub const MAX_TOOLS_BYTES: usize = 256 * 1024;
+
+/// ¿Vale la lista? Un array de hasta `MAX_TOOLS` herramientas con nombre `[a-z0-9_]{1,64}`,
+/// `inputSchema` objeto y descripción de texto (si la hay), en `MAX_TOOLS_BYTES` como mucho.
+pub fn check_tools(tools: &Value) -> Result<(), String> {
+    let Some(list) = tools.as_array() else {
+        return Err("no es una lista".into());
+    };
+    if list.len() > MAX_TOOLS {
+        return Err(format!("más de {MAX_TOOLS} herramientas"));
+    }
+    if tools.to_string().len() > MAX_TOOLS_BYTES {
+        return Err(format!("pasa de {} KB", MAX_TOOLS_BYTES / 1024));
+    }
+    let mut seen = HashSet::new();
+    for t in list {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+        let ok_name = (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !ok_name {
+            return Err(format!("nombre no válido: {name:?}"));
+        }
+        if !seen.insert(name) {
+            return Err(format!("{name} repetida"));
+        }
+        if !t.get("inputSchema").is_some_and(Value::is_object) {
+            return Err(format!("{name}: inputSchema no es un objeto"));
+        }
+        if t.get("description").is_some_and(|d| !d.is_string()) {
+            return Err(format!("{name}: la descripción no es texto"));
+        }
+    }
+    Ok(())
 }
 
 /// Los navegadores de este nido: sus conexiones, sus herramientas y los trabajos de otros equipos.
@@ -218,11 +267,11 @@ impl Browsers {
         self.tools_rev.subscribe()
     }
 
-    /// Guarda una lista nueva; `false` si ya era esa.
+    /// Guarda una lista nueva si gana a la que hay (`ToolsFile::rank`); `false` si no.
     pub fn set_tools(&self, file: ToolsFile) -> bool {
         {
             let mut cur = self.tools.lock().expect("herramientas");
-            if cur.as_ref().is_some_and(|c| c.hash == file.hash) {
+            if cur.as_ref().is_some_and(|c| c.rank() >= file.rank()) {
                 return false;
             }
             if let Ok(b) = serde_json::to_vec(&file)
@@ -427,15 +476,23 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
             .await;
         return;
     }
+    let version: String = hello
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(32)
+        .collect();
     // Quitado mientras tanto.
-    let still = st
-        .phones
-        .lock()
-        .expect("teléfonos")
-        .list()
-        .iter()
-        .any(|p| p.id == id && p.scope == Scope::Browser);
-    if !still {
+    let still = || {
+        st.phones
+            .lock()
+            .expect("teléfonos")
+            .list()
+            .iter()
+            .any(|p| p.id == id && p.scope == Scope::Browser)
+    };
+    if !still() {
         let _ = tx.send(Message::Text(unauthorized().into())).await;
         return;
     }
@@ -470,6 +527,17 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
             let _ = old.out.send(Out::Replaced);
         }
     }
+    // Quitado justo entre la comprobación y apuntarlo (el `kick` de `remove` no lo vio): fuera.
+    if !still() {
+        {
+            let mut conns = st.browsers.conns.lock().expect("conexiones");
+            if conns.get(&id).is_some_and(|c| c.generation == generation) {
+                conns.remove(&id);
+            }
+        }
+        let _ = tx.send(Message::Text(unauthorized().into())).await;
+        return;
+    }
     st.browsers.connected_rev.send_modify(|r| *r += 1);
     let mut last = tokio::time::Instant::now();
     loop {
@@ -479,7 +547,7 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
                 last = tokio::time::Instant::now();
                 match m {
                     Message::Text(text) => {
-                        if let Some(reply) = on_text(&st, &pending, &text) {
+                        if let Some(reply) = on_text(&st, &pending, &version, &text) {
                             let _ = tx.send(Message::Text(reply.into())).await;
                         }
                     }
@@ -519,7 +587,7 @@ fn unauthorized() -> String {
 }
 
 /// Un mensaje de texto de la extensión; lo que haya que contestarle.
-fn on_text(st: &AppState, pending: &Pending, text: &str) -> Option<String> {
+fn on_text(st: &AppState, pending: &Pending, version: &str, text: &str) -> Option<String> {
     if text.len() > MAX_RESULT {
         // Solo se mira de quién es, para decírselo a la sesión.
         if let Ok(h) = serde_json::from_str::<Head>(text)
@@ -538,8 +606,9 @@ fn on_text(st: &AppState, pending: &Pending, text: &str) -> Option<String> {
         Some("ping") => Some(json!({"type": "pong"}).to_string()),
         Some("tool_list") => {
             let tools = v.get("tools").cloned().unwrap_or(Value::Null);
-            if tools.is_array() {
-                tools_arrived(st, tools);
+            match check_tools(&tools) {
+                Ok(()) => tools_arrived(st, tools, version),
+                Err(e) => eprintln!("nido: lista de herramientas del navegador no válida: {e}"),
             }
             None
         }
@@ -557,21 +626,32 @@ fn on_text(st: &AppState, pending: &Pending, text: &str) -> Option<String> {
     }
 }
 
-/// Llegó una lista de herramientas de una extensión de aquí: si es otra, se guarda y se cuenta
-/// su huella al grupo.
-fn tools_arrived(st: &AppState, tools: Value) {
+/// Llegó una lista de herramientas (ya comprobada) de una extensión de aquí: si gana a la que
+/// hay, se guarda y, si gana también a la del grupo, se cuenta su huella.
+fn tools_arrived(st: &AppState, tools: Value, version: &str) {
     let hash = tools_hash(&tools);
     let at = crate::group::now_ms();
-    if st.browsers.set_tools(ToolsFile {
+    let file = ToolsFile {
         hash: hash.clone(),
         at,
         tools,
-    }) {
-        st.group.set_browser_tools(ToolsStamp {
-            hash,
-            at,
-            machine: st.group.own_key.clone(),
-        });
+        version: version.to_owned(),
+    };
+    if !st.browsers.set_tools(file) {
+        return;
+    }
+    let stamp = ToolsStamp {
+        hash,
+        at,
+        machine: st.group.own_key.clone(),
+        version: version.to_owned(),
+    };
+    if st
+        .group
+        .browser_tools()
+        .is_none_or(|cur| stamp.rank() > cur.rank())
+    {
+        st.group.set_browser_tools(stamp);
         st.group_changed();
     }
 }
@@ -868,10 +948,7 @@ pub async fn sync_tools(st: &AppState) {
         return;
     };
     let ours = st.browsers.tools();
-    if ours
-        .as_ref()
-        .is_some_and(|t| t.hash == stamp.hash || t.at >= stamp.at)
-    {
+    if ours.as_ref().is_some_and(|t| t.rank() >= stamp.rank()) {
         return;
     }
     if stamp.machine == st.group.own_key {
@@ -886,7 +963,12 @@ pub async fn sync_tools(st: &AppState) {
         return;
     };
     match fetch_tools(st, &m).await {
-        Ok(file) if file.hash == tools_hash(&file.tools) => {
+        Ok(file)
+            if file.hash == stamp.hash
+                && file.hash == tools_hash(&file.tools)
+                && file.version == stamp.version
+                && check_tools(&file.tools).is_ok() =>
+        {
             st.browsers.set_tools(file);
         }
         Ok(_) => eprintln!("nido: la lista de herramientas de {} no cuadra", m.name),
@@ -1723,6 +1805,61 @@ mod tests {
             job_reply(Some(&big)),
             json!({"done": true, "size": big.len()})
         );
+    }
+
+    /// Lo que se acepta como lista de herramientas.
+    #[test]
+    fn a_tool_list_is_checked() {
+        let tool = |name: &str| json!({"name": name, "description": "d", "inputSchema": {}});
+        assert!(check_tools(&json!([tool("navigate"), tool("tabs_context_mcp")])).is_ok());
+        assert!(check_tools(&json!({"a": 1})).is_err());
+        for bad in ["", "Navigate", "a-b", "a b", &"x".repeat(65)] {
+            assert!(check_tools(&json!([tool(bad)])).is_err(), "{bad:?}");
+        }
+        assert!(check_tools(&json!([tool("a"), tool("a")])).is_err());
+        assert!(check_tools(&json!([{"name": "a", "inputSchema": "x"}])).is_err());
+        assert!(check_tools(&json!([{"name": "a"}])).is_err());
+        assert!(check_tools(&json!([{"name": "a", "inputSchema": {}, "description": 3}])).is_err());
+        let many: Vec<Value> = (0..=MAX_TOOLS).map(|i| tool(&format!("t{i}"))).collect();
+        assert!(check_tools(&json!(many)).is_err());
+        let big =
+            json!([{"name": "a", "inputSchema": {}, "description": "x".repeat(MAX_TOOLS_BYTES)}]);
+        assert!(check_tools(&big).is_err());
+    }
+
+    /// Gana la lista de la extensión de versión mayor (y a igual versión, la de huella mayor),
+    /// sin mirar la hora; y la de aquí no vuelve atrás.
+    #[test]
+    fn the_newest_extension_wins_the_tool_list() {
+        let stamp = |version: &str, hash: &str, at: u64| ToolsStamp {
+            hash: hash.into(),
+            at,
+            machine: "m".into(),
+            version: version.into(),
+        };
+        assert!(stamp("0.10.0", "a", 1).rank() > stamp("0.9.9", "z", 9_999).rank());
+        assert!(stamp("1.0.0", "b", 1).rank() > stamp("1.0.0", "a", 9_999).rank());
+        let mut a = crate::group::State::default();
+        let mut b = crate::group::State::default();
+        a.browser_tools = Some(stamp("0.2.0", "a", 1));
+        b.browser_tools = Some(stamp("0.1.0", "b", 9_999));
+        assert!(!a.merge(&b));
+        assert!(b.merge(&a));
+        assert_eq!(b.browser_tools.as_ref().unwrap().version, "0.2.0");
+
+        let dir = tempfile::tempdir().unwrap();
+        let browsers = Browsers::load(dir.path().join("browser_tools.json"));
+        let file = |version: &str, tools: Value| ToolsFile {
+            hash: tools_hash(&tools),
+            at: 1,
+            tools,
+            version: version.into(),
+        };
+        assert!(browsers.set_tools(file("0.2.0", json!([1]))));
+        assert!(!browsers.set_tools(file("0.1.0", json!([2]))));
+        assert!(!browsers.set_tools(file("0.2.0", json!([1]))));
+        assert!(browsers.set_tools(file("0.3.0", json!([3]))));
+        assert_eq!(browsers.tools().unwrap().tools, json!([3]));
     }
 
     #[test]

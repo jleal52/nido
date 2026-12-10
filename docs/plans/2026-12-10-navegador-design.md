@@ -148,6 +148,13 @@ JSON por el WebSocket, un objeto por mensaje de texto.
   y la lista no cabe con holgura. Así una sesión que arranca sin ningún navegador conectado ya
   las ve. Si llega una lista distinta, se guarda y `nido mcp-browser` avisa con
   `notifications/tools/list_changed`.
+- La lista se comprueba al llegar (y al traerla de otro equipo): hasta 64 herramientas y 256 KB,
+  nombres `[a-z0-9_]{1,64}` sin repetir, `inputSchema` objeto; si no, se descarta. Gana la de la
+  extensión de **versión mayor** (la del `hello`) y, a igual versión, la de huella mayor; no se
+  mira la hora, así que el reloj de otro equipo no fija una lista vieja y dos extensiones de
+  versiones distintas no se turnan. Lo traído de otro equipo tiene que tener la huella y la
+  versión anunciadas. (Si se baja de versión la extensión, la lista de la mayor se queda hasta
+  que llegue otra mayor.)
 - **Las de nido**:
   - `list_connected_browsers`: los del grupo, con id, nombre, equipo, conectado o no, y cuál es
     el elegido por esta sesión.

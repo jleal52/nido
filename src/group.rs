@@ -253,6 +253,26 @@ pub struct ToolsStamp {
     pub hash: String,
     pub at: u64,
     pub machine: String,
+    /// La versión de la extensión que la mandó.
+    #[serde(default)]
+    pub version: String,
+}
+
+impl ToolsStamp {
+    /// Qué lista gana en el grupo: la de la extensión de versión mayor y, a igual versión, la de
+    /// huella mayor. Sin la hora: el reloj de un equipo atrasado o adelantado no fija una lista
+    /// vieja, y dos extensiones de versiones distintas no se turnan.
+    pub fn rank(&self) -> (Vec<u64>, &str) {
+        (version_key(&self.version), &self.hash)
+    }
+}
+
+/// Una versión como `1.2.10`, para compararla por números (lo que no es número cuenta 0).
+pub fn version_key(v: &str) -> Vec<u64> {
+    v.split(['.', '-', '+'])
+        .take(4)
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
 }
 
 /// Por qué no se entiende un group.json, sin el texto de serde_json, que puede repetir un valor
@@ -331,7 +351,7 @@ impl State {
             let later = self
                 .browser_tools
                 .as_ref()
-                .is_none_or(|cur| (t.at, &t.hash) > (cur.at, &cur.hash));
+                .is_none_or(|cur| t.rank() > cur.rank());
             if later {
                 self.browser_tools = Some(t.clone());
                 changed = true;
