@@ -284,7 +284,12 @@ pub fn parse_target(result: &Value) -> Result<Target, Value> {
     if is_error(result) {
         return Err(result.clone());
     }
-    let bad = || Err(crate::browser::text_result(BAD_TARGET, true));
+    let bad = || {
+        Err(crate::browser::text_result(
+            &crate::i18n::tr(BAD_TARGET),
+            true,
+        ))
+    };
     let Ok(v) = serde_json::from_str::<Value>(first_text(result)) else {
         return bad();
     };
@@ -295,7 +300,10 @@ pub fn parse_target(result: &Value) -> Result<Target, Value> {
         _ => None,
     };
     let Some(kind) = kind else {
-        return Err(crate::browser::text_result(NOT_FIELD, true));
+        return Err(crate::browser::text_result(
+            &crate::i18n::tr(NOT_FIELD),
+            true,
+        ));
     };
     let (origin, url) = (s("origin"), s("url"));
     let top_origin = if s("top_origin").is_empty() {

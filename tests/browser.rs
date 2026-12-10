@@ -360,6 +360,72 @@ struct Extension {
     welcome: Value,
 }
 
+/// La parte de secretos de la extensión de mentira: su clave privada, lo que abrió y si la
+/// próxima escritura contesta `secret_key_stale`.
+struct Keyed {
+    private: [u8; 32],
+    browser_id: Mutex<String>,
+    opened: Mutex<Vec<Value>>,
+    /// Cuántas escrituras más contestan `secret_key_stale`.
+    stale: std::sync::atomic::AtomicUsize,
+}
+
+impl Keyed {
+    fn new(seed: u8) -> Arc<Self> {
+        Arc::new(Self {
+            private: [seed; 32],
+            browser_id: Mutex::new(String::new()),
+            opened: Mutex::new(Vec::new()),
+            stale: Default::default(),
+        })
+    }
+
+    fn public(&self) -> [u8; 32] {
+        *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(self.private)).as_bytes()
+    }
+
+    fn hello_key(&self) -> Value {
+        use sha2::Digest;
+        let public = self.public();
+        json!({"alg": "x25519-hkdf-sha256-aes256gcm", "pub": B64URL.encode(public),
+            "kid": B64URL.encode(&sha2::Sha256::digest(public)[..8])})
+    }
+
+    /// Abre el sobre de un `tool_call` como haría la extensión (con WebCrypto).
+    fn open(&self, sealed: &Value, call_id: u64) -> Option<Value> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        let me = x25519_dalek::StaticSecret::from(self.private);
+        let epk: [u8; 32] = B64URL
+            .decode(sealed["epk"].as_str()?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        let shared = me.diffie_hellman(&x25519_dalek::PublicKey::from(epk));
+        let mut salt = epk.to_vec();
+        salt.extend_from_slice(&self.public());
+        let mut key = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&salt), shared.as_bytes())
+            .expand(b"nido-secret-v1", &mut key)
+            .ok()?;
+        let aad = format!(
+            "nido-secret-v1|{}|{call_id}",
+            self.browser_id.lock().unwrap()
+        );
+        let nonce = B64URL.decode(sealed["nonce"].as_str()?).ok()?;
+        let ct = B64URL.decode(sealed["ct"].as_str()?).ok()?;
+        let plain = aes_gcm::Aes256Gcm::new((&key).into())
+            .decrypt(
+                aes_gcm::Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+}
+
 const TOOLS: &str = r#"[
     {"name": "navigate", "description": "Go to a URL", "inputSchema": {"type": "object",
         "properties": {"url": {"type": "string"}}, "required": ["url"]}},
@@ -375,19 +441,37 @@ impl Extension {
     }
 
     /// Con esa versión en el `hello` y, si se da, esa lista de herramientas.
-    async fn start_as(mut ws: Ws, version: &str, tools: Option<Value>) -> Self {
-        ws.send(Message::Text(
-            json!({"type": "hello", "browser_id": "id-de-la-extension", "name": "Chrome",
-                "os": "linux", "ua": "prueba", "version": version})
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
+    async fn start_as(ws: Ws, version: &str, tools: Option<Value>) -> Self {
+        Self::start_full(ws, version, tools, None).await
+    }
+
+    /// Con una clave para los secretos en el `hello`.
+    async fn start_keyed(ws: Ws, keyed: Arc<Keyed>) -> Self {
+        let list = serde_json::from_str(TOOLS).unwrap();
+        Self::start_full(ws, "0.2.0", Some(list), Some(keyed)).await
+    }
+
+    async fn start_full(
+        mut ws: Ws,
+        version: &str,
+        tools: Option<Value>,
+        keyed: Option<Arc<Keyed>>,
+    ) -> Self {
+        let mut hello = json!({"type": "hello", "browser_id": "id-de-la-extension",
+            "name": "Chrome", "os": "linux", "ua": "prueba", "version": version});
+        if let Some(k) = &keyed {
+            hello["secret_key"] = k.hello_key();
+        }
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
         let welcome = match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t).unwrap(),
             other => panic!("sin welcome: {other:?}"),
         };
+        if let Some(k) = &keyed {
+            *k.browser_id.lock().unwrap() = welcome["browser_id"].as_str().unwrap().to_owned();
+        }
         if let Some(list) = tools {
             ws.send(Message::Text(
                 json!({"type": "tool_list", "tools": list})
@@ -410,6 +494,7 @@ impl Extension {
         });
         {
             let (seen, closed, send) = (seen.clone(), closed.clone(), send.clone());
+            let keyed = keyed.clone();
             tokio::spawn(async move {
                 while let Some(Ok(m)) = rx.next().await {
                     let Message::Text(t) = m else {
@@ -422,7 +507,7 @@ impl Extension {
                     seen.lock().unwrap().push(v.clone());
                     if v["type"] == "tool_call" {
                         let send = send.clone();
-                        tokio::spawn(answer(v, send));
+                        tokio::spawn(answer(v, send, keyed.clone()));
                     }
                 }
                 closed.notify_waiters();
@@ -460,7 +545,7 @@ impl Extension {
 }
 
 /// Lo que contesta la extensión de mentira a cada herramienta.
-async fn answer(call: Value, send: mpsc::UnboundedSender<Message>) {
+async fn answer(call: Value, send: mpsc::UnboundedSender<Message>, keyed: Option<Arc<Keyed>>) {
     let id = call["id"].clone();
     let input = &call["input"];
     let reply = |content: Value, is_error: bool| {
@@ -493,6 +578,52 @@ async fn answer(call: Value, send: mpsc::UnboundedSender<Message>) {
         }
         // Devuelve el tamaño y la huella de lo que le llegó.
         "echo" => reply(text(format!("{}", input.to_string().len())), false),
+        // El campo: «pw», de contraseña; «user», de usuario; «plain», de nada.
+        "secret_target" => {
+            let kind = match input["ref"].as_str() {
+                Some("pw") => json!("password"),
+                Some("user") => json!("username"),
+                Some("plain") => Value::Null,
+                _ => {
+                    let _ = send.send(reply(text("no such field".into()), true));
+                    return;
+                }
+            };
+            let target = json!({"origin": "https://login.example.com",
+                "url": "https://login.example.com/session", "top_origin": "https://login.example.com",
+                "top_url": "https://login.example.com/session", "title": "Entrar",
+                "field": {"tag": "input", "type": "password", "name": "p", "id": "p",
+                    "autocomplete": "current-password", "label": "Clave", "kind": kind}});
+            reply(text(target.to_string()), false)
+        }
+        "fill_secret" => {
+            let Some(k) = keyed else {
+                let _ = send.send(reply(text("no keys".into()), true));
+                return;
+            };
+            let stale = k
+                .stale
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if stale {
+                let _ = send.send(reply(
+                    text("secret_key_stale: the key changed".into()),
+                    true,
+                ));
+                return;
+            }
+            match k.open(&input["sealed"], id.as_u64().unwrap()) {
+                Some(plain) => {
+                    k.opened.lock().unwrap().push(plain);
+                    reply(text("typed".into()), false)
+                }
+                None => reply(text("cannot open".into()), true),
+            }
+        }
         other => reply(text(format!("no sé {other}")), true),
     };
     let _ = send.send(msg);
@@ -503,6 +634,16 @@ async fn paired_extension(
     st: &Arc<AppState>,
     addr: SocketAddr,
     tools: bool,
+) -> (Device, String, String, Tunnel, Extension) {
+    paired_with(st, addr, tools, None).await
+}
+
+/// Lo mismo, con una clave para los secretos (y la lista de siempre).
+async fn paired_with(
+    st: &Arc<AppState>,
+    addr: SocketAddr,
+    tools: bool,
+    keyed: Option<Arc<Keyed>>,
 ) -> (Device, String, String, Tunnel, Extension) {
     let (code, r) = request(
         addr,
@@ -523,7 +664,10 @@ async fn paired_extension(
         .await
         .expect("conecta");
     let ws = tunnel.browser_ws(&token).await.expect("websocket");
-    let ext = Extension::start(ws, tools).await;
+    let ext = match keyed {
+        Some(k) => Extension::start_keyed(ws, k).await,
+        None => Extension::start(ws, tools).await,
+    };
     let id = ext.welcome["browser_id"].as_str().unwrap().to_owned();
     (dev, token, id, tunnel, ext)
 }
@@ -1491,4 +1635,378 @@ async fn a_browser_out_of_reach_fails_at_once() {
     assert_eq!(code, 409, "{r}");
     assert!(r["error"].as_str().unwrap().contains("hub"), "{r}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+// ---------- Secretos para el navegador ----------
+
+const VALUE: &str = "correct horse battery staple";
+const ORIGIN: &str = "https://login.example.com";
+
+/// Un teléfono emparejado (el que contesta las preguntas): su token.
+fn phone(st: &AppState) -> String {
+    let key = [9u8; 32];
+    st.group.add_device(&key, "tel");
+    st.phones
+        .lock()
+        .unwrap()
+        .add(&key, "tel", None)
+        .unwrap()
+        .token
+}
+
+/// Una sesión «en marcha»: un socket de guardián que acepta conexiones (es lo que mira
+/// `launch::is_alive`). La pregunta de una sesión que no vive se cierra.
+async fn live_session(st: &AppState, name: &str) -> (String, std::os::unix::net::UnixListener) {
+    let id = session(st, name).await;
+    let sock = st.paths.socket(&id);
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    assert!(nido::launch::is_alive(&st.paths, &id));
+    (id, l)
+}
+
+/// La pregunta que espera la sesión, cuando llegue.
+async fn asked(st: &AppState, sid: &str) -> nido::browser_secrets::AskView {
+    for _ in 0..400 {
+        if let Some(v) = st.browser_asks.view_for(sid) {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no llega la pregunta");
+}
+
+fn fill_in(
+    addr: SocketAddr,
+    sid: &str,
+    field: &str,
+    secret: &str,
+) -> tokio::task::JoinHandle<(u16, Value)> {
+    let input = json!({"tabId": 1, "ref": field, "secret": secret});
+    let sid = sid.to_owned();
+    tokio::spawn(async move { call(addr, &sid, "fill_secret", input, None).await })
+}
+
+async fn answer_ask(addr: SocketAddr, token: &str, sid: &str, body: Value) -> (u16, Value) {
+    let path = format!("/api/v1/sessions/{sid}/browser-secret");
+    request(addr, token, "POST", &path, None, Some(body)).await
+}
+
+fn fills(ext: &Extension) -> Vec<Value> {
+    ext.seen("tool_call")
+        .into_iter()
+        .filter(|c| c["tool"] == "fill_secret")
+        .collect()
+}
+
+fn opened(k: &Keyed) -> Vec<Value> {
+    k.opened.lock().unwrap().clone()
+}
+
+fn plain(name: &str, kind: &str) -> Value {
+    json!({"v": 1, "name": name, "value": VALUE, "origins": [ORIGIN], "fields": [kind]})
+}
+
+/// El camino entero en un equipo: pide valor y aprobación, sella, la extensión abre el sobre; la
+/// segunda vez, sin preguntar; otro tipo de campo, solo la aprobación. La sesión nunca ve el valor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_is_typed_without_the_session_seeing_it() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let keyed = Keyed::new(7);
+    let (_dev, btoken, id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    let tel = phone(&st);
+    let (sid, _holder) = live_session(&st, "deploy").await;
+
+    // Lo interno de los secretos no se llama desde una sesión.
+    let (code, r) = call(
+        addr,
+        &sid,
+        "secret_target",
+        json!({"tabId": 1, "ref": "pw"}),
+        None,
+    )
+    .await;
+    assert_eq!(code, 400, "{r}");
+    let batch = json!({"actions": [{"tool": "navigate"}, {"tool": "fill_secret"}]});
+    let (code, r) = call(addr, &sid, "browser_batch", batch, None).await;
+    assert_eq!(code, 400, "{r}");
+    assert!(ext.seen("tool_call").is_empty());
+
+    let pending = fill_in(addr, &sid, "pw", "example-login");
+    let ask = asked(&st, &sid).await;
+    let view = serde_json::to_value(&ask).unwrap();
+    assert_eq!(view["new"], true, "{view}");
+    assert_eq!(view["name"], "example-login");
+    assert_eq!(view["origin"], ORIGIN);
+    assert_eq!(view["url"], "https://login.example.com/session");
+    assert!(view.get("top_url").is_none(), "{view}");
+    assert_eq!(view["title"], "Entrar");
+    assert_eq!(view["field"], json!({"kind": "password", "label": "Clave"}));
+    assert_eq!(view["browser"]["id"], id.as_str());
+    assert_eq!(view["session"]["name"], "deploy");
+    assert_eq!(view["session"]["id"], sid.as_str());
+    // También en la lista de sesiones.
+    let (_, sessions) = request(addr, TOKEN, "GET", "/api/v1/sessions", None, None).await;
+    assert!(sessions.to_string().contains(&ask.id), "{sessions}");
+
+    // Ni el token principal (el de las sesiones) ni el del navegador contestan.
+    let yes = json!({"ask": ask.id, "approve": true, "value": VALUE});
+    for t in [TOKEN, btoken.as_str()] {
+        let (code, r) = answer_ask(addr, t, &sid, yes.clone()).await;
+        assert!(refused(code), "{code} {r}");
+    }
+    // Es nuevo: hace falta el valor.
+    let (code, r) = answer_ask(addr, &tel, &sid, json!({"ask": ask.id, "approve": true})).await;
+    assert_eq!(code, 400, "{r}");
+    let (code, r) = answer_ask(addr, &tel, &sid, yes.clone()).await;
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = answer_ask(addr, &tel, &sid, yes.clone()).await;
+    assert_eq!(code, 404, "la primera vale: {r}");
+
+    let (code, r) = pending.await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], false, "{r}");
+    assert!(r.to_string().contains("Wrote secret"), "{r}");
+    assert!(!r.to_string().contains(VALUE));
+    let f = fills(&ext);
+    assert_eq!(f.len(), 1);
+    let cid = f[0]["id"].as_u64().unwrap();
+    assert!(nido::browser_secrets::SEALED_IDS.contains(&cid), "{cid}");
+    assert!(!f[0].to_string().contains(VALUE));
+    assert_eq!(f[0]["input"]["secret"], "example-login");
+    assert_eq!(opened(&keyed), vec![plain("example-login", "password")]);
+
+    // La segunda vez, sin preguntar.
+    let (code, r) = fill_in(addr, &sid, "pw", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], false, "{r}");
+    assert_eq!(opened(&keyed).len(), 2);
+    assert_ne!(fills(&ext)[1]["id"], f[0]["id"]);
+
+    // Ni la lista ni el disco de la API enseñan el valor.
+    let (_, list) = request(addr, TOKEN, "GET", "/api/v1/browser-secrets", None, None).await;
+    assert!(!list.to_string().contains(VALUE), "{list}");
+    assert_eq!(list["secrets"][0]["name"], "example-login");
+    assert_eq!(list["secrets"][0]["approvals"][0]["origin"], ORIGIN);
+
+    // Un campo de usuario del mismo secreto: solo la aprobación.
+    let pending = fill_in(addr, &sid, "user", "example-login");
+    let ask = asked(&st, &sid).await;
+    assert!(!ask.new);
+    let (code, r) = answer_ask(
+        addr,
+        &tel,
+        &sid,
+        json!({"ask": ask.id, "approve": true, "value": "x"}),
+    )
+    .await;
+    assert_eq!(code, 400, "sobra el valor: {r}");
+    let (code, r) = answer_ask(addr, &tel, &sid, json!({"ask": ask.id, "approve": true})).await;
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = pending.await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(opened(&keyed)[2], plain("example-login", "username"));
+
+    // Olvidar el origen y borrar.
+    let path = "/api/v1/browser-secrets/example-login?origin=https%3A%2F%2Flogin.example.com";
+    let (code, r) = request(addr, TOKEN, "DELETE", path, None, None).await;
+    assert_eq!(code, 200, "{r}");
+    let (_, list) = request(addr, TOKEN, "GET", "/api/v1/browser-secrets", None, None).await;
+    assert_eq!(list["secrets"][0]["approvals"], json!([]), "{list}");
+    let (code, _) = request(
+        addr,
+        TOKEN,
+        "DELETE",
+        "/api/v1/browser-secrets/example-login",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (_, list) = request(addr, TOKEN, "GET", "/api/v1/browser-secrets", None, None).await;
+    assert_eq!(list["secrets"], json!([]));
+}
+
+/// Un campo que no es de secretos, sin preguntar; un secreto que el usuario rechaza; y una
+/// extensión sin clave, sin preguntar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_is_refused_without_asking_or_by_the_user() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(&tmp.path().join("a")).await;
+    let keyed = Keyed::new(8);
+    let (_dev, _t, _id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    let tel = phone(&st);
+    let (sid, _holder) = live_session(&st, "deploy").await;
+
+    // kind null: error al momento, sin pregunta.
+    let (code, r) = fill_in(addr, &sid, "plain", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(r.to_string().contains("one-time-code"), "{r}");
+    assert!(st.browser_asks.view_for(&sid).is_none());
+    // El error de la extensión, tal cual.
+    let (code, r) = fill_in(addr, &sid, "nada", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert!(r.to_string().contains("no such field"), "{r}");
+    // Un nombre que no vale, sin llegar al navegador.
+    let n = ext.seen("tool_call").len();
+    let (code, r) = fill_in(addr, &sid, "pw", "Con Espacio").await.unwrap();
+    assert_eq!(code, 400, "{r}");
+    assert_eq!(ext.seen("tool_call").len(), n);
+
+    // El usuario rechaza.
+    let pending = fill_in(addr, &sid, "pw", "otro");
+    let ask = asked(&st, &sid).await;
+    // Otra sesión que pide el mismo secreto mientras: ya espera al usuario.
+    let (sid2, _holder2) = live_session(&st, "otra").await;
+    let (code, r) = fill_in(addr, &sid2, "pw", "otro").await.unwrap();
+    assert_eq!(code, 409, "{r}");
+    let (code, r) = answer_ask(addr, &tel, &sid, json!({"ask": ask.id, "reject": true})).await;
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = pending.await.unwrap();
+    assert_eq!(code, 403, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("did not approve"),
+        "{r}"
+    );
+    assert!(fills(&ext).is_empty());
+    assert!(st.browser_secrets.list().is_empty());
+
+    // Una extensión sin clave: no admite secretos, y no se pregunta.
+    let (st2, addr2) = nido(&tmp.path().join("b")).await;
+    let (_d2, _t2, _i2, _tn2, ext2) = paired_extension(&st2, addr2, true).await;
+    phone(&st2);
+    let sid = session(&st2, "deploy").await;
+    let (code, r) = fill_in(addr2, &sid, "pw", "example-login").await.unwrap();
+    assert_eq!(code, 409, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("nido-chrome"), "{r}");
+    assert!(ext2.seen("tool_call").is_empty());
+}
+
+/// La extensión dice `secret_key_stale`: nido vuelve a sellar (otro id) y reintenta una vez.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_key_is_sealed_again_once() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let keyed = Keyed::new(9);
+    let (_dev, _t, _id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    st.browser_secrets
+        .create(
+            "example-login",
+            VALUE,
+            ORIGIN,
+            nido::browser_secrets::Kind::Password,
+            1,
+        )
+        .unwrap();
+    let sid = session(&st, "deploy").await;
+    keyed.stale.store(1, std::sync::atomic::Ordering::SeqCst);
+    let (code, r) = fill_in(addr, &sid, "pw", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], false, "{r}");
+    let f = fills(&ext);
+    assert_eq!(f.len(), 2);
+    assert_ne!(f[0]["id"], f[1]["id"]);
+    assert_ne!(
+        f[0]["input"]["sealed"]["epk"],
+        f[1]["input"]["sealed"]["epk"]
+    );
+    assert_eq!(opened(&keyed), vec![plain("example-login", "password")]);
+    // Si sigue sin valer, el error, sin un tercer intento.
+    keyed.stale.store(2, std::sync::atomic::Ordering::SeqCst);
+    let (code, r) = fill_in(addr, &sid, "pw", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(r.to_string().contains("secret_key_stale"), "{r}");
+    assert_eq!(fills(&ext).len(), 4);
+    assert_eq!(opened(&keyed).len(), 1);
+}
+
+/// La sesión en A y el navegador en B: A pregunta y sella con la clave que le da B; B solo pasa
+/// el sobre (con el id que eligió A) y nunca guarda nada.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, a_addr) = nido(&tmp.path().join("a")).await;
+    let (b, b_addr) = nido(&tmp.path().join("b")).await;
+    hub_id(&a, "a-id");
+    hub_id(&b, "b-id");
+    let member = |id: &str, st: &AppState, name: &str| Member {
+        id: id.into(),
+        key: B64.encode(st.identity().public),
+        name: name.into(),
+        at: 0,
+        removed: false,
+    };
+    let (ma, mb) = (
+        member("a-id", &a, "equipo-a"),
+        member("b-id", &b, "equipo-b"),
+    );
+    for st in [&a, &b] {
+        st.group.add_member(&ma.id, &ma.key, &ma.name);
+        st.group.add_member(&mb.id, &mb.key, &mb.name);
+    }
+    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let link =
+        |to: Arc<AppState>, from: Member, methods: Arc<Mutex<Vec<String>>>| -> server::PeerLink {
+            Box::new(move |_m: Member, method: String, params: Value| {
+                let (to, from, methods) = (to.clone(), from.clone(), methods.clone());
+                Box::pin(async move {
+                    methods.lock().unwrap().push(method.clone());
+                    let params = serde_json::from_str(&params.to_string()).unwrap();
+                    nido::mcp_api::peer_call(&to, &from, &method, params).await
+                })
+            })
+        };
+    assert!(a.set_peer_link(link(b.clone(), ma.clone(), methods.clone())));
+    assert!(b.set_peer_link(link(a.clone(), mb.clone(), methods.clone())));
+
+    let keyed = Keyed::new(10);
+    let (_dev, _t, id, _tunnel, ext) = paired_with(&b, b_addr, true, Some(keyed.clone())).await;
+    wait_until(|| b.group.browser_tools().is_some()).await;
+    a.group.merge(&b.group.snapshot());
+    let tel = phone(&a);
+    let (sid, _holder) = live_session(&a, "deploy").await;
+
+    let pending = fill_in(a_addr, &sid, "pw", "example-login");
+    let ask = asked(&a, &sid).await;
+    assert_eq!(ask.browser.id, id);
+    assert_eq!(ask.browser.machine, "equipo-b");
+    let (code, r) = answer_ask(
+        a_addr,
+        &tel,
+        &sid,
+        json!({"ask": ask.id, "approve": true, "value": VALUE}),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = pending.await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], false, "{r}");
+    assert_eq!(opened(&keyed), vec![plain("example-login", "password")]);
+    let f = fills(&ext);
+    assert_eq!(f.len(), 1);
+    assert!(nido::browser_secrets::SEALED_IDS.contains(&f[0]["id"].as_u64().unwrap()));
+    assert!(
+        f[0]["session"].as_str().unwrap().starts_with("a-id/"),
+        "{}",
+        f[0]
+    );
+    assert!(
+        methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "browser_secret_key")
+    );
+    // El secreto vive en A; B no guarda nada.
+    assert_eq!(a.browser_secrets.list().len(), 1);
+    assert!(b.browser_secrets.list().is_empty());
+    // Lo que pasó por el enlace entre equipos nunca llevó el valor: solo el sobre.
+    // (`methods` solo guarda los nombres; el sobre ya se comprobó arriba.)
 }
