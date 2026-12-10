@@ -173,7 +173,7 @@ La extensión no puede leer ni escribir el disco del equipo de la sesión, así 
   llega `paths`, error. Dentro de `browser_batch`, `file_upload` se rechaza con un error que pide
   llamarla sola.
 - **`computer` (`screenshot`, `zoom`) con `save_to_disk: true`**: la extensión devuelve la imagen
-  como siempre; `nido mcp-browser` la guarda en el directorio temporal de nido del equipo de la
+  como siempre; `nido mcp-browser` la guarda en un directorio privado de nido del equipo de la
   sesión y añade al resultado un texto «Saved to <ruta>».
 - **`gif_creator` con `action: "export"`**: `nido mcp-browser` añade `return_data: true` (se quita
   del esquema que ve la sesión); la extensión, además de descargarlo en el navegador, devuelve el
@@ -228,8 +228,9 @@ Además:
   bajas, como lo demás del grupo) y la huella de la última lista de herramientas.
 - `browser_tools.json`: la última `tool_list`.
 - En el registro de cada sesión: el navegador elegido.
-- Las capturas y GIF con `save_to_disk`/`export`, en el directorio temporal de nido del equipo de
-  la sesión (`<tmp>/nido-<usuario>/browser`), un día.
+- Las capturas y GIF con `save_to_disk`/`export`, en un directorio privado de nido del equipo de
+  la sesión (`<state>/browser`, 0700, comprobado que es un directorio nuestro y no un enlace), un
+  día; la limpieza solo borra sus `screenshot-*` y `gif-*`.
 
 Nada del contenido de las páginas se guarda de otro modo: pasa por memoria y vuelve a la sesión.
 

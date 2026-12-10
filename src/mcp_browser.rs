@@ -371,11 +371,32 @@ pub fn read_uploads(guard: &Guard, mut input: Value) -> Result<Value, String> {
 /// Lo guardado pasa de este tiempo: fuera, al guardar otra cosa.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
 
-/// Dónde guarda las capturas y los GIF: el directorio temporal de nido de este equipo.
-pub fn default_save_dir() -> PathBuf {
-    std::env::temp_dir()
-        .join(format!("nido-{}", crate::sys::user_tag()))
-        .join("browser")
+/// Dónde guarda las capturas y los GIF: un directorio privado de nido (`<state>/browser`), no
+/// uno en `/tmp` que otro usuario pudiera haber creado antes.
+pub fn default_save_dir(paths: &crate::launch::Paths) -> PathBuf {
+    paths.state.join("browser")
+}
+
+/// Crea `dir` (0700) y comprueba que es un directorio de verdad (no un enlace) y nuestro.
+fn own_dir(dir: &Path) -> Result<(), String> {
+    crate::sys::create_private_dir_all(dir).map_err(|e| e.to_string())?;
+    let m = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !m.file_type().is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != unsafe { libc::geteuid() } {
+            return Err(format!("{} belongs to another user", dir.display()));
+        }
+    }
+    crate::sys::private_dir(dir).map_err(|e| e.to_string())
+}
+
+/// ¿Es un fichero de los que guarda `save_image`?
+fn ours(name: &str) -> bool {
+    name.starts_with("screenshot-") || name.starts_with("gif-")
 }
 
 /// Guarda una imagen en `dir` (solo para el usuario) y devuelve su ruta. De paso, fuera lo de
@@ -384,13 +405,15 @@ fn save_image(dir: &Path, what: &str, mime: &str, data: &str) -> Result<PathBuf,
     let bytes = B64
         .decode(data.trim())
         .map_err(|_| "the image is not valid base64".to_owned())?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let _ = crate::sys::private_dir(dir);
+    own_dir(dir)?;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
-            if e.metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP))
+            // Solo lo nuestro: ficheros normales con nuestro nombre.
+            if e.file_name().to_str().is_some_and(ours)
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP))
             {
                 let _ = std::fs::remove_file(e.path());
             }
@@ -664,11 +687,12 @@ pub fn run(api: client::Api) -> ! {
         client: api,
         session: session.clone().unwrap_or_default(),
     });
+    let paths = crate::launch::Paths::from_env();
     let st = State {
         session,
         api: local,
-        save_dir: default_save_dir(),
-        guard: Guard::of(&crate::launch::Paths::from_env()),
+        save_dir: default_save_dir(&paths),
+        guard: Guard::of(&paths),
         published: Arc::default(),
     };
     let calls = Arc::new(Mutex::new(Calls::default()));
@@ -780,6 +804,44 @@ mod tests {
         let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
             "params": {"name": name, "arguments": args}});
         handle(st, &msg).remove(0)["result"].clone()
+    }
+
+    /// Las capturas van a un directorio nuestro (no a un enlace ni al de otro), y la limpieza
+    /// solo toca lo que guarda nido.
+    #[test]
+    fn saved_images_stay_in_our_own_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("browser");
+        let png = B64.encode([1u8, 2, 3]);
+        let p = save_image(&dir, "screenshot", "image/png", &png).unwrap();
+        assert!(p.starts_with(&dir));
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        let set_old = |f: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        let mine = dir.join("gif-1-aa.gif");
+        let other = dir.join("notas.txt");
+        std::fs::write(&mine, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        set_old(&mine);
+        set_old(&other);
+        save_image(&dir, "screenshot", "image/png", &png).unwrap();
+        assert!(!mine.exists());
+        assert!(other.exists());
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("enlace");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(save_image(&link, "screenshot", "image/png", &png).is_err());
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
     }
 
     #[test]
