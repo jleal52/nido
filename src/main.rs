@@ -1706,13 +1706,35 @@ fn browser_secrets_cmd(api: &Api, action: Option<BrowserSecretsCmd>) -> io::Resu
             if list.is_empty() {
                 println!("No hay secretos para el navegador.");
             }
+            // Los navegadores por su nombre; uno que ya no está, por su id.
+            let browsers = api
+                .call("GET", "/api/v1/browsers", None)
+                .unwrap_or_default();
+            let name_of = |id: &str| {
+                browsers["browsers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|b| b["id"] == id)
+                    .map_or_else(
+                        || format!("{id} (ya no está)"),
+                        |b| {
+                            format!(
+                                "{} ({})",
+                                b["name"].as_str().unwrap_or(""),
+                                b["machine"].as_str().unwrap_or("")
+                            )
+                        },
+                    )
+            };
             for s in list {
                 println!("{}", s["name"].as_str().unwrap_or(""));
                 for a in s["approvals"].as_array().into_iter().flatten() {
                     println!(
-                        "  {}  {}",
+                        "  {}  {}  en {}",
                         a["origin"].as_str().unwrap_or(""),
-                        a["kind"].as_str().unwrap_or("")
+                        a["kind"].as_str().unwrap_or(""),
+                        name_of(a["browser"].as_str().unwrap_or(""))
                     );
                 }
             }

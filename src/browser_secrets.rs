@@ -3,8 +3,10 @@
 //!
 //! - La sesión llama a `fill_secret {tabId, ref|coordinate, secret}` (la publica nido).
 //! - nido pregunta a la extensión por el campo (`secret_target`), pide al usuario el valor y la
-//!   aprobación del par (origen, tipo de campo) si hace falta, sella el valor con la clave de la
-//!   conexión de la extensión y se lo manda (`fill_secret` con `sealed`).
+//!   aprobación de (navegador, origen, tipo de campo) si hace falta, sella el valor con la clave
+//!   de la conexión de la extensión y se lo manda (`fill_secret` con `sealed`).
+//! - Por navegador: una sesión puede emparejar uno (tiene el token principal); uno nuevo siempre
+//!   pregunta, la pregunta dice cuándo se emparejó y cada emparejamiento avisa al teléfono.
 //! - Todo eso, en el equipo de la SESIÓN: su almacén y su pregunta. Si el navegador está en otro
 //!   equipo, el sobre va por el trabajo `MODE_PEER` de siempre; ese equipo nunca ve el valor.
 //!
@@ -335,12 +337,28 @@ pub fn parse_target(result: &Value) -> Result<Target, Value> {
 
 // ---------- El almacén ----------
 
-/// Una aprobación: el secreto se puede escribir en los campos de tipo `kind` de `origin`.
+/// Dónde se escribe: en qué navegador (su id de nido), en qué origen y en qué tipo de campo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot<'a> {
+    pub browser: &'a str,
+    pub origin: &'a str,
+    pub kind: Kind,
+}
+
+/// Una aprobación: el secreto se puede escribir en los campos de tipo `kind` de `origin` en el
+/// navegador `browser`. Por navegador: uno nuevo (o reemparejado) siempre pregunta.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
+    pub browser: String,
     pub origin: String,
     pub kind: Kind,
     pub at: u64,
+}
+
+impl Approval {
+    fn is(&self, at: Spot) -> bool {
+        self.browser == at.browser && self.origin == at.origin && self.kind == at.kind
+    }
 }
 
 /// Un secreto guardado. Sin `Debug`: lleva el valor.
@@ -356,6 +374,26 @@ struct Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.value);
+    }
+}
+
+impl Entry {
+    fn approved(&self, at: Spot) -> bool {
+        self.approvals.iter().any(|a| a.is(at))
+    }
+
+    /// Apunta la aprobación; `true` si es nueva.
+    fn approve(&mut self, at: Spot, now: u64) -> bool {
+        if self.approved(at) {
+            return false;
+        }
+        self.approvals.push(Approval {
+            browser: at.browser.to_owned(),
+            origin: at.origin.to_owned(),
+            kind: at.kind,
+            at: now,
+        });
+        true
     }
 }
 
@@ -422,99 +460,54 @@ impl Store {
         crate::sys::create_private_dir_all(&self.dir)?;
         crate::sys::private_dir(&self.base)?;
         crate::sys::private_dir(&self.dir)?;
+        // Los temporales de una escritura que se cortó (llevan el valor): fuera.
+        crate::secrets::sweep_tmp(&self.dir, crate::registry::now_ms());
         let json = Zeroizing::new(serde_json::to_vec_pretty(e).map_err(io::Error::other)?);
         crate::secrets::write_private(&self.path(&e.name)?, &json)
     }
 
-    pub fn standing(&self, name: &str, origin: &str, kind: Kind) -> io::Result<Standing> {
+    pub fn standing(&self, name: &str, at: Spot) -> io::Result<Standing> {
         let _one = self.one();
         Ok(match self.read(name)? {
             None => Standing::Missing,
-            Some(e)
-                if e.approvals
-                    .iter()
-                    .any(|a| a.origin == origin && a.kind == kind) =>
-            {
-                Standing::Approved
-            }
+            Some(e) if e.approved(at) => Standing::Approved,
             Some(_) => Standing::NotApproved,
         })
     }
 
-    /// El valor, si el par está aprobado.
-    fn value_for(
-        &self,
-        name: &str,
-        origin: &str,
-        kind: Kind,
-    ) -> io::Result<Option<Zeroizing<String>>> {
+    /// El valor, si está aprobado ahí.
+    fn value_for(&self, name: &str, at: Spot) -> io::Result<Option<Zeroizing<String>>> {
         let _one = self.one();
         let Some(mut e) = self.read(name)? else {
             return Ok(None);
         };
-        if !e
-            .approvals
-            .iter()
-            .any(|a| a.origin == origin && a.kind == kind)
-        {
+        if !e.approved(at) {
             return Ok(None);
         }
         Ok(Some(Zeroizing::new(std::mem::take(&mut e.value))))
     }
 
     /// Guarda un secreto nuevo con su primera aprobación. Si ya existe (lo creó otro mientras),
-    /// solo se aprueba el par: el valor que había se queda.
-    pub fn create(
-        &self,
-        name: &str,
-        value: &str,
-        origin: &str,
-        kind: Kind,
-        now: u64,
-    ) -> io::Result<()> {
+    /// solo se aprueba: el valor que había se queda.
+    pub fn create(&self, name: &str, value: &str, at: Spot, now: u64) -> io::Result<()> {
         let _one = self.one();
-        let approval = Approval {
-            origin: origin.to_owned(),
-            kind,
+        let mut e = self.read(name)?.unwrap_or_else(|| Entry {
+            name: name.to_owned(),
+            value: value.to_owned(),
             at: now,
-        };
-        let e = match self.read(name)? {
-            Some(mut e) => {
-                if !e
-                    .approvals
-                    .iter()
-                    .any(|a| a.origin == origin && a.kind == kind)
-                {
-                    e.approvals.push(approval);
-                }
-                e
-            }
-            None => Entry {
-                name: name.to_owned(),
-                value: value.to_owned(),
-                at: now,
-                approvals: vec![approval],
-            },
-        };
+            approvals: Vec::new(),
+        });
+        e.approve(at, now);
         self.write(&e)
     }
 
-    /// Aprueba el par para un secreto que existe; `false` si no existe.
-    pub fn approve(&self, name: &str, origin: &str, kind: Kind, now: u64) -> io::Result<bool> {
+    /// Aprueba un secreto que existe; `false` si no existe.
+    pub fn approve(&self, name: &str, at: Spot, now: u64) -> io::Result<bool> {
         let _one = self.one();
         let Some(mut e) = self.read(name)? else {
             return Ok(false);
         };
-        if !e
-            .approvals
-            .iter()
-            .any(|a| a.origin == origin && a.kind == kind)
-        {
-            e.approvals.push(Approval {
-                origin: origin.to_owned(),
-                kind,
-                at: now,
-            });
+        if e.approve(at, now) {
             self.write(&e)?;
         }
         Ok(true)
@@ -522,6 +515,7 @@ impl Store {
 
     pub fn list(&self) -> Vec<Shown> {
         let _one = self.one();
+        crate::secrets::sweep_tmp(&self.dir, crate::registry::now_ms());
         let mut out: Vec<Shown> = std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
@@ -541,6 +535,7 @@ impl Store {
         out
     }
 
+    /// Borra el secreto y todas sus aprobaciones.
     pub fn remove(&self, name: &str) -> io::Result<bool> {
         let _one = self.one();
         match std::fs::remove_file(self.path(name)?) {
@@ -550,7 +545,8 @@ impl Store {
         }
     }
 
-    /// Quita las aprobaciones de `origin` (todos los tipos); `false` si no había ninguna.
+    /// Quita las aprobaciones de `origin` (en todos los navegadores y de todos los tipos);
+    /// `false` si no había ninguna.
     pub fn forget(&self, name: &str, origin: &str) -> io::Result<bool> {
         let _one = self.one();
         let Some(mut e) = self.read(name)? else {
@@ -581,6 +577,17 @@ pub struct WhoView {
     pub machine: String,
 }
 
+/// El navegador de una pregunta: con cuándo se emparejó, para que salte a la vista uno recién
+/// emparejado (pudo emparejarlo una sesión).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrowserView {
+    pub id: String,
+    pub name: String,
+    pub machine: String,
+    /// Cuándo se emparejó (ms).
+    pub paired_at: u64,
+}
+
 /// Lo que ven la web y la app de una pregunta en curso (`SessionView::browser_secret`). Sin
 /// nada del valor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -596,7 +603,7 @@ pub struct AskView {
     pub top_url: Option<String>,
     pub title: String,
     pub field: FieldView,
-    pub browser: WhoView,
+    pub browser: BrowserView,
     pub session: WhoView,
     pub since: u64,
     pub until: u64,
@@ -818,11 +825,23 @@ fn fill_args(input: &Value) -> Result<FillArgs, Fail> {
     })
 }
 
-/// La clave de la conexión del navegador: la de aquí, o la que diga su equipo.
-async fn key_of(st: &AppState, target: &Listed) -> Result<SecretKey, Fail> {
+/// Cuándo (ms) se emparejó el navegador `id` de este equipo.
+pub fn paired_at(st: &AppState, id: &str) -> u64 {
+    st.phones
+        .lock()
+        .expect("teléfonos")
+        .list()
+        .iter()
+        .find(|p| p.id == id)
+        .map_or(0, |p| p.added.saturating_mul(1000))
+}
+
+/// La clave de la conexión del navegador y cuándo se emparejó (ms): la de aquí, o la que diga
+/// su equipo.
+async fn key_of(st: &AppState, target: &Listed) -> Result<(SecretKey, u64), Fail> {
     if target.machine_key == st.group.own_key {
         return match st.browsers.secret_key(&target.id) {
-            Some(Some(k)) => Ok(k),
+            Some(Some(k)) => Ok((k, paired_at(st, &target.id))),
             Some(None) => Err(fail(StatusCode::CONFLICT, NO_SUPPORT)),
             None => Err(fail(
                 StatusCode::CONFLICT,
@@ -841,7 +860,12 @@ async fn key_of(st: &AppState, target: &Listed) -> Result<SecretKey, Fail> {
         .peer_member(m, "browser_secret_key", json!({"browser_id": target.id}))
         .await
     {
-        Ok(v) => SecretKey::parse(&v).ok_or_else(|| fail(StatusCode::BAD_GATEWAY, NO_SUPPORT)),
+        Ok(v) => {
+            let paired = v.get("paired_at").and_then(Value::as_u64).unwrap_or(0);
+            SecretKey::parse(&v)
+                .map(|k| (k, paired))
+                .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, NO_SUPPORT))
+        }
         // Un nido de antes no conoce el método.
         Err((400, _)) => Err(fail(StatusCode::CONFLICT, OLD_PEER)),
         Err(e) => Err(crate::mcp_api::peer_fail(e)),
@@ -859,7 +883,7 @@ pub async fn fill(
 ) -> CallResult {
     let args = fill_args(&input)?;
     // Primero la clave: con una extensión que no admite secretos, ni se pregunta.
-    key_of(st, target).await?;
+    let (_, paired) = key_of(st, target).await?;
     let found = crate::browser::call_on(
         st,
         target,
@@ -875,16 +899,38 @@ pub async fn fill(
     };
     let standing = {
         let (st, name, origin) = (st.clone(), args.name.clone(), field.origin.clone());
-        let kind = field.kind;
-        tokio::task::spawn_blocking(move || st.browser_secrets.standing(&name, &origin, kind))
-            .await
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        let (browser, kind) = (target.id.clone(), field.kind);
+        tokio::task::spawn_blocking(move || {
+            let at = Spot {
+                browser: &browser,
+                origin: &origin,
+                kind,
+            };
+            st.browser_secrets.standing(&name, at)
+        })
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     if standing != Standing::Approved {
-        ask_user(st, target, session, &args.name, &field, standing, cancel).await?;
+        let ask = Asking {
+            name: &args.name,
+            field: &field,
+            standing,
+            paired,
+        };
+        ask_user(st, target, session, ask, cancel).await?;
     }
     write(st, target, session, &args, &field, cancel).await
+}
+
+/// Qué se pregunta.
+struct Asking<'a> {
+    name: &'a str,
+    field: &'a Target,
+    standing: Standing,
+    /// Cuándo se emparejó el navegador (ms).
+    paired: u64,
 }
 
 /// Pregunta al usuario y espera; `Ok` si aprobó (y ya está guardado).
@@ -892,11 +938,15 @@ async fn ask_user(
     st: &Arc<AppState>,
     target: &Listed,
     session: &crate::registry::Session,
-    name: &str,
-    field: &Target,
-    standing: Standing,
+    ask: Asking<'_>,
     cancel: &Notify,
 ) -> Result<(), Fail> {
+    let Asking {
+        name,
+        field,
+        standing,
+        paired,
+    } = ask;
     if !st.has_devices() {
         return Err(fail(StatusCode::CONFLICT, NO_DEVICES));
     }
@@ -913,10 +963,11 @@ async fn ask_user(
             kind: field.kind,
             label: field.label.clone(),
         },
-        browser: WhoView {
+        browser: BrowserView {
             id: target.id.clone(),
             name: target.name.clone(),
             machine: target.machine.clone(),
+            paired_at: paired,
         },
         session: WhoView {
             id: session.id.clone(),
@@ -964,18 +1015,25 @@ async fn write(
 ) -> CallResult {
     let value = {
         let (st, name, origin) = (st.clone(), args.name.clone(), field.origin.clone());
-        let kind = field.kind;
-        tokio::task::spawn_blocking(move || st.browser_secrets.value_for(&name, &origin, kind))
-            .await
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        let (browser, kind) = (target.id.clone(), field.kind);
+        tokio::task::spawn_blocking(move || {
+            let at = Spot {
+                browser: &browser,
+                origin: &origin,
+                kind,
+            };
+            st.browser_secrets.value_for(&name, at)
+        })
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     let Some(value) = value else {
         return Err(fail(StatusCode::GONE, GONE.replacen("{}", &args.name, 1)));
     };
     let plain = plaintext(&args.name, &value, &field.origin, field.kind);
     for attempt in 0..2 {
-        let key = key_of(st, target).await?;
+        let (key, _) = key_of(st, target).await?;
         let call_id = sealed_id();
         let sealed = seal(&key, &target.id, call_id, &plain);
         let mut input = args.place.clone();
@@ -1111,21 +1169,23 @@ async fn save(
 ) -> Result<(), String> {
     let v = taken.view.clone();
     let now = crate::registry::now_ms();
-    let saved = tokio::task::spawn_blocking(move || match value {
-        Some(value) => st
-            .browser_secrets
-            .create(&v.name, &value, &v.origin, v.field.kind, now),
-        None => match st
-            .browser_secrets
-            .approve(&v.name, &v.origin, v.field.kind, now)
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                GONE.replacen("{}", &v.name, 1),
-            )),
-            Err(e) => Err(e),
-        },
+    let saved = tokio::task::spawn_blocking(move || {
+        let at = Spot {
+            browser: &v.browser.id,
+            origin: &v.origin,
+            kind: v.field.kind,
+        };
+        match value {
+            Some(value) => st.browser_secrets.create(&v.name, &value, at, now),
+            None => match st.browser_secrets.approve(&v.name, at, now) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    GONE.replacen("{}", &v.name, 1),
+                )),
+                Err(e) => Err(e),
+            },
+        }
     })
     .await
     .map_err(|e| e.to_string())
@@ -1363,47 +1423,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::new(&dir.path().join("secrets"));
         let o = "https://login.example.com";
-        assert_eq!(
-            s.standing("gh", o, Kind::Password).unwrap(),
-            Standing::Missing
-        );
-        s.create("gh", "s3cr3t", o, Kind::Password, 1).unwrap();
-        assert_eq!(
-            s.standing("gh", o, Kind::Password).unwrap(),
-            Standing::Approved
-        );
-        assert_eq!(
-            s.standing("gh", o, Kind::Username).unwrap(),
-            Standing::NotApproved
-        );
-        assert!(s.value_for("gh", o, Kind::Username).unwrap().is_none());
-        assert_eq!(
-            s.value_for("gh", o, Kind::Password)
-                .unwrap()
-                .unwrap()
-                .as_str(),
-            "s3cr3t"
-        );
+        let at = |browser, origin, kind| Spot {
+            browser,
+            origin,
+            kind,
+        };
+        let pw = at("b1", o, Kind::Password);
+        assert_eq!(s.standing("gh", pw).unwrap(), Standing::Missing);
+        s.create("gh", "s3cr3t", pw, 1).unwrap();
+        assert_eq!(s.standing("gh", pw).unwrap(), Standing::Approved);
+        let user = at("b1", o, Kind::Username);
+        assert_eq!(s.standing("gh", user).unwrap(), Standing::NotApproved);
+        // Otro navegador (o el mismo reemparejado, con otro id): sin aprobar.
+        let other = at("b2", o, Kind::Password);
+        assert_eq!(s.standing("gh", other).unwrap(), Standing::NotApproved);
+        assert!(s.value_for("gh", other).unwrap().is_none());
+        assert!(s.value_for("gh", user).unwrap().is_none());
+        assert_eq!(s.value_for("gh", pw).unwrap().unwrap().as_str(), "s3cr3t");
         // Creado por otro mientras: se queda el valor de antes.
-        s.create("gh", "otro", o, Kind::Username, 2).unwrap();
-        assert_eq!(
-            s.value_for("gh", o, Kind::Username)
-                .unwrap()
-                .unwrap()
-                .as_str(),
-            "s3cr3t"
-        );
+        s.create("gh", "otro", user, 2).unwrap();
+        assert_eq!(s.value_for("gh", user).unwrap().unwrap().as_str(), "s3cr3t");
         assert!(
-            s.approve("gh", "https://b.example.com", Kind::Otp, 3)
+            s.approve("gh", at("b2", "https://b.example.com", Kind::Otp), 3)
                 .unwrap()
         );
-        assert!(!s.approve("nada", o, Kind::Otp, 3).unwrap());
+        assert!(s.approve("gh", other, 3).unwrap());
+        assert!(!s.approve("nada", pw, 3).unwrap());
         let list = serde_json::to_string(&s.list()).unwrap();
         assert!(!list.contains("s3cr3t"), "{list}");
-        assert_eq!(s.list()[0].approvals.len(), 3);
+        assert_eq!(s.list()[0].approvals.len(), 4);
+        // `forget`: ese origen, en todos los navegadores y tipos.
         assert!(s.forget("gh", o).unwrap());
         assert!(!s.forget("gh", o).unwrap());
         assert_eq!(s.list()[0].approvals.len(), 1);
+        assert_eq!(s.list()[0].approvals[0].browser, "b2");
+        // Un temporal viejo de una escritura cortada (lleva el valor): fuera al escribir.
+        let tmp = dir.path().join("secrets/navegador/.gh.json.1~tmp");
+        std::fs::write(&tmp, "s3cr3t").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(crate::secrets::is_tmp(".gh.json.1~tmp"));
+        s.list();
+        assert!(!tmp.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

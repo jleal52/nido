@@ -1518,7 +1518,11 @@ pub async fn peer_call(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             match st.browsers.secret_key(id) {
-                Some(Some(k)) => Ok(k.to_json()),
+                Some(Some(k)) => {
+                    let mut v = k.to_json();
+                    v["paired_at"] = crate::browser_secrets::paired_at(st, id).into();
+                    Ok(v)
+                }
                 Some(None) => Err((
                     409,
                     "la extensión de este navegador no admite secretos (actualiza nido-chrome)"

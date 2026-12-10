@@ -155,7 +155,7 @@ pub(crate) fn older_than(p: &Path, now: u64, keep: u64) -> bool {
 }
 
 /// Fuera los temporales de `dir` de más de una hora (no los de una escritura en curso).
-fn sweep_tmp(dir: &Path, now: u64) {
+pub(crate) fn sweep_tmp(dir: &Path, now: u64) {
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if is_tmp(&f.file_name().to_string_lossy()) && older_than(&f.path(), now, TMP_KEEP_MS) {
             let _ = std::fs::remove_file(f.path());

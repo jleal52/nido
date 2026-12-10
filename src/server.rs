@@ -117,6 +117,8 @@ pub struct AppState {
     /// preguntas en curso (ver `browser_secrets.rs`).
     pub browser_secrets: crate::browser_secrets::Store,
     pub browser_asks: crate::browser_secrets::Asks,
+    /// Los avisos de «navegador emparejado» que se han mandado (o intentado): para las pruebas.
+    pub paired_pushes: std::sync::Mutex<Vec<String>>,
     /// Lo que las sesiones mandan al usuario (`clipboard`, `send_file`).
     pub outbox: Arc<crate::outbox::Outbox>,
     /// El plan de fases y tareas de cada sesión (`plan_*` del MCP).
@@ -382,6 +384,11 @@ impl e2e::Host for AppState {
         self.group
             .set_browser(&phone.id, &self.group.own_key, &phone.name);
         self.group_dirty.notify_one();
+        // Al teléfono: que una extensión emparejada por una sesión no pase desapercibida.
+        if let Some(st) = self.this() {
+            let body = format!("{} en {}", phone.name, <Self as e2e::Host>::host_name(self));
+            tokio::spawn(async move { st.browser_paired_push(&body).await });
+        }
     }
     fn sync_group_now(
         &self,
@@ -916,6 +923,7 @@ impl AppState {
             asks: Default::default(),
             browser_secrets,
             browser_asks: Default::default(),
+            paired_pushes: Default::default(),
             outbox,
             plans,
             progress: Default::default(),
@@ -2640,6 +2648,20 @@ impl AppState {
             st.push_all(&title, &body, &id, badge, Urgency::Normal)
                 .await;
         });
+    }
+
+    /// Avisa al móvil de que se emparejó un navegador (`body`: «<nombre> en <equipo>»).
+    pub(crate) async fn browser_paired_push(self: &Arc<Self>, body: &str) {
+        self.paired_pushes
+            .lock()
+            .expect("avisos de emparejado")
+            .push(body.to_owned());
+        if !self.can_push() {
+            return;
+        }
+        let badge = attention(&self.views.borrow().sessions);
+        self.push_all("Navegador emparejado", body, "", badge, Urgency::Normal)
+            .await;
     }
 
     /// Avisa al móvil de que la sesión `id` pide el secreto de navegador `secret` para `origin`.
