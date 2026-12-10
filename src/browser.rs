@@ -2186,6 +2186,21 @@ mod tests {
         assert!(room(&b, &member("D"), true, false, 1000).is_err());
     }
 
+    /// Un `browser_tools.json` de otro formato (el de una versión anterior de la rama, una sola
+    /// lista) no impide arrancar: se empieza sin listas.
+    #[test]
+    fn an_old_tools_file_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("browser_tools.json");
+        let old = json!({"hash": "h", "at": 1, "tools": [], "version": "0.1.0"});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let b = Browsers::load(path.clone());
+        assert!(b.tools_rev.borrow().is_empty());
+        assert!(b.own_tools("h").is_none());
+        std::fs::write(&path, "[1, 2]").unwrap();
+        assert!(Browsers::load(path).tools_rev.borrow().is_empty());
+    }
+
     /// Lo que se acepta como lista de herramientas.
     #[test]
     fn a_tool_list_is_checked() {
