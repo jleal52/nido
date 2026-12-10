@@ -223,13 +223,57 @@ pub struct State {
     pub keys: Vec<BoardKey>,
     /// Los navegadores emparejados en cada equipo (ver `browser.rs`). Un nido de antes no los
     /// conoce: le llegan y los suelta, y como juntar es una unión, no se pierden.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Se lee con tolerancia (`lenient_vec`): lo que no se entiende se queda fuera, no el grupo.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_browsers"
+    )]
     pub browsers: Vec<BrowserEntry>,
     /// La huella de la última lista de herramientas de cada navegador vivo del grupo (la lista
     /// entera la pide cada equipo al que la tiene: no cabe aquí con holgura). La que vale para
     /// todos sale de aquí (`tools_winner`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_tools"
+    )]
     pub browser_tools: Vec<ToolsStamp>,
+}
+
+/// Una lista leída con tolerancia: si no es una lista, vacía; de sus elementos, solo los que se
+/// entienden. Lo que sobra se dice en el registro (sin el texto de serde, que puede repetir
+/// valores). Para los campos nuevos (los de los navegadores), que con otro formato no pueden
+/// costar el fichero entero.
+pub fn lenient_vec<T: serde::de::DeserializeOwned>(what: &str, v: serde_json::Value) -> Vec<T> {
+    let serde_json::Value::Array(items) = v else {
+        if !v.is_null() {
+            eprintln!("nido: {what}: no se entiende el formato; se deja vacío");
+        }
+        return Vec::new();
+    };
+    let total = items.len();
+    let out: Vec<T> = items
+        .into_iter()
+        .filter_map(|i| serde_json::from_value(i).ok())
+        .collect();
+    if out.len() != total {
+        eprintln!(
+            "nido: {what}: {} de {total} no se entienden; se dejan fuera",
+            total - out.len()
+        );
+    }
+    out
+}
+
+fn lenient_browsers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BrowserEntry>, D::Error> {
+    let v = <serde_json::Value as Deserialize>::deserialize(d)?;
+    Ok(lenient_vec("los navegadores del grupo", v))
+}
+
+fn lenient_tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ToolsStamp>, D::Error> {
+    let v = <serde_json::Value as Deserialize>::deserialize(d)?;
+    Ok(lenient_vec("las listas de herramientas del grupo", v))
 }
 
 /// Un navegador emparejado en un equipo del grupo. Lo apunta su equipo; quitarlo o renombrarlo
@@ -2502,6 +2546,54 @@ mod tests {
     /// Una lápida de más de 30 días se poda, y la que vuelve de otro equipo no entra (si no,
     /// cada sincronización la traería otra vez). La reciente se queda. Y una lápida vieja de una
     /// clave que sí tenemos entra igual (quita el secreto).
+    /// Un group.json de main 0.13.2 (sin navegadores) y uno con el formato viejo de esta rama
+    /// (`browser_tools` como un solo objeto) se leen sin perder el grupo: lo de los navegadores
+    /// que no se entiende se queda vacío.
+    #[test]
+    fn browser_fields_never_cost_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.json");
+        let base = serde_json::to_value(State {
+            members: vec![member("wsl", 10, false), member("mac", 11, false)],
+            devices: vec![device("iphone", 10, false)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(base.get("browsers").is_none() && base.get("browser_tools").is_none());
+        let bads = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".bad"))
+                .count()
+        };
+        // De main 0.13.2.
+        std::fs::write(&path, serde_json::to_vec_pretty(&base).unwrap()).unwrap();
+        let g = Group::load(path.clone(), [1u8; 32]);
+        assert_eq!(g.snapshot().members.len(), 2);
+        assert_eq!(g.snapshot().devices.len(), 1);
+        assert!(g.snapshot().browsers.is_empty());
+        // De la rama, con `browser_tools` como objeto y un navegador que no se entiende.
+        let mut old = base.clone();
+        old["browsers"] = serde_json::json!([
+            {"id": "b1", "machine": "m", "name": "Chrome", "at": 5, "removed": false},
+            {"id": 7}
+        ]);
+        old["browser_tools"] =
+            serde_json::json!({"hash": "h", "at": 1, "machine": "m", "version": "0.1.0"});
+        std::fs::write(&path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let g = Group::load(path.clone(), [1u8; 32]);
+        let st = g.snapshot();
+        assert_eq!(st.members.len(), 2);
+        assert_eq!(st.browsers.len(), 1);
+        assert_eq!(st.browsers[0].id, "b1");
+        assert!(st.browser_tools.is_empty());
+        // Y lo mismo por la red.
+        let theirs: State = serde_json::from_value(old).unwrap();
+        assert_eq!(theirs.members.len(), 2);
+        assert_eq!(bads(), 0);
+    }
+
     /// La baja de un navegador gana a lo que había aunque eso venga de un reloj adelantado; las
     /// bajas viejas se podan y no vuelven por la red.
     #[test]

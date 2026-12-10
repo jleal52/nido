@@ -237,10 +237,18 @@ const PEER_SILENT: &str = "el otro equipo no contesta";
 
 impl Browsers {
     pub fn load(tools_path: std::path::PathBuf) -> Self {
-        let tools: ToolsStore = std::fs::read(&tools_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        // Es una copia de lo que mandan las extensiones: si no se entiende (otro formato), se
+        // empieza de cero y vuelve con la próxima lista.
+        let tools: ToolsStore = match std::fs::read(&tools_path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+                eprintln!(
+                    "nido: {} no se entiende; se empieza sin listas de herramientas",
+                    tools_path.display()
+                );
+                ToolsStore::default()
+            }),
+            Err(_) => ToolsStore::default(),
+        };
         let hash = tools
             .current
             .as_ref()

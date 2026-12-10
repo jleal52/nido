@@ -280,10 +280,13 @@ pub struct Phones {
 impl Phones {
     pub fn load(path: PathBuf) -> Self {
         let browsers_path = path.with_file_name("browsers.json");
+        // Entrada a entrada: una que no se entienda no se lleva las demás.
         let read = |p: &Path| -> Vec<Phone> {
+            let what = p.file_name().unwrap_or_default().to_string_lossy();
             std::fs::read_to_string(p)
                 .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .map(|v| crate::group::lenient_vec(&what, v))
                 .unwrap_or_default()
         };
         let mut list = read(&path);
@@ -2035,6 +2038,18 @@ mod tests {
         assert_eq!(fixed.list().len(), 2);
         assert!(fixed.by_token("otro-token").is_none());
         assert_eq!(read("phones.json").len(), 1);
+
+        // Una entrada de `browsers.json` que no se entiende no se lleva las demás.
+        let mut all = read("browsers.json");
+        all.push(serde_json::json!({"id": 7}));
+        std::fs::write(
+            dir.path().join("browsers.json"),
+            serde_json::to_vec(&all).unwrap(),
+        )
+        .unwrap();
+        let tolerant = Phones::load(path.clone());
+        assert_eq!(tolerant.list().len(), 2);
+        assert_eq!(tolerant.by_token(&b.token).unwrap().scope, Scope::Browser);
     }
 
     #[tokio::test]
