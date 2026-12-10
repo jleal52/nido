@@ -255,7 +255,7 @@ impl Browsers {
     }
 
     /// Cierra la conexión de un navegador quitado (`unauthorized`).
-    fn kick(&self, id: &str) {
+    pub(crate) fn kick(&self, id: &str) {
         if let Some(c) = self.conns.lock().expect("conexiones").get(id) {
             let _ = c.out.send(Out::Kick);
         }

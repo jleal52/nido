@@ -355,9 +355,23 @@ impl e2e::Host for AppState {
     fn group_changed(&self) {
         self.group_dirty.notify_one();
     }
-    fn device_replaced(&self, old_id: &str) {
+    fn device_replaced(&self, old: &e2e::Phone, now: e2e::Scope) {
         // Sus sesiones del hub iban a nombre del id viejo: con el nuevo ya no se podrían quitar.
-        self.hub.unsession(old_id);
+        self.hub.unsession(&old.id);
+        if old.scope == e2e::Scope::Browser {
+            // Era un navegador: el de antes, de baja en el grupo y fuera si sigue conectado.
+            self.browsers.kick(&old.id);
+            if self.group.remove_browser(&old.id) {
+                self.group_dirty.notify_one();
+            }
+        } else if now == e2e::Scope::Browser {
+            // Era un teléfono y ahora es un navegador: deja de ser dispositivo del grupo (con lo
+            // que entraría por cualquier equipo), como al quitarlo.
+            let (_, rotated) = self.group.remove_device_rotating(&old.key);
+            said_rotated(rotated);
+            self.rotate_if_given(&old.board_kids);
+            self.group_dirty.notify_one();
+        }
     }
     fn browser_paired(&self, phone: &e2e::Phone) {
         self.group

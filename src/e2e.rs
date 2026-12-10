@@ -268,24 +268,57 @@ pub struct PhoneView {
     pub scope: Scope,
 }
 
+/// Los dispositivos emparejados: los teléfonos (y la web) en `phones.json` y los navegadores
+/// (`Scope::Browser`) aparte, en `browsers.json`, al lado. Así un nido de antes, que no sabe de
+/// alcances, no ve los navegadores (con él tendrían acceso total): simplemente no entran.
 pub struct Phones {
     path: PathBuf,
+    browsers_path: PathBuf,
     list: Vec<Phone>,
 }
 
 impl Phones {
     pub fn load(path: PathBuf) -> Self {
-        let list = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Self { path, list }
+        let browsers_path = path.with_file_name("browsers.json");
+        let read = |p: &Path| -> Vec<Phone> {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        let mut list = read(&path);
+        // De cuando iban en `phones.json`: se pasan a `browsers.json`.
+        let migrate = list.iter().any(|p| !p.scope.is_full());
+        for mut b in read(&browsers_path) {
+            b.scope = Scope::Browser;
+            if !list.iter().any(|p| p.id == b.id) {
+                list.push(b);
+            }
+        }
+        let me = Self {
+            path,
+            browsers_path,
+            list,
+        };
+        if migrate && let Err(e) = me.save() {
+            eprintln!("nido: no se pudieron pasar los navegadores a browsers.json: {e}");
+        }
+        me
     }
 
     fn save(&self) -> std::io::Result<()> {
         // Lleva los tokens: 0600, entero o nada, y en el disco (`board_kids` tiene que
-        // sobrevivir a un reinicio).
-        crate::sys::write_private_atomic(&self.path, &serde_json::to_vec_pretty(&self.list)?)
+        // sobrevivir a un reinicio). Primero los navegadores: si se corta a medias al pasarlos
+        // de `phones.json`, no se pierden.
+        let (browsers, phones): (Vec<&Phone>, Vec<&Phone>) =
+            self.list.iter().partition(|p| !p.scope.is_full());
+        if !browsers.is_empty() || self.browsers_path.exists() {
+            crate::sys::write_private_atomic(
+                &self.browsers_path,
+                &serde_json::to_vec_pretty(&browsers)?,
+            )?;
+        }
+        crate::sys::write_private_atomic(&self.path, &serde_json::to_vec_pretty(&phones)?)
     }
 
     pub fn views(&self) -> Vec<PhoneView> {
@@ -349,11 +382,11 @@ impl Phones {
         scope: Scope,
     ) -> std::io::Result<Phone> {
         let k = B64.encode(key);
-        // Al renovarlo, lo que se le dio del llavero sigue en sus manos.
+        // Al renovarlo, lo que se le dio del llavero sigue en sus manos (un navegador no tiene).
         let board_kids = self
             .list
             .iter()
-            .find(|p| p.key == k)
+            .find(|p| p.key == k && p.scope.is_full() && scope.is_full())
             .map(|p| p.board_kids.clone())
             .unwrap_or_default();
         self.list.retain(|p| p.key != k);
@@ -807,8 +840,9 @@ pub trait Host: Send + Sync + 'static {
     fn group_changed(&self) {}
     /// Ese dispositivo (su id aquí) ya no está emparejado con ese id: al volver a emparejarse
     /// con la misma clave tiene otro. Lo que haya a nombre del viejo (sus sesiones del hub),
-    /// fuera.
-    fn device_replaced(&self, _old_id: &str) {}
+    /// fuera. `old` es la entrada de antes y `now`, el alcance de la nueva (un teléfono que pasa
+    /// a navegador deja de ser dispositivo del grupo; un navegador viejo, de baja).
+    fn device_replaced(&self, _old: &Phone, _now: Scope) {}
     /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
     fn browser_paired(&self, _phone: &Phone) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
@@ -925,13 +959,13 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
     let handle = hello.push.filter(|h| !browser && valid_handle(h));
     let (added, old) = {
         let mut phones = host.phones().lock().expect("teléfonos");
-        let old = phones.by_key(&key).map(|p| p.id.clone());
+        let old = phones.by_key(&key).cloned();
         let added = phones.add_scoped(&key, &name, handle, grant.scope);
         (added, old)
     };
     // El id viejo ha salido de la memoria aunque no se haya podido guardar el nuevo.
-    if let Some(old) = old.filter(|o| !matches!(&added, Ok(p) if p.id == *o)) {
-        host.device_replaced(&old);
+    if let Some(old) = old.filter(|o| !matches!(&added, Ok(p) if p.id == o.id)) {
+        host.device_replaced(&old, grant.scope);
     }
     let phone = match added {
         Ok(p) => p,
@@ -954,10 +988,13 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
     }
     let mut reply = serde_json::json!({
         "token": phone.token,
-        "push_key": phone.push_key,
         "name": host.host_name(),
     });
-    add_group_info(host, &mut reply);
+    // Un navegador no recibe avisos ni sabe de la cuenta.
+    if !browser {
+        reply["push_key"] = phone.push_key.into();
+    }
+    add_group_info(host, &mut reply, browser);
     let mut msg2 = vec![0u8; MAX_MSG];
     if let Ok(n) = hs.write_message(reply.to_string().as_bytes(), &mut msg2) {
         msg2.truncate(n);
@@ -967,7 +1004,7 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
 
 /// El hub, el id de este nido, su cuenta y los equipos del grupo, para el dispositivo. Sin
 /// cuenta, no va la clave: el dispositivo se queda con su idioma.
-fn add_group_info<H: Host>(host: &H, reply: &mut serde_json::Value) {
+fn add_group_info<H: Host>(host: &H, reply: &mut serde_json::Value, browser: bool) {
     if let Some((hub, id)) = host.hub_info() {
         reply["hub"] = hub.into();
         reply["nido"] = id.into();
@@ -977,7 +1014,7 @@ fn add_group_info<H: Host>(host: &H, reply: &mut serde_json::Value) {
     }
     // Lo que pone el hub, solo si cabe: si no, no se podría emparejar ni conectar. Va lo
     // último, para medir con todo lo demás ya puesto.
-    if let Some(account) = host.account() {
+    if let Some(account) = host.account().filter(|_| !browser) {
         reply["account"] = account;
         if reply.to_string().len() + MSG2_OVERHEAD > MAX_MSG
             && let Some(r) = reply.as_object_mut()
@@ -1355,9 +1392,11 @@ async fn connect<H: Host>(
         .iter()
         .find(|p| p.id == phone_id)
         .map(|p| (p.token.clone(), p.push_key.clone()))?;
-    let mut reply =
-        serde_json::json!({ "name": host.host_name(), "token": token, "push_key": push_key });
-    add_group_info(host, &mut reply);
+    let mut reply = serde_json::json!({ "name": host.host_name(), "token": token });
+    if !browser {
+        reply["push_key"] = push_key.into();
+    }
+    add_group_info(host, &mut reply, browser);
     let mut msg2 = vec![0u8; MAX_MSG];
     let n = hs
         .write_message(reply.to_string().as_bytes(), &mut msg2)
@@ -1605,8 +1644,8 @@ mod tests {
         fn peer_replays(&self) -> Option<&PeerReplays> {
             Some(&self.replays)
         }
-        fn device_replaced(&self, old_id: &str) {
-            self.replaced.lock().unwrap().push(old_id.into());
+        fn device_replaced(&self, old: &super::Phone, _now: Scope) {
+            self.replaced.lock().unwrap().push(old.id.clone());
         }
         fn account(&self) -> Option<serde_json::Value> {
             self.account.lock().unwrap().clone()
@@ -1910,6 +1949,73 @@ mod tests {
 
     /// El mismo dispositivo, emparejado otra vez: tiene otro id, y el viejo se da por quitado (lo
     /// que haya a su nombre, como sus sesiones del hub, ya no se podría quitar).
+    /// Un navegador emparejado no recibe la clave de avisos ni la cuenta; y si un teléfono se
+    /// vuelve a emparejar como navegador (misma clave), se avisa con su alcance de antes.
+    #[tokio::test]
+    async fn a_browser_gets_no_push_key_nor_account() {
+        let _limit = crate::watchdog::limit(std::time::Duration::from_secs(60));
+        let dir = tempfile::tempdir().unwrap();
+        let host = test_host(dir.path(), None);
+        *host.account.lock().unwrap() = Some(serde_json::json!({"id": "cuenta"}));
+        let server_key = host.id.public.to_vec();
+        let phone = Phone::new();
+        let psk = psk_of(&host.pairing.offer(&host.id, &[], None).uri);
+        let r = phone.pair(&host, &server_key, &psk).await.unwrap();
+        assert!(r["push_key"].is_string() && r["account"].is_object(), "{r}");
+        let offer = host.pairing.offer_browser(&host.id, &[], None, &[], None);
+        let r = phone
+            .pair(&host, &server_key, &psk_of(&offer.uri))
+            .await
+            .unwrap();
+        assert!(r["token"].is_string(), "{r}");
+        assert!(
+            r.get("push_key").is_none() && r.get("account").is_none(),
+            "{r}"
+        );
+        let list = host.phones.lock().unwrap().list().to_vec();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].scope, Scope::Browser);
+        assert_eq!(host.replaced.lock().unwrap().len(), 1);
+        // Y al conectar, tampoco.
+        let (_, _, _, info) = phone.connect_info(&host, &server_key).await.unwrap();
+        assert!(
+            info.get("push_key").is_none() && info.get("account").is_none(),
+            "{info}"
+        );
+    }
+
+    /// Los navegadores van en `browsers.json`, no en `phones.json` (un nido de antes los vería
+    /// como teléfonos con acceso total); los que estuvieran en `phones.json` se pasan al cargar.
+    #[test]
+    fn browsers_live_in_their_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phones.json");
+        let mut phones = Phones::load(path.clone());
+        phones.add(&[1u8; 32], "tel", None).unwrap();
+        let b = phones
+            .add_scoped(&[2u8; 32], "chrome", None, Scope::Browser)
+            .unwrap();
+        let read = |name: &str| -> Vec<serde_json::Value> {
+            serde_json::from_slice(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
+        };
+        assert_eq!(read("phones.json").len(), 1);
+        assert_eq!(read("browsers.json")[0]["id"], b.id.as_str());
+        let again = Phones::load(path.clone());
+        assert_eq!(again.list().len(), 2);
+        assert_eq!(again.by_token(&b.token).unwrap().scope, Scope::Browser);
+
+        // De antes: todo en `phones.json`.
+        let mut all = read("phones.json");
+        all.extend(read("browsers.json"));
+        std::fs::remove_file(dir.path().join("browsers.json")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+        let migrated = Phones::load(path.clone());
+        assert_eq!(migrated.list().len(), 2);
+        assert_eq!(read("phones.json").len(), 1);
+        assert_eq!(read("phones.json")[0]["name"], "tel");
+        assert_eq!(read("browsers.json")[0]["id"], b.id.as_str());
+    }
+
     #[tokio::test]
     async fn pairing_again_replaces_the_old_id() {
         let _limit = crate::watchdog::limit(std::time::Duration::from_secs(60));
@@ -2011,7 +2117,7 @@ mod tests {
         let info = |account: serde_json::Value| {
             *host.account.lock().unwrap() = Some(account);
             let mut reply = base.clone();
-            add_group_info(&*host, &mut reply);
+            add_group_info(&*host, &mut reply, false);
             reply
         };
         let account = |name: String| serde_json::json!({ "name": name, "lang": "es" });

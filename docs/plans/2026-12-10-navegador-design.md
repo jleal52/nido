@@ -58,8 +58,13 @@ Exactamente como la web de nido:
 - En las opciones de la extensión se pega el código. La extensión hace el emparejamiento web
   (`MODE_PAIR_WEB`, Noise IKpsk1 con AES-GCM) mandando `{"name", "push": null}`, y recibe lo
   mismo que la web (`token`, `push_key`, `name`, `hub`, `nido`, `group`).
-- nido apunta el dispositivo en su registro de dispositivos (`phones.json`) con `scope:
-  "browser"`. Con `--name`, ese nombre; si no, el que mande la extensión.
+- nido apunta el dispositivo en su registro de dispositivos con `scope: "browser"`, pero en su
+  propio fichero, `browsers.json` (no en `phones.json`: un nido de antes, que no sabe de
+  alcances, lo vería como un teléfono con acceso total). Los que hubiera en `phones.json` se
+  pasan al cargar. Al navegador no se le da clave de avisos (`push_key`) ni la cuenta.
+- Si se vuelve a emparejar con la misma clave, la entrada vieja sale: si era navegador, de baja
+  en el grupo y fuera su conexión; si era teléfono, deja de ser dispositivo del grupo (como al
+  quitarlo, con la rotación de la clave del tablero). Con `--name`, ese nombre; si no, el que mande la extensión.
 - **Vía local primero**: la extensión prueba cada dirección de `l` como `ws://<dir>/api/v1/e2e`
   (el mismo WebSocket que usa el hub para entregar el canal, que ya admite los modos web 3 y 4
   con AES-GCM) y, si ninguna contesta, el hub (`wss://<hub>/v1/app?nido=<n>`). Los bytes son los
@@ -217,7 +222,7 @@ Además:
 
 ## Qué guarda nido
 
-- `phones.json`: los navegadores, como dispositivos con `scope: "browser"` (id, nombre, clave,
+- `browsers.json`: los navegadores, como dispositivos con `scope: "browser"` (id, nombre, clave,
   token, fecha).
 - Sincronización del grupo: los navegadores de cada equipo (id, nombre, equipo; con hora y
   bajas, como lo demás del grupo) y la huella de la última lista de herramientas.

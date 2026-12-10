@@ -810,6 +810,8 @@ pub fn guard_rules(paths: &Paths) -> Vec<String> {
     rules.extend(claude::file_rules(&paths.registry()));
     // Los tokens de los dispositivos (los avisos al móvil).
     rules.extend(claude::file_rules(&paths.data.join("phones.json")));
+    // Y los de los navegadores.
+    rules.extend(claude::file_rules(&paths.data.join("browsers.json")));
     rules
 }
 

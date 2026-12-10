@@ -146,6 +146,7 @@ impl Guard {
                 paths.token(),
                 paths.registry(),
                 paths.data.join("phones.json"),
+                paths.data.join("browsers.json"),
             ]
             .into_iter()
             .map(canon)
