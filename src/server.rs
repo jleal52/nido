@@ -117,7 +117,8 @@ pub struct AppState {
     /// preguntas en curso (ver `browser_secrets.rs`).
     pub browser_secrets: crate::browser_secrets::Store,
     pub browser_asks: crate::browser_secrets::Asks,
-    /// Los avisos de «navegador emparejado» que se han mandado (o intentado): para las pruebas.
+    /// Los avisos de emparejado y de equipo nuevo que se han mandado (o intentado), como
+    /// «título: texto»: para las pruebas.
     pub paired_pushes: std::sync::Mutex<Vec<String>>,
     /// Lo que las sesiones mandan al usuario (`clipboard`, `send_file`).
     pub outbox: Arc<crate::outbox::Outbox>,
@@ -387,7 +388,21 @@ impl e2e::Host for AppState {
         // Al teléfono: que una extensión emparejada por una sesión no pase desapercibida.
         if let Some(st) = self.this() {
             let body = format!("{} en {}", phone.name, <Self as e2e::Host>::host_name(self));
-            tokio::spawn(async move { st.browser_paired_push(&body).await });
+            tokio::spawn(async move { st.paired_push("Navegador emparejado", &body).await });
+        }
+    }
+    fn device_paired(&self, phone: &e2e::Phone) {
+        // Que un teléfono o una web emparejados por una sesión no pasen desapercibidos: una
+        // sesión no puede aprobarse a sí misma los secretos del navegador sin que se sepa.
+        if let Some(st) = self.this() {
+            let body = format!("{} en {}", phone.name, <Self as e2e::Host>::host_name(self));
+            tokio::spawn(async move { st.paired_push("Dispositivo emparejado", &body).await });
+        }
+    }
+    fn member_joined(&self, name: &str) {
+        if let Some(st) = self.this() {
+            let body = name.to_owned();
+            tokio::spawn(async move { st.paired_push("Equipo nuevo en el grupo", &body).await });
         }
     }
     fn sync_group_now(
@@ -2651,17 +2666,18 @@ impl AppState {
     }
 
     /// Avisa al móvil de que se emparejó un navegador (`body`: «<nombre> en <equipo>»).
-    pub(crate) async fn browser_paired_push(self: &Arc<Self>, body: &str) {
+    /// Un aviso (normal) de que se ha emparejado un navegador o un dispositivo, o de que ha
+    /// entrado un equipo en el grupo.
+    pub(crate) async fn paired_push(self: &Arc<Self>, title: &str, body: &str) {
         self.paired_pushes
             .lock()
             .expect("avisos de emparejado")
-            .push(body.to_owned());
+            .push(format!("{title}: {body}"));
         if !self.can_push() {
             return;
         }
         let badge = attention(&self.views.borrow().sessions);
-        self.push_all("Navegador emparejado", body, "", badge, Urgency::Normal)
-            .await;
+        self.push_all(title, body, "", badge, Urgency::Normal).await;
     }
 
     /// Avisa al móvil de que la sesión `id` pide el secreto de navegador `secret` para `origin`.

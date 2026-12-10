@@ -416,6 +416,18 @@ impl Phones {
         Ok(phone)
     }
 
+    /// Para las pruebas: el dispositivo `id` se emparejó en `added` (segundos). Un dispositivo
+    /// recién emparejado no puede aprobar un secreto de navegador.
+    #[doc(hidden)]
+    pub fn backdate(&mut self, id: &str, added: u64) -> std::io::Result<bool> {
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        p.added = added;
+        self.save()?;
+        Ok(true)
+    }
+
     /// Apunta qué claves activas del tablero se le dan (`board_kids`), y lo guarda si cambió.
     /// Se junta con lo que ya tenía: dos peticiones a la vez con una rotación entre medias
     /// podrían apuntar la vieja después de la nueva. Solo se quita lo que está en `dead` (las
@@ -855,6 +867,10 @@ pub trait Host: Send + Sync + 'static {
     fn device_replaced(&self, _old: &Phone, _now: Scope) {}
     /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
     fn browser_paired(&self, _phone: &Phone) {}
+    /// Se acaba de emparejar un teléfono o una web (`MODE_PAIR`, `MODE_PAIR_WEB`).
+    fn device_paired(&self, _phone: &Phone) {}
+    /// Un equipo nuevo ha entrado en el grupo con una invitación nuestra.
+    fn member_joined(&self, _name: &str) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -991,6 +1007,7 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
         host.browser_paired(&phone);
     } else {
         eprintln!("nido: teléfono emparejado: {}", phone.name);
+        host.device_paired(&phone);
         if let Some(g) = host.group() {
             g.add_device(&key, &phone.name);
             let _ = tokio::time::timeout(Duration::from_secs(10), host.sync_group_now()).await;
@@ -1070,6 +1087,7 @@ async fn group_join<H: Host>(host: &H, msg1: &[u8], tx: &mpsc::Sender<Vec<u8>>) 
     g.merge(&join.state);
     g.add_member(&join.id, &key, &join.name);
     eprintln!("nido: {} se ha unido al grupo", join.name);
+    host.member_joined(&join.name);
     let reply = serde_json::to_vec(&g.snapshot()).unwrap_or_default();
     let mut msg2 = vec![0u8; MAX_MSG];
     if let Ok(n) = hs.write_message(&reply, &mut msg2) {
@@ -1630,6 +1648,9 @@ mod tests {
         replaced: Mutex<Vec<String>>,
         /// La cuenta del hub que se da a los dispositivos.
         account: Mutex<Option<serde_json::Value>>,
+        /// Los avisos de dispositivo emparejado y equipo nuevo («dispositivo: <nombre>»,
+        /// «equipo: <nombre>»).
+        events: Mutex<Vec<String>>,
     }
 
     impl Host for TestHost {
@@ -1656,6 +1677,15 @@ mod tests {
         }
         fn device_replaced(&self, old: &super::Phone, _now: Scope) {
             self.replaced.lock().unwrap().push(old.id.clone());
+        }
+        fn device_paired(&self, phone: &super::Phone) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("dispositivo: {}", phone.name));
+        }
+        fn member_joined(&self, name: &str) {
+            self.events.lock().unwrap().push(format!("equipo: {name}"));
         }
         fn account(&self) -> Option<serde_json::Value> {
             self.account.lock().unwrap().clone()
@@ -1688,6 +1718,7 @@ mod tests {
             group: None,
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }
@@ -1718,6 +1749,7 @@ mod tests {
             group: Some(g),
             replays: PeerReplays::since(started),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }
@@ -1923,6 +1955,7 @@ mod tests {
             group: None,
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         });
         let server_key = host.id.public.to_vec();
@@ -2218,6 +2251,12 @@ mod tests {
             32
         );
         assert!(host.phones.lock().unwrap().token_ok(&token));
+        // Y se avisa (que una sesión no empareje un teléfono sin que se sepa).
+        let paired = host.phones.lock().unwrap().list()[0].name.clone();
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec![format!("dispositivo: {paired}")]
+        );
         // De un solo uso.
         assert!(Phone::new().pair(&host, &server_key, &psk).await.is_none());
 
@@ -2729,6 +2768,10 @@ mod tests {
         let joined: crate::group::State =
             serde_json::from_slice(&dial.finish(&reply).unwrap()).unwrap();
         assert!(joined.keys.iter().any(|k| k.kid == ours.kid), "al unirse");
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec!["equipo: Viejo".to_owned()]
+        );
         assert!(
             g.snapshot()
                 .member_by_key(&B64.encode(viejo.public))
@@ -2760,6 +2803,7 @@ mod tests {
             group: Some(g),
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }

@@ -578,10 +578,12 @@ async fn answer(call: Value, send: mpsc::UnboundedSender<Message>, keyed: Option
         }
         // Devuelve el tamaño y la huella de lo que le llegó.
         "echo" => reply(text(format!("{}", input.to_string().len())), false),
-        // El campo: «pw», de contraseña; «user», de usuario; «plain», de nada.
+        // El campo: «pw», de contraseña; «user», de usuario; «plain», de nada; «framed», de
+        // contraseña dentro de otra página; «leaky» y «tainted», de contraseña, pero
+        // `fill_secret` falla (con el valor en el texto o con un código).
         "secret_target" => {
             let kind = match input["ref"].as_str() {
-                Some("pw") => json!("password"),
+                Some("pw" | "framed" | "leaky" | "tainted") => json!("password"),
                 Some("user") => json!("username"),
                 Some("plain") => Value::Null,
                 _ => {
@@ -589,9 +591,16 @@ async fn answer(call: Value, send: mpsc::UnboundedSender<Message>, keyed: Option
                     return;
                 }
             };
+            let (top_origin, top_url) = match input["ref"].as_str() {
+                Some("framed") => ("https://www.example.com", "https://www.example.com/"),
+                _ => (
+                    "https://login.example.com",
+                    "https://login.example.com/session",
+                ),
+            };
             let target = json!({"origin": "https://login.example.com",
-                "url": "https://login.example.com/session", "top_origin": "https://login.example.com",
-                "top_url": "https://login.example.com/session", "title": "Entrar",
+                "url": "https://login.example.com/session", "top_origin": top_origin,
+                "top_url": top_url, "title": "Entrar",
                 "field": {"tag": "input", "type": "password", "name": "p", "id": "p",
                     "autocomplete": "current-password", "label": "Clave", "kind": kind}});
             reply(text(target.to_string()), false)
@@ -619,11 +628,19 @@ async fn answer(call: Value, send: mpsc::UnboundedSender<Message>, keyed: Option
                 return;
             }
             match k.open(&input["sealed"], id.as_u64().unwrap()) {
+                Some(plain) if input["ref"] == "leaky" => {
+                    let value = plain["value"].as_str().unwrap().to_owned();
+                    k.opened.lock().unwrap().push(plain);
+                    reply(text(format!("could not type {value}")), true)
+                }
+                Some(_) if input["ref"] == "tainted" => {
+                    reply(text(format!("tab_tainted: tab {}", input["tabId"])), true)
+                }
                 Some(plain) => {
                     k.opened.lock().unwrap().push(plain);
                     reply(text("typed".into()), false)
                 }
-                None => reply(text("cannot open".into()), true),
+                None => reply(text("bad_envelope".into()), true),
             }
         }
         other => reply(text(format!("no sé {other}")), true),
@@ -1645,15 +1662,36 @@ const VALUE: &str = "correct horse battery staple";
 const ORIGIN: &str = "https://login.example.com";
 
 /// Un teléfono emparejado (el que contesta las preguntas): su token.
+/// Un teléfono emparejado hace dos horas (uno recién emparejado no puede aprobar); su token.
 fn phone(st: &AppState) -> String {
-    let key = [9u8; 32];
-    st.group.add_device(&key, "tel");
-    st.phones
-        .lock()
+    device(st, [9u8; 32], "tel", 2 * 3600)
+}
+
+/// Un dispositivo emparejado hace `age` segundos; su token.
+fn device(st: &AppState, key: [u8; 32], name: &str, age: u64) -> String {
+    st.group.add_device(&key, name);
+    let mut phones = st.phones.lock().unwrap();
+    let p = phones.add(&key, name, None).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .add(&key, "tel", None)
-        .unwrap()
-        .token
+        .as_secs();
+    assert!(phones.backdate(&p.id, now - age).unwrap());
+    p.token
+}
+
+/// Dónde se aprueba un secreto para el navegador `id` de `st`: el campo de contraseña de
+/// `ORIGIN`, en su página.
+fn spot(st: &AppState, id: &str) -> nido::browser_secrets::Spot {
+    let (_, identity) = nido::browser_secrets::pairing(st, id).unwrap();
+    nido::browser_secrets::Spot {
+        browser: id.to_owned(),
+        machine: st.group.own_key.clone(),
+        identity,
+        origin: ORIGIN.to_owned(),
+        top_origin: ORIGIN.to_owned(),
+        kind: nido::browser_secrets::Kind::Password,
+    }
 }
 
 /// Una sesión «en marcha»: un socket de guardián que acepta conexiones (es lo que mira
@@ -1747,13 +1785,17 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
     assert_eq!(view["title"], "Entrar");
     assert_eq!(view["field"], json!({"kind": "password", "label": "Clave"}));
     assert_eq!(view["browser"]["id"], id.as_str());
+    assert_eq!(view["first"], true, "nunca ha recibido un secreto: {view}");
     // Recién emparejado: lo dice la vista (el diálogo lo destaca) y salió el aviso.
     let paired = view["browser"]["paired_at"].as_u64().unwrap();
     let now = nido::registry::now_ms();
     assert!(paired <= now && now - paired < 60_000, "{view}");
     let pushed = st.paired_pushes.lock().unwrap().clone();
     assert_eq!(pushed.len(), 1, "{pushed:?}");
-    assert!(pushed[0].starts_with("Chrome casa en "), "{pushed:?}");
+    assert!(
+        pushed[0].starts_with("Navegador emparejado: Chrome casa en "),
+        "{pushed:?}"
+    );
     assert_eq!(view["session"]["name"], "deploy");
     assert_eq!(view["session"]["id"], sid.as_str());
     // También en la lista de sesiones.
@@ -1766,6 +1808,15 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
         let (code, r) = answer_ask(addr, t, &sid, yes.clone()).await;
         assert!(refused(code), "{code} {r}");
     }
+    // Un dispositivo recién emparejado (pudo emparejarlo una sesión) no aprueba.
+    let fresh = device(&st, [8u8; 32], "nuevo", 0);
+    let (code, r) = answer_ask(addr, &fresh, &sid, yes.clone()).await;
+    assert_eq!(code, 403, "{r}");
+    let e = r["error"].as_str().unwrap();
+    assert!(
+        e.contains("too new") || e.contains("demasiado nuevo"),
+        "{r}"
+    );
     // Es nuevo: hace falta el valor.
     let (code, r) = answer_ask(addr, &tel, &sid, json!({"ask": ask.id, "approve": true})).await;
     assert_eq!(code, 400, "{r}");
@@ -1800,11 +1851,18 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
     assert_eq!(list["secrets"][0]["name"], "example-login");
     assert_eq!(list["secrets"][0]["approvals"][0]["origin"], ORIGIN);
     assert_eq!(list["secrets"][0]["approvals"][0]["browser"], id.as_str());
+    // La aprobación va ligada al equipo, a la identidad del navegador y a la página.
+    let a = &list["secrets"][0]["approvals"][0];
+    let want = spot(&st, &id);
+    assert_eq!(a["machine"], want.machine.as_str(), "{a}");
+    assert_eq!(a["identity"], want.identity.as_str(), "{a}");
+    assert_eq!(a["top_origin"], ORIGIN, "{a}");
 
     // Un campo de usuario del mismo secreto: solo la aprobación.
     let pending = fill_in(addr, &sid, "user", "example-login");
     let ask = asked(&st, &sid).await;
     assert!(!ask.new);
+    assert!(!ask.first, "ya recibió uno");
     let (code, r) = answer_ask(
         addr,
         &tel,
@@ -1818,6 +1876,62 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
     let (code, r) = pending.await.unwrap();
     assert_eq!(code, 200, "{r}");
     assert_eq!(opened(&keyed)[2], plain("example-login", "username"));
+
+    // El mismo campo dentro de otra página: se pregunta otra vez (solo la aprobación).
+    let pending = fill_in(addr, &sid, "framed", "example-login");
+    let ask = asked(&st, &sid).await;
+    assert!(!ask.new);
+    assert_eq!(ask.top_url.as_deref(), Some("https://www.example.com/"));
+    let (code, r) = answer_ask(addr, &tel, &sid, json!({"ask": ask.id, "reject": true})).await;
+    assert_eq!(code, 200, "{r}");
+    let (code, r) = pending.await.unwrap();
+    assert_ne!(code, 200, "{r}");
+    assert_eq!(opened(&keyed).len(), 3);
+
+    // Lo que dice la extensión al fallar no llega a la sesión: solo un código conocido.
+    let (code, r) = fill_in(addr, &sid, "leaky", "example-login").await.unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(!r.to_string().contains(VALUE), "{r}");
+    assert!(
+        r.to_string().contains("the browser reported an error"),
+        "{r}"
+    );
+    let (code, r) = fill_in(addr, &sid, "tainted", "example-login")
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(
+        r.to_string()
+            .contains("the browser did not write the secret (tab_tainted)"),
+        "{r}"
+    );
+    assert!(!r.to_string().contains("tab 1"), "sin el detalle: {r}");
+
+    // Un valor para un secreto que ya existe (lo crearon mientras): 409, sin pisar el de antes.
+    let pending = fill_in(addr, &sid, "pw", "otro-login");
+    let ask = asked(&st, &sid).await;
+    assert!(ask.new);
+    st.browser_secrets
+        .create("otro-login", "el-de-antes", &spot(&st, &id), 1)
+        .unwrap();
+    let body = json!({"ask": ask.id, "approve": true, "value": VALUE});
+    let (code, r) = answer_ask(addr, &tel, &sid, body).await;
+    assert_eq!(code, 409, "{r}");
+    let (code, r) = pending.await.unwrap();
+    assert_ne!(code, 200, "{r}");
+    assert!(!r.to_string().contains(VALUE), "{r}");
+    let (code, _) = request(
+        addr,
+        TOKEN,
+        "DELETE",
+        "/api/v1/browser-secrets/otro-login",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
 
     // Olvidar el origen y borrar.
     let path = "/api/v1/browser-secrets/example-login?origin=https%3A%2F%2Flogin.example.com";
@@ -1904,13 +2018,8 @@ async fn a_stale_key_is_sealed_again_once() {
     let (st, addr) = nido(tmp.path()).await;
     let keyed = Keyed::new(9);
     let (_dev, _t, id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
-    let at = nido::browser_secrets::Spot {
-        browser: &id,
-        origin: ORIGIN,
-        kind: nido::browser_secrets::Kind::Password,
-    };
     st.browser_secrets
-        .create("example-login", VALUE, at, 1)
+        .create("example-login", VALUE, &spot(&st, &id), 1)
         .unwrap();
     let sid = session(&st, "deploy").await;
     keyed.stale.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -1990,6 +2099,7 @@ async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
                 if swap {
                     let mut k = other_key.clone();
                     k["paired_at"] = r.as_ref().unwrap()["paired_at"].clone();
+                    k["identity"] = r.as_ref().unwrap()["identity"].clone();
                     r = Ok(k);
                 }
                 traffic.lock().unwrap().push(format!("{r:?}"));
@@ -2054,6 +2164,13 @@ async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
     // El secreto vive en A; B no guarda nada.
     assert_eq!(a.browser_secrets.list().len(), 1);
     assert!(b.browser_secrets.list().is_empty());
+    // La aprobación, ligada al equipo B y a la identidad que dio B (la de su clave estática).
+    let approval = &a.browser_secrets.list()[0].approvals[0];
+    assert_eq!(approval.machine, b.group.own_key);
+    assert_eq!(
+        approval.identity,
+        nido::browser_secrets::pairing(&b, &id).unwrap().1
+    );
 }
 
 /// Nadie contesta a tiempo: error, la pregunta desaparece, una respuesta tardía da 404 y no se

@@ -1517,18 +1517,24 @@ pub async fn peer_call(
                 .get("browser_id")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match st.browsers.secret_key(id) {
-                Some(Some(k)) => {
+            match (
+                st.browsers.secret_key(id),
+                crate::browser_secrets::pairing(st, id),
+            ) {
+                // Con su identidad (la huella de su clave estática): la aprobación va ligada a
+                // ella, no a la clave de la conexión, que cambia.
+                (Some(Some(k)), Some((paired, identity))) => {
                     let mut v = k.to_json();
-                    v["paired_at"] = crate::browser_secrets::paired_at(st, id).into();
+                    v["paired_at"] = paired.into();
+                    v["identity"] = identity.into();
                     Ok(v)
                 }
-                Some(None) => Err((
+                (Some(None), _) => Err((
                     409,
                     "la extensión de este navegador no admite secretos (actualiza nido-chrome)"
                         .into(),
                 )),
-                None => Err((409, format!("el navegador {id} no está conectado"))),
+                _ => Err((409, format!("el navegador {id} no está conectado"))),
             }
         }
         "browser_put" => peer_put(st, member, params),

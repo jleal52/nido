@@ -1352,6 +1352,15 @@ const TABLE: &[(&str, &str)] = &[
         "ese secreto ya no espera respuesta",
         "that secret is no longer waiting for an answer",
     ),
+    ("el secreto ya existe", "the secret already exists"),
+    (
+        "este dispositivo es demasiado nuevo para aprobar",
+        "this device is too new to approve",
+    ),
+    (
+        "el navegador ya no es el que se aprobó: vuelve a intentarlo",
+        "the browser is no longer the one that was approved: try again",
+    ),
     (
         "solo un teléfono o una web emparejados pueden contestar un secreto",
         "only a paired phone or browser can answer a secret",
@@ -2403,6 +2412,14 @@ mod tests {
         assert_eq!(
             english("«secret_target» no se puede llamar desde una sesión"),
             "«secret_target» cannot be called from a session"
+        );
+        assert_eq!(
+            english("este dispositivo es demasiado nuevo para aprobar"),
+            "this device is too new to approve"
+        );
+        assert_eq!(
+            english("no se pudo guardar el secreto: el secreto ya existe"),
+            "could not save the secret: the secret already exists"
         );
     }
 
