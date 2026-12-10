@@ -426,6 +426,14 @@ impl State {
             self.browsers.drain(..).map(|b| (b.id.clone(), b)).collect();
         for b in &other.browsers {
             match browsers.get(&b.id) {
+                // Un navegador no cambia de equipo: con el mismo id en otro, es otro que se hace
+                // pasar por él (le llegarían sus secretos). Se ignora, también si es una baja.
+                Some(cur) if cur.machine != b.machine => {
+                    eprintln!(
+                        "nido: se ignora el navegador {} de otro equipo: ese id ya es de uno",
+                        b.id
+                    );
+                }
                 Some(cur) if !newer(cur.at, cur.removed, b.at, b.removed) => {}
                 _ => {
                     browsers.insert(b.id.clone(), b.clone());
@@ -2638,6 +2646,39 @@ mod tests {
             browsers: vec![old],
             ..Default::default()
         }));
+    }
+
+    /// El id de un navegador no cambia de equipo al juntar estados: ni con una entrada más
+    /// nueva ni con una baja.
+    #[test]
+    fn a_browser_does_not_change_machine() {
+        let now = now_ms();
+        let entry = |machine: &str, at: u64, removed: bool| BrowserEntry {
+            id: "b1".into(),
+            machine: machine.into(),
+            name: "Chrome".into(),
+            at,
+            removed,
+        };
+        let mut mine = State {
+            browsers: vec![entry("equipo-a", now - DAY, false)],
+            ..Default::default()
+        };
+        for fake in [entry("equipo-b", now, false), entry("equipo-b", now, true)] {
+            let other = State {
+                browsers: vec![fake],
+                ..Default::default()
+            };
+            assert!(!mine.merge(&other));
+            assert_eq!(mine.browsers, vec![entry("equipo-a", now - DAY, false)]);
+        }
+        // Del mismo equipo, sí.
+        let other = State {
+            browsers: vec![entry("equipo-a", now, true)],
+            ..Default::default()
+        };
+        assert!(mine.merge(&other));
+        assert!(mine.browsers[0].removed);
     }
 
     #[test]
