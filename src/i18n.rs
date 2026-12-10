@@ -1644,6 +1644,14 @@ const TABLE: &[(&str, &str)] = &[
         "the browser {0} ({1}) is not connected",
     ),
     (
+        "el navegador {} ({}) no está conectado: {}",
+        "the browser {0} ({1}) is not connected: {2}",
+    ),
+    (
+        "este equipo no está conectado al hub",
+        "this machine is not connected to the hub",
+    ),
+    (
         "el navegador {} ya no está emparejado: elige otro con select_browser",
         "the browser {0} is no longer paired: choose another one with select_browser",
     ),

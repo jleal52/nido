@@ -369,10 +369,16 @@ const TOOLS: &str = r#"[
 ]"#;
 
 impl Extension {
-    async fn start(mut ws: Ws, tools: bool) -> Self {
+    async fn start(ws: Ws, tools: bool) -> Self {
+        let list = tools.then(|| serde_json::from_str(TOOLS).unwrap());
+        Self::start_as(ws, "0.1.0", list).await
+    }
+
+    /// Con esa versión en el `hello` y, si se da, esa lista de herramientas.
+    async fn start_as(mut ws: Ws, version: &str, tools: Option<Value>) -> Self {
         ws.send(Message::Text(
             json!({"type": "hello", "browser_id": "id-de-la-extension", "name": "Chrome",
-                "os": "linux", "ua": "prueba", "version": "0.1.0"})
+                "os": "linux", "ua": "prueba", "version": version})
             .to_string()
             .into(),
         ))
@@ -382,8 +388,7 @@ impl Extension {
             Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t).unwrap(),
             other => panic!("sin welcome: {other:?}"),
         };
-        if tools {
-            let list: Value = serde_json::from_str(TOOLS).unwrap();
+        if let Some(list) = tools {
             ws.send(Message::Text(
                 json!({"type": "tool_list", "tools": list})
                     .to_string()
@@ -1319,4 +1324,146 @@ async fn the_mcp_server_drives_the_browser_through_the_api() {
         .unwrap();
     let path = text.strip_prefix("Saved to ").unwrap();
     assert_eq!(std::fs::read(path).unwrap().len(), 100, "{r}");
+}
+
+fn tool_list(names: &[&str]) -> Value {
+    Value::Array(
+        names
+            .iter()
+            .map(|n| json!({"name": n, "description": n, "inputSchema": {"type": "object"}}))
+            .collect(),
+    )
+}
+
+async fn current_tools(addr: SocketAddr) -> Vec<String> {
+    let (_, t) = request(addr, TOKEN, "GET", "/api/v1/browsers/tools", None, None).await;
+    t["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn tools_become(addr: SocketAddr, want: &[&str]) {
+    for _ in 0..200 {
+        if current_tools(addr).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("la lista es {:?}, no {want:?}", current_tools(addr).await);
+}
+
+/// La lista de herramientas va con el navegador que la mandó: una versión inflada no se
+/// publica (y el navegador sigue), el dueño la cambia aunque baje de versión, otro solo la quita
+/// con una versión mayor, y al quitar al dueño vale la de otro navegador vivo (o ninguna).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_list_follows_its_browser() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(60));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let (_d1, t1, id1, tun1, ext1) = paired_extension(&st, addr, false).await;
+    let (_d2, t2, id2, tun2, ext2) = paired_extension(&st, addr, false).await;
+    drop((ext1, ext2));
+
+    // Versión inflada: sin lista, pero el navegador funciona.
+    let ws = tun1.browser_ws(&t1).await.unwrap();
+    let inflated =
+        Extension::start_as(ws, "18446744073709551615", Some(tool_list(&["navigate"]))).await;
+    let sid = session(&st, "proyecto").await;
+    st.registry
+        .lock()
+        .await
+        .update(&sid, |s| s.browser = Some(id1.clone()))
+        .unwrap();
+    let (code, _) = call(
+        addr,
+        &sid,
+        "navigate",
+        json!({"url": "https://a.invalid"}),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(current_tools(addr).await.is_empty());
+    assert!(st.group.browser_tools().is_none());
+    drop(inflated);
+
+    // El 1 con 0.2.0; el 2 con la misma versión no la quita; con una mayor, sí.
+    let ws = tun1.browser_ws(&t1).await.unwrap();
+    let e1 = Extension::start_as(ws, "0.2.0", Some(tool_list(&["uno"]))).await;
+    tools_become(addr, &["uno"]).await;
+    let ws = tun2.browser_ws(&t2).await.unwrap();
+    let e2 = Extension::start_as(ws, "0.2.0", Some(tool_list(&["dos"]))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(current_tools(addr).await, ["uno"]);
+    drop(e2);
+    let ws = tun2.browser_ws(&t2).await.unwrap();
+    let e2 = Extension::start_as(ws, "0.3.0", Some(tool_list(&["dos", "tres"]))).await;
+    tools_become(addr, &["dos", "tres"]).await;
+    // El dueño baja de versión: vale la suya nueva (el 1 tiene 0.2.0, menor que la de antes,
+    // pero mayor que la nueva del 2).
+    drop(e2);
+    let ws = tun2.browser_ws(&t2).await.unwrap();
+    let e2 = Extension::start_as(ws, "0.1.0", Some(tool_list(&["dos"]))).await;
+    tools_become(addr, &["uno"]).await;
+    drop(e1);
+
+    // Quitado el dueño, vale la del otro; quitados los dos, ninguna.
+    let (code, _) = request(
+        addr,
+        TOKEN,
+        "DELETE",
+        &format!("/api/v1/browsers/{id1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 204);
+    tools_become(addr, &["dos"]).await;
+    let (code, _) = request(
+        addr,
+        TOKEN,
+        "DELETE",
+        &format!("/api/v1/browsers/{id2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 204);
+    tools_become(addr, &[]).await;
+    assert!(st.group.browser_tools().is_none());
+    drop(e2);
+}
+
+/// Un navegador de otro equipo, con este nido sin hub: el error, al momento.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_out_of_reach_fails_at_once() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(30));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let key = B64.encode([7u8; 32]);
+    st.group.add_member("b-id", &key, "equipo-b");
+    st.group.merge(&nido::group::State {
+        browsers: vec![nido::group::BrowserEntry {
+            id: "lejos".into(),
+            machine: key,
+            name: "Chrome lejos".into(),
+            at: 1,
+            removed: false,
+        }],
+        ..Default::default()
+    });
+    let sid = session(&st, "proyecto").await;
+    st.registry
+        .lock()
+        .await
+        .update(&sid, |s| s.browser = Some("lejos".into()))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (code, r) = call(addr, &sid, "navigate", json!({}), None).await;
+    assert_eq!(code, 409, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("hub"), "{r}");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

@@ -13,7 +13,7 @@
 //! - Las sesiones lo usan con `nido mcp-browser` (ver `mcp_browser.rs`), que llama a la API local
 //!   (`/api/v1/browsers/…`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -137,23 +137,37 @@ struct Put {
     last: Instant,
 }
 
-/// La última lista de herramientas de la extensión (`browser_tools.json`).
+/// Una lista de herramientas de una extensión: la que mandó un navegador (`browser`, del equipo
+/// de clave `machine`) con su versión.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolsFile {
     pub hash: String,
     /// Cuándo llegó (ms).
     pub at: u64,
     pub tools: Value,
-    /// La versión de la extensión que la mandó.
-    #[serde(default)]
     pub version: String,
+    pub browser: String,
+    pub machine: String,
 }
 
 impl ToolsFile {
-    /// Como `ToolsStamp::rank`.
-    pub fn rank(&self) -> (Vec<u64>, &str) {
-        (crate::group::version_key(&self.version), &self.hash)
+    /// ¿Es la de esa huella?
+    fn matches(&self, stamp: &ToolsStamp) -> bool {
+        self.hash == stamp.hash
+            && self.version == stamp.version
+            && self.browser == stamp.browser
+            && self.machine == stamp.machine
     }
+}
+
+/// Lo que se guarda en `browser_tools.json`: la última lista de cada navegador de aquí y la que
+/// vale para el grupo (`current`, la que ven las sesiones).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ToolsStore {
+    #[serde(default)]
+    own: BTreeMap<String, ToolsFile>,
+    #[serde(default)]
+    current: Option<ToolsFile>,
 }
 
 /// Topes de la lista de herramientas de una extensión.
@@ -202,8 +216,8 @@ pub struct Browsers {
     next_id: AtomicU64,
     timings: std::sync::Mutex<Timings>,
     tools_path: std::path::PathBuf,
-    tools: std::sync::Mutex<Option<ToolsFile>>,
-    /// El hash de la lista: cambia cuando llega otra.
+    tools: std::sync::Mutex<ToolsStore>,
+    /// El hash de la lista que vale: cambia cuando cambia ella.
     tools_rev: watch::Sender<String>,
     /// Lo conectado cambia (para quien espere a un navegador).
     connected_rev: watch::Sender<u64>,
@@ -216,14 +230,27 @@ pub struct Browsers {
     /// Los equipos (su clave) de los navegadores que usó cada sesión de aquí: a ellos se les
     /// dice `session_closed` al borrarla.
     used: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    /// Los equipos (su clave) que hace poco no contestaron: sus navegadores se dan por
+    /// desconectados un rato (`DOWN_FOR`), sin esperar a que vuelvan a fallar.
+    down: std::sync::Mutex<HashMap<String, Instant>>,
 }
+
+/// Cuánto se da por caído un equipo que no contestó.
+const DOWN_FOR: Duration = Duration::from_secs(30);
+const NO_HUB: &str = "este equipo no está conectado al hub";
+const PEER_SILENT: &str = "el otro equipo no contesta";
 
 impl Browsers {
     pub fn load(tools_path: std::path::PathBuf) -> Self {
-        let tools: Option<ToolsFile> = std::fs::read(&tools_path)
+        let tools: ToolsStore = std::fs::read(&tools_path)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        let hash = tools.as_ref().map(|t| t.hash.clone()).unwrap_or_default();
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let hash = tools
+            .current
+            .as_ref()
+            .map(|t| t.hash.clone())
+            .unwrap_or_default();
         Self {
             conns: Default::default(),
             generation: AtomicU64::new(1),
@@ -237,7 +264,27 @@ impl Browsers {
             puts: Default::default(),
             calls: Default::default(),
             used: Default::default(),
+            down: Default::default(),
         }
+    }
+
+    /// Ese equipo contestó (`true`) o no (`false`).
+    fn heard(&self, machine: &str, answered: bool) {
+        let mut down = self.down.lock().expect("caídos");
+        if answered {
+            down.remove(machine);
+        } else {
+            down.insert(machine.to_owned(), Instant::now());
+        }
+    }
+
+    /// ¿No contestó hace poco?
+    fn is_down(&self, machine: &str) -> bool {
+        self.down
+            .lock()
+            .expect("caídos")
+            .get(machine)
+            .is_some_and(|t| t.elapsed() < DOWN_FOR)
     }
 
     pub fn timings(&self) -> Timings {
@@ -259,30 +306,69 @@ impl Browsers {
         self.connected_rev.subscribe()
     }
 
+    /// La lista que vale para el grupo (la que ven las sesiones).
     pub fn tools(&self) -> Option<ToolsFile> {
-        self.tools.lock().expect("herramientas").clone()
+        self.tools.lock().expect("herramientas").current.clone()
+    }
+
+    /// La última lista del navegador `id` de aquí.
+    pub fn own_tools(&self, id: &str) -> Option<ToolsFile> {
+        self.tools
+            .lock()
+            .expect("herramientas")
+            .own
+            .get(id)
+            .cloned()
     }
 
     pub fn watch_tools(&self) -> watch::Receiver<String> {
         self.tools_rev.subscribe()
     }
 
-    /// Guarda una lista nueva si gana a la que hay (`ToolsFile::rank`); `false` si no.
-    pub fn set_tools(&self, file: ToolsFile) -> bool {
+    fn save_tools(&self, store: &ToolsStore) {
+        if let Ok(b) = serde_json::to_vec(store)
+            && let Err(e) = crate::sys::write_private_atomic(&self.tools_path, &b)
         {
-            let mut cur = self.tools.lock().expect("herramientas");
-            if cur.as_ref().is_some_and(|c| c.rank() >= file.rank()) {
-                return false;
-            }
-            if let Ok(b) = serde_json::to_vec(&file)
-                && let Err(e) = crate::sys::write_private_atomic(&self.tools_path, &b)
-            {
-                eprintln!("nido: no se pudo guardar la lista de herramientas del navegador: {e}");
-            }
-            *cur = Some(file.clone());
+            eprintln!("nido: no se pudo guardar la lista de herramientas del navegador: {e}");
         }
-        self.tools_rev.send_replace(file.hash);
+    }
+
+    /// Apunta la última lista de un navegador de aquí; `false` si ya era esa (misma huella y
+    /// versión).
+    fn set_own(&self, file: ToolsFile) -> bool {
+        let mut store = self.tools.lock().expect("herramientas");
+        if store
+            .own
+            .get(&file.browser)
+            .is_some_and(|c| c.hash == file.hash && c.version == file.version)
+        {
+            return false;
+        }
+        store.own.insert(file.browser.clone(), file);
+        self.save_tools(&store);
         true
+    }
+
+    /// Olvida la lista de un navegador de aquí (quitado).
+    fn forget_own(&self, id: &str) {
+        let mut store = self.tools.lock().expect("herramientas");
+        if store.own.remove(id).is_some() {
+            self.save_tools(&store);
+        }
+    }
+
+    /// Cambia la lista que vale para el grupo (o ninguna).
+    pub fn set_current(&self, file: Option<ToolsFile>) {
+        let hash = file.as_ref().map(|f| f.hash.clone()).unwrap_or_default();
+        {
+            let mut store = self.tools.lock().expect("herramientas");
+            if store.current == file {
+                return;
+            }
+            store.current = file;
+            self.save_tools(&store);
+        }
+        self.tools_rev.send_replace(hash);
     }
 
     /// La sesión `session` (de aquí) usó un navegador del equipo de clave `machine`.
@@ -547,7 +633,7 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
                 last = tokio::time::Instant::now();
                 match m {
                     Message::Text(text) => {
-                        if let Some(reply) = on_text(&st, &pending, &version, &text) {
+                        if let Some(reply) = on_text(&st, &pending, &id, &version, &text) {
                             let _ = tx.send(Message::Text(reply.into())).await;
                         }
                     }
@@ -587,7 +673,13 @@ fn unauthorized() -> String {
 }
 
 /// Un mensaje de texto de la extensión; lo que haya que contestarle.
-fn on_text(st: &AppState, pending: &Pending, version: &str, text: &str) -> Option<String> {
+fn on_text(
+    st: &AppState,
+    pending: &Pending,
+    browser: &str,
+    version: &str,
+    text: &str,
+) -> Option<String> {
     if text.len() > MAX_RESULT {
         // Solo se mira de quién es, para decírselo a la sesión.
         if let Ok(h) = serde_json::from_str::<Head>(text)
@@ -606,8 +698,15 @@ fn on_text(st: &AppState, pending: &Pending, version: &str, text: &str) -> Optio
         Some("ping") => Some(json!({"type": "pong"}).to_string()),
         Some("tool_list") => {
             let tools = v.get("tools").cloned().unwrap_or(Value::Null);
-            match check_tools(&tools) {
-                Ok(()) => tools_arrived(st, tools, version),
+            // Con una versión que no lo es (o con números de más), el navegador sigue, pero su
+            // lista no se publica: no podría fijarse para siempre con una versión inflada.
+            let checked = if crate::group::valid_version(version) {
+                check_tools(&tools)
+            } else {
+                Err(format!("versión no válida: {version:?}"))
+            };
+            match checked {
+                Ok(()) => tools_arrived(st, browser, tools, version),
                 Err(e) => eprintln!("nido: lista de herramientas del navegador no válida: {e}"),
             }
             None
@@ -626,34 +725,68 @@ fn on_text(st: &AppState, pending: &Pending, version: &str, text: &str) -> Optio
     }
 }
 
-/// Llegó una lista de herramientas (ya comprobada) de una extensión de aquí: si gana a la que
-/// hay, se guarda y, si gana también a la del grupo, se cuenta su huella.
-fn tools_arrived(st: &AppState, tools: Value, version: &str) {
+/// Llegó una lista de herramientas (ya comprobada) del navegador `browser` de aquí: si es otra
+/// (u otra versión), sustituye a la suya de antes y se cuenta su huella al grupo, que decide
+/// cuál vale (`group::tools_winner`).
+fn tools_arrived(st: &AppState, browser: &str, tools: Value, version: &str) {
     let hash = tools_hash(&tools);
     let at = crate::group::now_ms();
+    let machine = st.group.own_key.clone();
     let file = ToolsFile {
         hash: hash.clone(),
         at,
         tools,
         version: version.to_owned(),
+        browser: browser.to_owned(),
+        machine: machine.clone(),
     };
-    if !st.browsers.set_tools(file) {
+    if !st.browsers.set_own(file) {
         return;
     }
-    let stamp = ToolsStamp {
+    st.group.set_browser_tools(ToolsStamp {
         hash,
         at,
-        machine: st.group.own_key.clone(),
+        machine,
         version: version.to_owned(),
+        browser: browser.to_owned(),
+    });
+    st.group_changed();
+    settle_tools(st);
+}
+
+/// Pone al día la lista que vale aquí con la que vale en el grupo, sin pedir nada a otro
+/// equipo: la de un navegador de aquí, ninguna, o fuera la de un navegador que ya no cuenta
+/// (quitado). Si vale la de otro equipo, la trae `sync_tools`. Devuelve la que falta traer.
+pub fn settle_tools(st: &AppState) -> Option<ToolsStamp> {
+    let Some(w) = st.group.browser_tools() else {
+        st.browsers.set_current(None);
+        return None;
     };
-    if st
-        .group
-        .browser_tools()
-        .is_none_or(|cur| stamp.rank() > cur.rank())
-    {
-        st.group.set_browser_tools(stamp);
-        st.group_changed();
+    let current = st.browsers.tools();
+    if current.as_ref().is_some_and(|c| c.matches(&w)) {
+        return None;
     }
+    if w.machine == st.group.own_key {
+        let own = st.browsers.own_tools(&w.browser).filter(|f| f.matches(&w));
+        st.browsers.set_current(own);
+        return None;
+    }
+    // La de antes, si era de un navegador que ya no cuenta, fuera ya.
+    let alive = st.group.snapshot().browser_tools;
+    if current.as_ref().is_some_and(|c| {
+        !alive
+            .iter()
+            .any(|t| c.browser == t.browser && c.machine == t.machine)
+    }) {
+        st.browsers.set_current(None);
+    }
+    Some(w)
+}
+
+/// Un navegador de aquí deja de estar: su lista, fuera (y la que vale, al día).
+pub fn forget_tools(st: &AppState, id: &str) {
+    st.browsers.forget_own(id);
+    settle_tools(st);
 }
 
 // ---------- Los navegadores del grupo ----------
@@ -729,11 +862,9 @@ pub async fn list(st: &AppState) -> Vec<Listed> {
         .await;
         let r = match r {
             Ok(r) => r.map_err(crate::mcp_api::peer_fail),
-            Err(_) => Err(fail(
-                StatusCode::GATEWAY_TIMEOUT,
-                "el otro equipo no contesta",
-            )),
+            Err(_) => Err(fail(StatusCode::GATEWAY_TIMEOUT, PEER_SILENT)),
         };
+        st.browsers.heard(&m.key, r.is_ok());
         (*m, r)
     }))
     .await;
@@ -772,6 +903,7 @@ pub async fn list(st: &AppState) -> Vec<Listed> {
 /// otros equipos, como conectados (si no lo están, lo dirá su equipo al llamarlos).
 fn known_all(st: &AppState) -> Vec<Listed> {
     let me = Machine::of(st);
+    let reaches = st.reaches_peers();
     let own = st.group.own_key.clone();
     let mut out: Vec<Listed> = local_browsers(st)
         .into_iter()
@@ -793,13 +925,22 @@ fn known_all(st: &AppState) -> Vec<Listed> {
         let Some(m) = me.others.iter().find(|m| m.key == b.machine) else {
             continue;
         };
+        // Sin hub no se llega a ningún otro equipo; y uno que no contestó hace poco se da por
+        // caído: el error, al momento.
+        let error = if !reaches {
+            Some(NO_HUB)
+        } else if st.browsers.is_down(&m.key) {
+            Some(PEER_SILENT)
+        } else {
+            None
+        };
         out.push(Listed {
             id: b.id,
             name: b.name,
             machine: Machine::name_of(m),
             machine_id: m.id.clone(),
-            connected: true,
-            error: None,
+            connected: error.is_none(),
+            error: error.map(crate::i18n::tr),
             selected: false,
             machine_key: m.key.clone(),
         });
@@ -833,6 +974,7 @@ async fn refresh(st: &AppState, b: &mut Listed) {
     .await;
     match r {
         Ok(Ok(v)) => {
+            st.browsers.heard(&m.key, true);
             b.connected = v
                 .get("browsers")
                 .and_then(Value::as_array)
@@ -841,12 +983,14 @@ async fn refresh(st: &AppState, b: &mut Listed) {
                 .any(|x| x["id"] == b.id.as_str() && x["connected"] == true);
         }
         Ok(Err(e)) => {
+            st.browsers.heard(&m.key, false);
             b.connected = false;
             b.error = Some(crate::i18n::tr(&crate::mcp_api::peer_fail(e).1));
         }
         Err(_) => {
+            st.browsers.heard(&m.key, false);
             b.connected = false;
-            b.error = Some(crate::i18n::tr("el otro equipo no contesta"));
+            b.error = Some(crate::i18n::tr(PEER_SILENT));
         }
     }
 }
@@ -873,10 +1017,11 @@ pub fn pick<'a>(choice: Option<&str>, list: &'a [Listed]) -> Result<&'a Listed, 
             ));
         };
         if !b.connected {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                format!("el navegador {} ({}) no está conectado", b.name, b.id),
-            ));
+            let msg = match &b.error {
+                Some(e) => format!("el navegador {} ({}) no está conectado: {e}", b.name, b.id),
+                None => format!("el navegador {} ({}) no está conectado", b.name, b.id),
+            };
+            return Err(fail(StatusCode::CONFLICT, msg));
         }
         return Ok(b);
     }
@@ -946,6 +1091,8 @@ pub fn remove(st: &AppState, id: &str) -> Result<(), Fail> {
         st.hub.unsession(id);
     }
     let in_group = st.group.remove_browser(id);
+    // Su lista, fuera: vale la de otro navegador vivo (o ninguna).
+    forget_tools(st, id);
     if !here && !in_group {
         return Err(fail(
             StatusCode::NOT_FOUND,
@@ -1003,6 +1150,7 @@ pub fn reconcile(st: &AppState) {
                 let _ = st.phones.lock().expect("teléfonos").remove(&id);
                 st.browsers.kick(&id);
                 st.hub.unsession(&id);
+                forget_tools(st, &id);
                 eprintln!("nido: navegador quitado desde otro equipo: {name}");
             }
             Some(b) if b.name != name => {
@@ -1045,35 +1193,25 @@ pub fn spawn(st: Arc<AppState>) {
     });
 }
 
-/// Si el grupo tiene una lista de herramientas más nueva que la de aquí, en otro equipo, se le
-/// pide.
+/// Pone al día la lista que vale aquí y, si es la de un navegador de otro equipo, se la pide.
 pub async fn sync_tools(st: &AppState) {
-    let Some(stamp) = st.group.browser_tools() else {
+    let Some(w) = settle_tools(st) else {
         return;
     };
-    let ours = st.browsers.tools();
-    if ours.as_ref().is_some_and(|t| t.rank() >= stamp.rank()) {
-        return;
-    }
-    if stamp.machine == st.group.own_key {
-        return;
-    }
-    let Some(m) = st
-        .group
-        .others()
-        .into_iter()
-        .find(|m| m.key == stamp.machine)
-    else {
+    let Some(m) = st.group.others().into_iter().find(|m| m.key == w.machine) else {
         return;
     };
-    match fetch_tools(st, &m).await {
+    match fetch_tools(st, &m, &w.browser).await {
         Ok(file)
-            if file.hash == stamp.hash
+            if file.matches(&w)
                 && file.hash == tools_hash(&file.tools)
-                && file.version == stamp.version
+                && crate::group::valid_version(&file.version)
                 && check_tools(&file.tools).is_ok() =>
         {
-            st.browsers.set_tools(file);
+            // Que no haya cambiado mientras tanto.
+            if st.group.browser_tools().as_ref() == Some(&w) {
+                st.browsers.set_current(Some(file));
+            }
         }
         Ok(_) => eprintln!("nido: la lista de herramientas de {} no cuadra", m.name),
         Err(f) => eprintln!(
@@ -1083,10 +1221,10 @@ pub async fn sync_tools(st: &AppState) {
     }
 }
 
-async fn fetch_tools(st: &AppState, m: &Member) -> Result<ToolsFile, Fail> {
+async fn fetch_tools(st: &AppState, m: &Member, browser: &str) -> Result<ToolsFile, Fail> {
     let job = new_job_id();
     let r = st
-        .peer_member(m, "browser_tools", json!({"job": job}))
+        .peer_member(m, "browser_tools", json!({"job": job, "browser": browser}))
         .await
         .map_err(crate::mcp_api::peer_fail)?;
     let out = finished(st, m, &job, r).await?;
@@ -1199,7 +1337,10 @@ async fn remote_call(
         let mut silent = 0;
         loop {
             match r {
-                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => return Ok(v),
+                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => {
+                    st.browsers.heard(&m.key, true);
+                    return Ok(v);
+                }
                 Ok(_) => silent = 0,
                 // Sin respuesta: puede que lo recibiera. Se sigue esperando (nunca se repite: un
                 // clic no se repite); si no lo recibió, dirá que no hay ese trabajo. Si sigue sin
@@ -1207,6 +1348,7 @@ async fn remote_call(
                 Err((502, e)) => {
                     silent += 1;
                     if silent >= 3 {
+                        st.browsers.heard(&m.key, false);
                         return Err(crate::mcp_api::peer_fail((502, e)));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1498,7 +1640,8 @@ fn store_done(st: &AppState, key: String, out: Vec<u8>) -> Arc<Vec<u8>> {
 fn peer_tools(st: &AppState, member: &Member, params: &Value) -> e2e::PeerResult {
     valid_job(params)?;
     sweep(&st.browsers);
-    let Some(file) = st.browsers.tools() else {
+    let browser = params.get("browser").and_then(Value::as_str).unwrap_or("");
+    let Some(file) = st.browsers.own_tools(browser) else {
         return Err((404, "este equipo no tiene la lista de herramientas".into()));
     };
     // La lista tal cual (sin el `{"ok": …}` de los resultados de las llamadas).
@@ -1565,6 +1708,7 @@ async fn peer_start(st: &AppState, member: &Member, params: &Value) -> e2e::Peer
         },
     );
     let this = st.this();
+    let asker = member.clone();
     tokio::spawn(async move {
         let Some(st) = this else { return };
         let r = st
@@ -1575,7 +1719,12 @@ async fn peer_start(st: &AppState, member: &Member, params: &Value) -> e2e::Peer
             Ok(v) => json!({"ok": v}),
             Err(f) => json!({"error": f.1, "code": f.0.as_u16()}),
         };
-        let _ = tx.send(Some(Arc::new(serde_json::to_vec(&v).unwrap_or_default())));
+        let mut out = serde_json::to_vec(&v).unwrap_or_default();
+        // El resultado también cuenta en el tope de ese equipo: si no cabe, se queda el error.
+        if let Err((code, e)) = room(&st.browsers, &asker, false, false, out.len()) {
+            out = serde_json::to_vec(&json!({"error": e, "code": code})).unwrap_or_default();
+        }
+        let _ = tx.send(Some(Arc::new(out)));
     });
     peer_wait_job(st, member, params).await
 }
@@ -2088,39 +2237,72 @@ mod tests {
         assert!(check_tools(&big).is_err());
     }
 
-    /// Gana la lista de la extensión de versión mayor (y a igual versión, la de huella mayor),
-    /// sin mirar la hora; y la de aquí no vuelve atrás.
+    /// Qué lista vale en el grupo: la del navegador vivo de versión mayor; a igual versión, la
+    /// que llegó antes. Un navegador cambia la suya con cualquier versión; al quitarlo, vale la
+    /// de otro. Las versiones con números de más no valen.
     #[test]
-    fn the_newest_extension_wins_the_tool_list() {
-        let stamp = |version: &str, hash: &str, at: u64| ToolsStamp {
+    fn the_tool_list_of_the_group() {
+        use crate::group::{BrowserEntry, State, tools_winner, valid_version};
+        for ok in ["0.1.0", "1", "9999.0.0.1"] {
+            assert!(valid_version(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "18446744073709551615",
+            "10000.0.0",
+            "1.2.3.4.5",
+            "1.a",
+            "v1",
+            "1..2",
+        ] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+        let entry = |id: &str, removed: bool| BrowserEntry {
+            id: id.into(),
+            machine: "m".into(),
+            name: id.into(),
+            at: 1,
+            removed,
+        };
+        let stamp = |browser: &str, version: &str, hash: &str, at: u64| ToolsStamp {
             hash: hash.into(),
             at,
             machine: "m".into(),
             version: version.into(),
+            browser: browser.into(),
         };
-        assert!(stamp("0.10.0", "a", 1).rank() > stamp("0.9.9", "z", 9_999).rank());
-        assert!(stamp("1.0.0", "b", 1).rank() > stamp("1.0.0", "a", 9_999).rank());
-        let mut a = crate::group::State::default();
-        let mut b = crate::group::State::default();
-        a.browser_tools = Some(stamp("0.2.0", "a", 1));
-        b.browser_tools = Some(stamp("0.1.0", "b", 9_999));
-        assert!(!a.merge(&b));
-        assert!(b.merge(&a));
-        assert_eq!(b.browser_tools.as_ref().unwrap().version, "0.2.0");
-
-        let dir = tempfile::tempdir().unwrap();
-        let browsers = Browsers::load(dir.path().join("browser_tools.json"));
-        let file = |version: &str, tools: Value| ToolsFile {
-            hash: tools_hash(&tools),
-            at: 1,
-            tools,
-            version: version.into(),
+        let mut st = State {
+            browsers: vec![entry("a", false), entry("b", false)],
+            browser_tools: vec![
+                stamp("a", "0.2.0", "ha", 10),
+                stamp("b", "0.10.0", "hb", 20),
+            ],
+            ..Default::default()
         };
-        assert!(browsers.set_tools(file("0.2.0", json!([1]))));
-        assert!(!browsers.set_tools(file("0.1.0", json!([2]))));
-        assert!(!browsers.set_tools(file("0.2.0", json!([1]))));
-        assert!(browsers.set_tools(file("0.3.0", json!([3]))));
-        assert_eq!(browsers.tools().unwrap().tools, json!([3]));
+        assert_eq!(tools_winner(&st).unwrap().browser, "b");
+        // A igual versión, la que llegó antes.
+        st.browser_tools[0] = stamp("a", "0.10.0", "ha", 30);
+        assert_eq!(tools_winner(&st).unwrap().browser, "b");
+        // El dueño baja de versión: sigue valiendo la suya si no hay otra mayor.
+        st.browser_tools = vec![stamp("b", "0.1.0", "hb2", 40)];
+        assert_eq!(tools_winner(&st).unwrap().hash, "hb2");
+        // Una versión inflada no cuenta; un navegador quitado tampoco.
+        st.browser_tools
+            .push(stamp("a", "18446744073709551615", "x", 1));
+        assert_eq!(tools_winner(&st).unwrap().browser, "b");
+        st.browsers[1].removed = true;
+        assert!(tools_winner(&st).is_none());
+        // Juntar: la huella de un quitado no entra.
+        let mut other = State {
+            browsers: vec![entry("a", false), entry("b", true)],
+            ..Default::default()
+        };
+        other.merge(&State {
+            browsers: vec![entry("b", false)],
+            browser_tools: vec![stamp("b", "0.3.0", "hb3", 50)],
+            ..Default::default()
+        });
+        assert!(other.browser_tools.is_empty());
     }
 
     #[test]

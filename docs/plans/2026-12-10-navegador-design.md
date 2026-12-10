@@ -142,19 +142,25 @@ JSON por el WebSocket, un objeto por mensaje de texto.
 `nido mcp-browser` publica:
 
 - **Las del navegador**, tal como las manda la extensión en `tool_list` (con los retoques de
-  esquema de abajo). nido guarda la última lista recibida (`browser_tools.json`) y en la
-  sincronización del grupo va su huella (hash y hora); la lista entera se pide al equipo que la
+  esquema de abajo). nido guarda la última lista de cada navegador suyo (`browser_tools.json`) y
+  en la sincronización del grupo va su huella; la lista entera se pide al equipo que la
   tiene (`browser_tools`, a trozos), porque el estado del grupo viaja en un solo mensaje de 64 KB
   y la lista no cabe con holgura. Así una sesión que arranca sin ningún navegador conectado ya
   las ve. Si llega una lista distinta, se guarda y `nido mcp-browser` avisa con
   `notifications/tools/list_changed`.
 - La lista se comprueba al llegar (y al traerla de otro equipo): hasta 64 herramientas y 256 KB,
-  nombres `[a-z0-9_]{1,64}` sin repetir, `inputSchema` objeto; si no, se descarta. Gana la de la
-  extensión de **versión mayor** (la del `hello`) y, a igual versión, la de huella mayor; no se
-  mira la hora, así que el reloj de otro equipo no fija una lista vieja y dos extensiones de
-  versiones distintas no se turnan. Lo traído de otro equipo tiene que tener la huella y la
-  versión anunciadas. (Si se baja de versión la extensión, la lista de la mayor se queda hasta
-  que llegue otra mayor.)
+  nombres `[a-z0-9_]{1,64}` sin repetir, `inputSchema` objeto, y la versión del `hello` de 1 a 4
+  números de menos de 10 000 (`0.1.0`); si no, no se publica (el navegador sigue funcionando).
+- Cada navegador tiene su huella en el grupo (hash, hora, versión, su id y su equipo): la de su
+  última lista, sea de la versión que sea. La que vale para todos sale de las de los navegadores
+  **vivos**: la de versión mayor; a igual versión, la que llegó antes (otro navegador solo la
+  quita con una versión mayor). Es una función del estado del grupo, así que todos los equipos
+  eligen la misma sin depender del orden en que les llegan las cosas. Al quitar un navegador
+  (aquí o desde otro equipo) su huella y su lista salen, y vale la de otro vivo, o ninguna.
+  Cuando el dueño de la que vale vuelve con otra versión, cuenta su lista nueva: si es menor
+  que la de otro navegador vivo, pasa a valer la de ese (no se puede fijar «la del dueño»
+  y a la vez que todos los equipos lleguen a la misma). Lo traído de otro equipo tiene que
+  cuadrar con la huella anunciada.
 - **Las de nido**:
   - `list_connected_browsers`: los del grupo, con id, nombre, equipo, conectado o no, y cuál es
     el elegido por esta sesión.
@@ -236,7 +242,7 @@ Además:
   token, fecha).
 - Sincronización del grupo: los navegadores de cada equipo (id, nombre, equipo; con hora y
   bajas, como lo demás del grupo) y la huella de la última lista de herramientas.
-- `browser_tools.json`: la última `tool_list`.
+- `browser_tools.json`: la última `tool_list` de cada navegador de aquí y la que vale ahora.
 - En el registro de cada sesión: el navegador elegido.
 - Las capturas y GIF con `save_to_disk`/`export`, en un directorio privado de nido del equipo de
   la sesión (`<state>/browser`, 0700, comprobado que es un directorio nuestro y no un enlace), un
@@ -248,7 +254,9 @@ Nada del contenido de las páginas se guarda de otro modo: pasa por memoria y vu
 
 - Sin navegadores en el grupo: «No hay ningún navegador emparejado: instala la extensión
   nido-chrome y ejecuta `nido browser pair`».
-- El equipo del navegador no responde: el mismo 502 de siempre (`NO_PEER`).
+- El equipo del navegador no responde: el mismo 502 de siempre (`NO_PEER`). Si este equipo no
+  está conectado al hub, o el del navegador no contestó en los últimos 30 s, la llamada al
+  navegador elegido falla al momento («no está conectado: …»).
 - La extensión devuelve `is_error`: se pasa tal cual a la sesión.
 
 ## Encendido

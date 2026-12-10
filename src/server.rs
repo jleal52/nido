@@ -364,6 +364,7 @@ impl e2e::Host for AppState {
             if self.group.remove_browser(&old.id) {
                 self.group_dirty.notify_one();
             }
+            crate::browser::forget_tools(self, &old.id);
         } else if now == e2e::Scope::Browser {
             // Era un teléfono y ahora es un navegador: deja de ser dispositivo del grupo (con lo
             // que entraría por cualquier equipo), como al quitarlo.
@@ -2872,6 +2873,11 @@ impl AppState {
     /// `false` si ya había otro.
     pub fn set_peer_link(&self, link: PeerLink) -> bool {
         self.peer_link.set(link).is_ok()
+    }
+
+    /// ¿Puede llegar ahora a los demás equipos (por el hub, o el enlace de las pruebas)?
+    pub fn reaches_peers(&self) -> bool {
+        self.peer_link.get().is_some() || self.hub.status.borrow().connected
     }
 
     /// El propio estado, compartido (para lo que sigue en segundo plano).
