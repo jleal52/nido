@@ -230,13 +230,8 @@ pub struct Browsers {
     /// Los equipos (su clave) de los navegadores que usó cada sesión de aquí: a ellos se les
     /// dice `session_closed` al borrarla.
     used: std::sync::Mutex<HashMap<String, HashSet<String>>>,
-    /// Los equipos (su clave) que hace poco no contestaron: sus navegadores se dan por
-    /// desconectados un rato (`DOWN_FOR`), sin esperar a que vuelvan a fallar.
-    down: std::sync::Mutex<HashMap<String, Instant>>,
 }
 
-/// Cuánto se da por caído un equipo que no contestó.
-const DOWN_FOR: Duration = Duration::from_secs(30);
 const NO_HUB: &str = "este equipo no está conectado al hub";
 const PEER_SILENT: &str = "el otro equipo no contesta";
 
@@ -264,27 +259,7 @@ impl Browsers {
             puts: Default::default(),
             calls: Default::default(),
             used: Default::default(),
-            down: Default::default(),
         }
-    }
-
-    /// Ese equipo contestó (`true`) o no (`false`).
-    fn heard(&self, machine: &str, answered: bool) {
-        let mut down = self.down.lock().expect("caídos");
-        if answered {
-            down.remove(machine);
-        } else {
-            down.insert(machine.to_owned(), Instant::now());
-        }
-    }
-
-    /// ¿No contestó hace poco?
-    fn is_down(&self, machine: &str) -> bool {
-        self.down
-            .lock()
-            .expect("caídos")
-            .get(machine)
-            .is_some_and(|t| t.elapsed() < DOWN_FOR)
     }
 
     pub fn timings(&self) -> Timings {
@@ -864,7 +839,6 @@ pub async fn list(st: &AppState) -> Vec<Listed> {
             Ok(r) => r.map_err(crate::mcp_api::peer_fail),
             Err(_) => Err(fail(StatusCode::GATEWAY_TIMEOUT, PEER_SILENT)),
         };
-        st.browsers.heard(&m.key, r.is_ok());
         (*m, r)
     }))
     .await;
@@ -925,15 +899,9 @@ fn known_all(st: &AppState) -> Vec<Listed> {
         let Some(m) = me.others.iter().find(|m| m.key == b.machine) else {
             continue;
         };
-        // Sin hub no se llega a ningún otro equipo; y uno que no contestó hace poco se da por
-        // caído: el error, al momento.
-        let error = if !reaches {
-            Some(NO_HUB)
-        } else if st.browsers.is_down(&m.key) {
-            Some(PEER_SILENT)
-        } else {
-            None
-        };
+        // Sin hub no se llega a ningún otro equipo: el error, al momento. Con hub se va directo
+        // (`remote_call` ya reintenta): un fallo pasajero no deja el navegador sin usar.
+        let error = (!reaches).then_some(NO_HUB);
         out.push(Listed {
             id: b.id,
             name: b.name,
@@ -974,7 +942,6 @@ async fn refresh(st: &AppState, b: &mut Listed) {
     .await;
     match r {
         Ok(Ok(v)) => {
-            st.browsers.heard(&m.key, true);
             b.connected = v
                 .get("browsers")
                 .and_then(Value::as_array)
@@ -983,12 +950,10 @@ async fn refresh(st: &AppState, b: &mut Listed) {
                 .any(|x| x["id"] == b.id.as_str() && x["connected"] == true);
         }
         Ok(Err(e)) => {
-            st.browsers.heard(&m.key, false);
             b.connected = false;
             b.error = Some(crate::i18n::tr(&crate::mcp_api::peer_fail(e).1));
         }
         Err(_) => {
-            st.browsers.heard(&m.key, false);
             b.connected = false;
             b.error = Some(crate::i18n::tr(PEER_SILENT));
         }
@@ -1337,10 +1302,7 @@ async fn remote_call(
         let mut silent = 0;
         loop {
             match r {
-                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => {
-                    st.browsers.heard(&m.key, true);
-                    return Ok(v);
-                }
+                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => return Ok(v),
                 Ok(_) => silent = 0,
                 // Sin respuesta: puede que lo recibiera. Se sigue esperando (nunca se repite: un
                 // clic no se repite); si no lo recibió, dirá que no hay ese trabajo. Si sigue sin
@@ -1348,7 +1310,6 @@ async fn remote_call(
                 Err((502, e)) => {
                     silent += 1;
                     if silent >= 3 {
-                        st.browsers.heard(&m.key, false);
                         return Err(crate::mcp_api::peer_fail((502, e)));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;

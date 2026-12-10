@@ -255,8 +255,9 @@ Nada del contenido de las páginas se guarda de otro modo: pasa por memoria y vu
 - Sin navegadores en el grupo: «No hay ningún navegador emparejado: instala la extensión
   nido-chrome y ejecuta `nido browser pair`».
 - El equipo del navegador no responde: el mismo 502 de siempre (`NO_PEER`). Si este equipo no
-  está conectado al hub, o el del navegador no contestó en los últimos 30 s, la llamada al
-  navegador elegido falla al momento («no está conectado: …»).
+  está conectado al hub, la llamada a un navegador de otro equipo falla al momento («no está
+  conectado: …»). Con hub, un navegador elegido se llama siempre directamente (un fallo
+  pasajero de su equipo no lo deja sin usar: el trabajo ya reintenta).
 - La extensión devuelve `is_error`: se pasa tal cual a la sesión.
 
 ## Encendido

@@ -906,6 +906,15 @@ async fn a_browser_on_another_machine_is_driven_through_jobs() {
                 let (to, from, methods) = (to.clone(), from.clone(), methods.clone());
                 Box::pin(async move {
                     methods.lock().unwrap().push(method.clone());
+                    // Un fallo pasajero, cuando la prueba lo pide.
+                    if FAIL_NEXT
+                        .lock()
+                        .unwrap()
+                        .take_if(|m| *m == method)
+                        .is_some()
+                    {
+                        return Err((502, e2e::NO_PEER.to_owned()));
+                    }
                     let params = serde_json::from_str(&params.to_string()).unwrap();
                     let r = nido::mcp_api::peer_call(&to, &from, &method, params).await;
                     // Lo que vuelve también cabe en un mensaje.
@@ -1080,6 +1089,19 @@ async fn a_browser_on_another_machine_is_driven_through_jobs() {
     .await;
     assert_eq!(code, 200, "{r}");
     assert_eq!(r["selected"]["connected"], true, "{r}");
+    // Un fallo pasajero de B al preguntar quién está conectado no deja el elegido sin usar.
+    *FAIL_NEXT.lock().unwrap() = Some("browser_list".into());
+    let (_, list) = request(a_addr, TOKEN, "GET", "/api/v1/browsers", Some(&sid), None).await;
+    assert!(list["browsers"][0]["error"].is_string(), "{list}");
+    let (code, r) = call(
+        a_addr,
+        &sid,
+        "navigate",
+        json!({"url": "https://e.invalid"}),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
     // Elegido: las llamadas van directas a B, sin preguntar al grupo quién está conectado.
     methods.lock().unwrap().clear();
     let (code, _) = call(
@@ -1325,6 +1347,9 @@ async fn the_mcp_server_drives_the_browser_through_the_api() {
     let path = text.strip_prefix("Saved to ").unwrap();
     assert_eq!(std::fs::read(path).unwrap().len(), 100, "{r}");
 }
+
+/// El método que el enlace entre equipos de la prueba hace fallar una vez (502).
+static FAIL_NEXT: Mutex<Option<String>> = Mutex::new(None);
 
 fn tool_list(names: &[&str]) -> Value {
     Value::Array(
