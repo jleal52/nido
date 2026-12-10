@@ -162,6 +162,9 @@ JSON por el WebSocket, un objeto por mensaje de texto.
   que la de otro navegador vivo, pasa a valer la de ese (no se puede fijar «la del dueño»
   y a la vez que todos los equipos lleguen a la misma). Lo traído de otro equipo tiene que
   cuadrar con la huella anunciada.
+  Ojo: «vivo» es «emparejado», no «conectado». Un navegador olvidado (desinstalada la
+  extensión, o el perfil borrado) con una versión mayor sigue imponiendo su lista hasta que se
+  quita con `nido browser rm`.
 - **Las de nido**:
   - `list_connected_browsers`: los del grupo, con id, nombre, equipo, conectado o no, y cuál es
     el elegido por esta sesión.
