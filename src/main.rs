@@ -656,6 +656,7 @@ async fn serve(
     no_restore: bool,
 ) -> ExitCode {
     nido::sys::keep_stdio_to_self();
+    nido::sys::no_dumps();
     let token = if no_auth {
         None
     } else {

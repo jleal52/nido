@@ -175,6 +175,23 @@ pub fn keep_stdio_to_self() {
     win::keep_stdio_to_self();
 }
 
+/// En Linux, el proceso deja de ser volcable (`PR_SET_DUMPABLE` a 0): sin volcados de memoria,
+/// y otros procesos del mismo usuario (sin ser root) no le pueden hacer `ptrace` ni leer su
+/// `/proc/<pid>/mem`. Es para `nido serve`, que tiene en memoria los secretos del navegador
+/// mientras los sella. Lo que lanza con `exec` vuelve a ser volcable. En otros sistemas, nada.
+pub fn no_dumps() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl con PR_SET_DUMPABLE solo cambia un indicador del proceso.
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            eprintln!(
+                "nido: no se pudo marcar el proceso como no volcable: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// ¿Sigue existiendo el proceso?
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
