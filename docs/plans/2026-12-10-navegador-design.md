@@ -2,14 +2,18 @@
 
 ## Qué es
 
-Las sesiones de Claude del grupo pueden manejar uno o varios Chrome (o Edge, Brave…) de
-cualquier equipo del grupo: abrir pestañas, navegar, leer la página, hacer clic, escribir,
-capturar la pantalla. Es lo que hace Claude en Chrome, pero conectado a nido en vez de a la nube:
+Las sesiones de Claude del grupo pueden manejar uno o varios Chrome (o Edge, Brave…): abrir
+pestañas, navegar, leer la página, hacer clic, escribir, capturar la pantalla. Es lo que hace
+Claude en Chrome, pero conectado a nido en vez de a la nube:
 
 - **La extensión** (repo aparte y privado, `nido-chrome`) ejecuta las acciones en el navegador
   (CDP con `chrome.debugger` y un script de contenido). No sabe nada de sesiones ni de equipos.
 - **nido** empareja la extensión, la mantiene conectada, enruta cada llamada al equipo donde está
-  el navegador y expone las herramientas a las sesiones con un MCP propio, `nido-browser`.
+  emparejado el navegador y expone las herramientas a las sesiones con un MCP propio,
+  `nido-browser`.
+
+El navegador **no necesita nido en su equipo**: llega a nido por internet, por el hub y el canal
+cifrado, igual que la web de nido (que es otro navegador emparejado).
 
 Las herramientas se llaman y se describen igual que las de Claude en Chrome (`navigate`,
 `computer`, `read_page`, `find`, `form_input`, `get_page_text`, `tabs_context_mcp`…), para que
@@ -21,65 +25,93 @@ Claude ya sepa usarlas. El código de la extensión es propio.
 sesión de Claude ──stdio──▶ nido mcp-browser ──API local──▶ nido serve (equipo A)
                                                              │  canal cifrado entre equipos
                                                              ▼  (MODE_PEER, por el hub)
-                                     extensión ◀──WebSocket── nido serve (equipo B)
+ extensión ──hub: Noise (MODE_CONNECT_WEB) + túnel──▶ nido serve (equipo B), /api/v1/browser
 ```
 
-1. **`nido mcp-browser`**: servidor MCP por stdio, como `nido mcp`. Lo registra
-   `nido mcp-browser on|off` igual que el de nido. Se llama «nido-browser», así que las
-   herramientas quedan como `mcp__nido-browser__navigate`. Va aparte del MCP de nido para que se
-   pueda activar o no por separado, y porque sus herramientas no entran en la lista de las de
+1. **`nido mcp-browser`**: servidor MCP por stdio. `nido mcp-browser on|off` decide si las
+   sesiones de Claude que arranquen desde entonces lo llevan. Se llama «nido-browser», así que
+   las herramientas quedan como `mcp__nido-browser__navigate`. Va aparte del MCP de nido para que
+   se pueda activar o no por separado, y porque sus herramientas no entran en la lista de las de
    nido que se permiten sin preguntar: Claude Code pide permiso como con cualquier otra.
-2. **`nido serve`, ruta `/api/v1/browser`** (WebSocket, solo en loopback): aquí se conecta la
-   extensión de este equipo.
-3. **Entre equipos**: métodos nuevos de `MODE_PEER` (`browser_call`, `browser_wait`,
-   `browser_chunk`, `browser_cancel`), con el mismo canal cifrado que ya usan `read`, `send`…
+2. **`nido serve`, ruta `/api/v1/browser`** (WebSocket): aquí llega la extensión, siempre por el
+   túnel del canal cifrado (o, en un equipo con nido, igual por el hub).
+3. **Entre equipos**: métodos nuevos de `MODE_PEER` (`browser_list`, `browser_tools`,
+   `browser_call`, `browser_wait`, `browser_chunk`, `browser_cancel`, `browser_put`,
+   `browser_session_closed`), con el mismo canal cifrado que ya usan `read`, `send`…
 
 ## Emparejar la extensión
 
-- `nido browser pair` muestra un código de un solo uso (8 caracteres, 5 minutos).
-- En las opciones de la extensión se pega el código. La extensión hace
-  `POST /api/v1/browser/pair {code, browser_id, name}` y recibe `{token}`.
-- Ese token vale **solo** para `/api/v1/browser`; no es el token de la API. nido guarda su hash
-  en `browsers.json`, junto a `browser_id`, nombre, equipo y fecha.
+Exactamente como la web de nido:
+
+- `nido browser pair [--name N]` da un código de emparejar de un solo uso con el mismo formato que
+  el de `nido pair` (`nido://pair?k=…&s=…&x=…&h=…&n=…`: clave de nido, secreto, caducidad, hub e
+  id de nido en el hub), que vale 10 minutos. Es un emparejamiento aparte del de los teléfonos
+  (los dos pueden estar abiertos a la vez) y está marcado de **alcance «browser»**: el alcance lo
+  fija nido por el emparejamiento abierto, nunca el cliente.
+- En las opciones de la extensión se pega el código. La extensión hace el emparejamiento web
+  (`MODE_PAIR_WEB`, Noise IKpsk1 con AES-GCM) mandando `{"name", "push": null}`, y recibe lo
+  mismo que la web (`token`, `push_key`, `name`, `hub`, `nido`, `group`).
+- nido apunta el dispositivo en su registro de dispositivos (`phones.json`) con `scope:
+  "browser"`. Con `--name`, ese nombre; si no, el que mande la extensión.
+- Para conectar: `MODE_CONNECT_WEB` con `{"push": null}` y, por el túnel de flujos
+  (`FRAME_OPEN/DATA/CLOSE`), un WebSocket a `/api/v1/browser` con `Authorization: Bearer <token>`
+  (el del emparejamiento), como hace la web con la API.
 - `nido browser ls` lista los navegadores del grupo (conectados o no); `nido browser rm <id>`
-  revoca uno y cierra su conexión; `nido browser rename <id> <nombre>`.
+  quita uno (deja de poder entrar y se cierra su conexión); `nido browser rename <id> <nombre>`.
+  `nido phones` los enseña también, con su tipo, y `nido phones rm` los quita igual.
 - La web y la app los enseñan junto a los teléfonos, con «Quitar» (más adelante).
 
-### Por qué así
+### Seguridad
 
-Cualquier página web puede abrir un WebSocket a `127.0.0.1`. Por eso nido exige dos cosas en
-`/api/v1/browser` y `/api/v1/browser/pair`:
+- La identidad del navegador es su clave Noise (la del emparejamiento) y su token, como cualquier
+  dispositivo. No hay comprobación de `Origin` ni lista de extensiones permitidas: no hace falta,
+  porque nada entra sin pasar por el canal cifrado o sin el token.
+- **Alcance**: con el token de un dispositivo «browser» solo se llega a `/api/v1/browser`;
+  cualquier otra ruta de la API da 403. Y `/api/v1/browser` solo admite el token de un dispositivo
+  «browser» (ni el de la consola ni el de un teléfono).
+- Un navegador queda **en el nido con el que se emparejó**: no entra en la lista de dispositivos
+  del grupo (la que deja a un teléfono entrar por cualquier equipo), así que otro equipo del grupo
+  no le abre el canal. Los demás equipos lo usan a través de ese nido (`MODE_PEER`).
 
-- **Origen** `chrome-extension://<id>`, con `<id>` en la lista de extensiones permitidas
-  (`browser.extensions` en la configuración; por defecto, el id publicado de nido-chrome; en
-  desarrollo se añade el de «cargar descomprimida» con `nido browser allow <id>`).
-- **El token** del navegador en el `hello`; en `pair`, el código de un solo uso.
+### El id del navegador
 
-Sin las dos, nido cierra con `unauthorized` y no dice cuál falló. El código de un solo uso se
-invalida tras 5 intentos fallidos.
+El `browser_id` de nido es el id de su dispositivo (el de `phones.json`, el que enseñan `nido
+browser ls` y `list_connected_browsers`). Va en el `welcome`. El `browser_id` que manda la
+extensión en el `hello` es solo informativo (no se usa para nada): la identidad la da la clave.
+Si se vuelve a emparejar, el id cambia (como un teléfono), y una sesión que lo tuviera elegido
+tiene que elegirlo otra vez. El nombre es el del emparejamiento o el de `nido browser rename`; el
+`name` del `hello` no lo cambia.
 
 ## Protocolo extensión ⇄ nido
 
-JSON por WebSocket, un objeto por mensaje de texto.
+JSON por el WebSocket, un objeto por mensaje de texto.
 
 | Dirección | Mensaje |
 |---|---|
-| ext → nido | `{type:"hello", browser_id, name, os, ua, version, extension_id, token}` |
+| ext → nido | `{type:"hello", browser_id, name, os, ua, version}` |
 | nido → ext | `{type:"welcome", group, machine, browser_id}` o `{type:"error", code:"unauthorized"}` y cierra |
 | ext → nido | `{type:"tool_list", tools:[{name, description, inputSchema}]}` (tras `welcome` y cuando cambie) |
 | nido → ext | `{type:"tool_call", id, session, session_name, tool, input}` |
 | ext → nido | `{type:"tool_result", id, content:[{type:"text",text} \| {type:"image",data,mimeType}], is_error}` |
 | nido → ext | `{type:"cancel", id}` (la sesión se interrumpió o venció el plazo) |
-| nido → ext | `{type:"session_closed", session}` (se cerró o borró: puede cerrar su grupo de pestañas) |
+| nido → ext | `{type:"session_closed", session}` (se borró: puede cerrar su grupo de pestañas) |
 | ext → nido | `{type:"ping"}` cada 20 s; nido contesta `{type:"pong"}` |
 
+- `welcome`: `machine` es el nombre del equipo de nido; `group`, los equipos del grupo
+  (`[{id, name}]`); `browser_id`, el id de nido de este navegador.
+- `unauthorized` sale si el navegador se quita mientras está conectado (`nido browser rm`). Un
+  token que no vale ni llega al WebSocket: la API contesta 401/403 antes.
+- `session` es la dirección de la sesión en el grupo (`<id del equipo en el hub>/<id>`), única en
+  todo el grupo: la clave del grupo de pestañas.
 - Sin nada durante 60 s, nido da la conexión por muerta. El service worker MV3 se duerme: la
   extensión reconecta con espera creciente (1, 2, 4… hasta 30 s).
-- Un mismo `browser_id` conectado dos veces: gana la conexión nueva y la vieja se cierra.
-- `tool_result` de más de **8 MB** (base64 incluido): nido lo rechaza y devuelve un error a la
-  sesión. Las capturas, mejor en JPEG.
-- **Plazos** por `tool_call`: 60 s; 300 s para `computer` con esperas largas y `gif_creator`.
-  Al vencer, nido manda `cancel` y devuelve un error a la sesión.
+- Un mismo navegador conectado dos veces: gana la conexión nueva y la vieja se cierra; lo que
+  estuviera en curso por la vieja falla.
+- Por el túnel, los mensajes grandes del WebSocket van troceados en tramas de unos 64 KB (es un
+  flujo TCP): no hay tope del túnel. `tool_result` de más de **8 MB** (base64 incluido): nido lo
+  rechaza y devuelve un error a la sesión (la conexión sigue). Las capturas, mejor en JPEG.
+- **Plazos** por `tool_call`: 60 s; 300 s para `computer` con `action: "wait"`, `gif_creator` y
+  `browser_batch`. Al vencer, nido manda `cancel` y devuelve un error a la sesión.
 - Cada sesión tiene su propio grupo de pestañas en el navegador (titulado con `session_name`):
   la extensión solo deja a una sesión tocar las pestañas de su grupo.
 
@@ -87,14 +119,17 @@ JSON por WebSocket, un objeto por mensaje de texto.
 
 `nido mcp-browser` publica:
 
-- **Las del navegador**, tal como las manda la extensión en `tool_list`. nido guarda la última
-  lista recibida (`browser_tools.json`, y la comparte con el grupo en la sincronización), así una
-  sesión que arranca sin ningún navegador conectado ya las ve. Si llega una lista distinta
-  (extensión nueva), la guarda y avisa con `notifications/tools/list_changed`.
+- **Las del navegador**, tal como las manda la extensión en `tool_list` (con los retoques de
+  esquema de abajo). nido guarda la última lista recibida (`browser_tools.json`) y en la
+  sincronización del grupo va su huella (hash y hora); la lista entera se pide al equipo que la
+  tiene (`browser_tools`, a trozos), porque el estado del grupo viaja en un solo mensaje de 64 KB
+  y la lista no cabe con holgura. Así una sesión que arranca sin ningún navegador conectado ya
+  las ve. Si llega una lista distinta, se guarda y `nido mcp-browser` avisa con
+  `notifications/tools/list_changed`.
 - **Las de nido**:
   - `list_connected_browsers`: los del grupo, con id, nombre, equipo, conectado o no, y cuál es
     el elegido por esta sesión.
-  - `select_browser {browser}`: elige uno para esta sesión.
+  - `select_browser {browser}`: elige uno para esta sesión (por id o por nombre).
   - `switch_browser {browser}`: igual, pero además lo trae al frente (manda `tool_call`
     `focus_window` a la extensión).
 
@@ -109,52 +144,72 @@ La extensión no puede leer ni escribir el disco del equipo de la sesión, así 
 `nido mcp-browser` (que corre junto a la sesión) adapta estas:
 
 - **`file_upload`**: la sesión la llama con el esquema original (`{paths, ref, tabId}`, rutas
-  de su equipo). `nido mcp-browser` lee los ficheros y manda a la extensión
-  `{files:[{name, mimeType, data}], ref, tabId}` (base64), por `browser_put` si va a otro equipo.
-  Tope de 10 MB en total. La extensión solo acepta `files`: si le llega `paths`, error.
-  Dentro de `browser_batch`, `file_upload` se rechaza con un error que pide llamarla sola.
+  de su equipo; si la extensión publica `files`, nido lo enseña como `paths`). `nido
+  mcp-browser` lee los ficheros y manda a la extensión `{files:[{name, mimeType, data}], ref,
+  tabId}` (base64). Tope de 10 MB en total. No lee lo que ningún Claude de nido puede leer (el
+  token, los secretos, el registro, los dispositivos). La extensión solo acepta `files`: si le
+  llega `paths`, error. Dentro de `browser_batch`, `file_upload` se rechaza con un error que pide
+  llamarla sola.
 - **`computer` (`screenshot`, `zoom`) con `save_to_disk: true`**: la extensión devuelve la imagen
   como siempre; `nido mcp-browser` la guarda en el directorio temporal de nido del equipo de la
   sesión y añade al resultado un texto «Saved to <ruta>».
-- **`gif_creator` con `action: "export"`**: `nido mcp-browser` añade `return_data: true` (la
-  sesión no lo ve en el esquema); la extensión, además de descargarlo en el navegador, devuelve
-  el GIF en base64 y nido lo guarda igual que las capturas, con «Saved to <ruta>».
+- **`gif_creator` con `action: "export"`**: `nido mcp-browser` añade `return_data: true` (se quita
+  del esquema que ve la sesión); la extensión, además de descargarlo en el navegador, devuelve el
+  GIF en base64 (un `content` de tipo `image` con `mimeType: "image/gif"`) y nido lo guarda igual
+  que las capturas, con «Saved to <ruta>».
 - **`upload_image`**: el `imageId` lo genera la extensión (guarda las capturas unos minutos), así
   que pasa tal cual.
 - **`browser_batch`**: un `tool_call` más, con plazo de 300 s.
 
-La extensión fija su id con `key` en `manifest.json`; ese id es el permitido por defecto.
 Lo que estuviera en curso cuando muere el service worker se pierde: nido lo da por vencido al
 llegar el plazo.
 
 ## Llamar a un navegador de otro equipo
 
 Un mensaje `MODE_PEER` cabe en 64 KB y el hub espera como mucho 30 s la respuesta. Una captura
-no cabe y una acción puede tardar más, así que entre equipos va en trabajos:
+no cabe y una acción puede tardar más, así que entre equipos va en trabajos. El id del trabajo lo
+pone el equipo que llama (A), y B lo guarda junto con quién lo pidió:
 
-1. `browser_call {browser_id, session, session_name, tool, input}` → el equipo B lo manda a la
+1. Si `input` es grande (`upload_image`, `file_upload`): `browser_put {job, offset, data}` en
+   trozos (base64 de hasta 36 KB) antes de `browser_call`. Tope de entrada: 10 MB.
+2. `browser_call {job, browser_id, session, session_name, tool, input?}` → B lo manda a la
    extensión y espera hasta 20 s. Si acaba: `{done:true, result}` si cabe, o
-   `{done:true, job, size}` si no. Si no acaba: `{done:false, job}`.
-2. `browser_wait {job}` → espera otros 20 s; misma respuesta.
-3. `browser_chunk {job, offset}` → hasta 48 KB del resultado serializado. B lo guarda 2 minutos
-   tras la última lectura.
-4. `browser_cancel {job}` → si la sesión se interrumpe.
+   `{done:true, size}` si no. Si no acaba: `{done:false}`.
+3. `browser_wait {job}` → espera otros 20 s; misma respuesta. Si se perdió la respuesta de
+   `browser_call`, A sigue con `browser_wait` (nunca repite `browser_call`: un clic no se repite).
+4. `browser_chunk {job, offset}` → hasta 36 KB del resultado serializado, en base64 (unos 48 KB:
+   cabe en la respuesta). B lo guarda 2 minutos tras la última lectura.
+5. `browser_cancel {job}` → si la sesión se interrumpe.
+
+Los trozos van en base64 y no como texto: el texto JSON escapado no tiene tope y un corte podría
+partir un carácter UTF-8.
+
+`session` lo pone B con el id de A en el grupo (`<id de A>/<id de la sesión>`), no lo que diga A.
 
 En el mismo equipo no hay trabajos: `nido mcp-browser` llama a la API local y esta a la
 extensión directamente.
 
-`input` grandes (`upload_image`, `file_upload`) van en trozos con el mismo mecanismo al revés
-(`browser_put {job, offset, data}` antes de `browser_call`). Tope de entrada: 10 MB.
+Además:
+
+- `browser_list {}` → los navegadores de B con `connected` (para `list_connected_browsers` y
+  `nido browser ls`: lo conectado se pregunta en vivo, no se sincroniza).
+- `browser_tools {job?}` → la lista de herramientas de B, con el mismo mecanismo de trabajos y
+  trozos si no cabe.
+- `browser_session_closed {session}` → al borrar una sesión, a cada equipo con un navegador que
+  usó: B manda `session_closed` a sus navegadores.
 
 ## Qué guarda nido
 
-- `browsers.json`: navegadores emparejados en este equipo (id, nombre, hash del token, fechas).
-- Sincronización del grupo: los navegadores de cada equipo (id, nombre, equipo, conectado), para
-  que `list_connected_browsers` los vea todos.
+- `phones.json`: los navegadores, como dispositivos con `scope: "browser"` (id, nombre, clave,
+  token, fecha).
+- Sincronización del grupo: los navegadores de cada equipo (id, nombre, equipo; con hora y
+  bajas, como lo demás del grupo) y la huella de la última lista de herramientas.
 - `browser_tools.json`: la última `tool_list`.
 - En el registro de cada sesión: el navegador elegido.
+- Las capturas y GIF con `save_to_disk`/`export`, en el directorio temporal de nido del equipo de
+  la sesión (`<tmp>/nido-<usuario>/browser`), un día.
 
-Nada del contenido de las páginas se guarda: pasa por memoria y vuelve a la sesión.
+Nada del contenido de las páginas se guarda de otro modo: pasa por memoria y vuelve a la sesión.
 
 ## Errores
 
@@ -163,11 +218,19 @@ Nada del contenido de las páginas se guarda: pasa por memoria y vuelve a la ses
 - El equipo del navegador no responde: el mismo 502 de siempre (`NO_PEER`).
 - La extensión devuelve `is_error`: se pasa tal cual a la sesión.
 
+## Encendido
+
+`nido mcp-browser` va **apagado por defecto** (`nido mcp-browser on` lo enciende, con la marca
+`<config>/mcp-browser-on`): encendido, cada sesión de Claude carga todas las herramientas del
+navegador. Se añade al lanzar la sesión con `--mcp-config <state>/mcp-browser.json` (no con
+`claude mcp add`: así no se toca la configuración de Claude del usuario y vale con `NIDO_HOME`);
+no va en la sesión «consultas» de la voz (aislada) ni en un Claude escrito dentro de una shell.
+
 ## Pruebas
 
-- Unidad: protocolo (hello con y sin token u origen válidos, código de un solo uso, intentos
-  fallidos, ping/pong y caducidad, segunda conexión del mismo navegador), trabajos y trozos
-  (resultado que cabe, que no cabe, que tarda más de 20 s, cancelación, caducidad).
+- Unidad: alcance del token (solo `/api/v1/browser`), emparejamiento marcado, protocolo (hello,
+  ping/pong y caducidad, segunda conexión del mismo navegador, tope de 8 MB, plazos), trabajos y
+  trozos (resultado que cabe, que no cabe, que tarda más de 20 s, cancelación, caducidad).
 - Integración: una extensión de mentira (cliente WS en Rust) contra `nido serve`, y dos nidos
   de prueba en el mismo proceso para la llamada entre equipos, como en `tests/`.
 - A mano: la extensión real en Windows, manejada desde una sesión del WSL.
@@ -176,4 +239,9 @@ Nada del contenido de las páginas se guarda: pasa por memoria y vuelve a la ses
 
 - La web y la app: ver y quitar navegadores (sí en la CLI).
 - Firefox.
-- Navegadores sin nido en su equipo (un teléfono, un equipo de fuera del grupo).
+
+## Preguntas abiertas para la extensión
+
+- El esquema exacto de `browser_batch` (para rechazar `file_upload` dentro): se asume
+  `{actions:[{tool, input}]}` y también se mira `name`/`args`.
+- Que `gif_creator` con `return_data: true` devuelva el GIF como `content` de tipo `image`.
