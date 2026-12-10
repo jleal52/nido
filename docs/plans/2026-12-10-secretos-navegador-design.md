@@ -235,8 +235,9 @@ POST /api/v1/sessions/{id}/browser-secret
   principal (que tienen las sesiones) ni con el de un navegador. Si no, 403.
 - Y solo si ese dispositivo se emparejó (en este equipo) **antes de que se creara la pregunta
   y hace al menos 1 hora**. Si no, 403 con el texto fijo `this device is too new to approve`
-  (`este dispositivo es demasiado nuevo para aprobar`). Lo que cuenta es su `added` en este
-  equipo: un teléfono que entra aquí por el grupo por primera vez también espera esa hora.
+  (`este dispositivo es demasiado nuevo para aprobar`). Lo que cuenta es su `added` en **este**
+  equipo (el de la sesión): un teléfono emparejado en otro equipo del grupo, la primera vez que
+  entra en este, también espera aquí su hora, aunque en el otro lleve meses.
 - Respuestas (el cuerpo de error es `{"error": "<texto>"}`, como en el resto de la API):
   - 200 `{"ok": true}`.
   - 400: petición no válida; falta el valor (si `new`); sobra el valor (si no `new`); valor vacío
@@ -261,18 +262,26 @@ valores:
 
 ### Avisos de dispositivos y equipos nuevos
 
-nido manda un aviso a los teléfonos del usuario (normal, no urgente) cada vez que:
+nido manda un aviso a los teléfonos del usuario (normal, no urgente). **Avisa cada equipo**,
+no solo el que empareja: así, una sesión de un equipo no puede emparejar algo sin que lo
+cuenten también los demás.
 
-| Cuándo | Título | Texto |
-|---|---|---|
-| Se empareja un navegador (`nido browser pair` termina bien) | `Navegador emparejado` | `<nombre> en <equipo>` |
-| Se empareja un teléfono o una web (se consume un `POST /api/v1/pair`, `MODE_PAIR` y `MODE_PAIR_WEB`) | `Dispositivo emparejado` | `<nombre> en <equipo>` |
-| Entra un equipo nuevo en el grupo (lo manda el equipo que acepta la invitación) | `Equipo nuevo en el grupo` | `<nombre>` |
+| Cuándo | Quién avisa | Título | Texto |
+|---|---|---|---|
+| Se empareja un navegador (`nido browser pair` termina bien) | su equipo (los navegadores no son del grupo) | `Navegador emparejado` | `<nombre> en <equipo>` |
+| Se empareja un teléfono o una web (se consume un `POST /api/v1/pair`, `MODE_PAIR` y `MODE_PAIR_WEB`) | el equipo en el que se empareja | `Dispositivo emparejado` | `<nombre> en <equipo>` |
+| Llega del grupo (al juntar estados: sincronización o invitación) un teléfono o una web que este equipo no conocía | cada equipo, al enterarse | `Dispositivo emparejado` | `<nombre> en <equipo en el que se emparejó>` (solo `<nombre>` si lo apuntó un nido de antes) |
+| Llega del grupo (sincronización, o entra con una invitación nuestra) un equipo que este no conocía | cada equipo, al enterarse | `Equipo nuevo en el grupo` | `<nombre>` |
+| Este equipo se une a un grupo (`nido group join`) | el que se une, una vez (no uno por cada equipo y dispositivo que trae el grupo) | `Este equipo se ha unido a un grupo` | `con <nombres de los otros equipos>` |
 
-Los avisos van en español, como los demás de nido.
-
-Así, una extensión, un teléfono o un equipo falsos que empareje una sesión no pasan
-desapercibidos.
+- «No conocía» es: no estaba vivo en su grupo antes de juntar. Lo que ya conocía (aunque
+  llegue más nuevo o renombrado) no avisa, ni lo que carga del disco al arrancar.
+- Para el «en <equipo>» de los otros, el dispositivo del grupo lleva ahora `machine` (la clave
+  del equipo en el que se emparejó; campo nuevo y opcional del estado del grupo).
+- **No se pierden**: si no se puede mandar (no hay hub o no hay teléfono con avisos), se guarda
+  en `<state>/avisos-pendientes.json` y sale en cuanto se pueda (al conectar con el hub y cada
+  minuto). Como mucho 20 (se van los más viejos) y caducan a los 7 días.
+- Los avisos van en español, como los demás de nido.
 
 ## 4. El sellado
 
@@ -458,14 +467,27 @@ conocidos:
   principal) y aprobarse a sí misma. Lo frenan, sin cerrarlo: el aviso `Dispositivo emparejado`
   y que un dispositivo de menos de 1 hora, o emparejado después de la pregunta, no puede
   aprobar.
+- **Dispositivo falso preparado de antes**: la sesión lo empareja, espera una hora y luego
+  pregunta y se aprueba. Para esto la regla de la hora no sirve: **la única señal es el aviso**
+  `Dispositivo emparejado` (de su equipo y de los demás, y guardado hasta que pueda salir).
 - **Navegador falso**: emparejar una extensión de mentira. Lo frenan: la aprobación es por
   navegador e identidad (una nueva siempre pregunta), el aviso `Navegador emparejado`, el
   destacado de «emparejado hace menos de 24 h» y el de «primera vez».
 - **Equipo falso**: un «equipo B» con su propio nido que entra en el grupo y dice tener el
-  navegador. Lo frenan: el aviso `Equipo nuevo en el grupo` y que un id de navegador no puede
-  cambiar de equipo.
+  navegador. Lo frenan: el aviso `Equipo nuevo en el grupo` (de cada equipo) y que un id de
+  navegador no puede cambiar de equipo.
+- **Un equipo B de verdad que miente**: el equipo de la sesión se cree lo que B dice de sus
+  navegadores (su clave, su `identity` y su `paired_at`). Un B comprometido puede mentir y
+  recibir sobres para una clave suya. Riesgo aceptado: un equipo del grupo ya es de confianza
+  (tiene el llavero del tablero y sus dispositivos entran en todos).
 
-**Lo que tiene que cumplir la extensión** (ya lo cumple, salvo lo último, que se añade):
+**Qué avisa y dónde** (ver «Avisos de dispositivos y equipos nuevos»): un navegador, solo en su
+equipo; un teléfono o una web, en el equipo en el que se empareja y en cada uno de los demás al
+enterarse; un equipo nuevo, en cada equipo al enterarse; y el que se une, una vez. Los avisos
+que no pueden salir se guardan (20, 7 días).
+
+**Lo que tiene que cumplir la extensión** (lo cumple nido-chrome ≥ 0.2.0: sus pruebas
+`e2e-secrets`):
 
 - No escribe en una pestaña en la que se usó `javascript_tool` desde la última carga
   (`tab_tainted`).
@@ -504,5 +526,6 @@ conocidos:
   - errores de la extensión: solo pasa un código conocido;
   - entre equipos, la aprobación queda ligada al equipo y a la identidad que da el otro.
 - Otro equipo u otra identidad vuelven a preguntar: en la prueba del almacén.
-- Los avisos al emparejar un teléfono y al entrar un equipo: en las pruebas de `e2e.rs` (que se
-  llama al aviso).
+- Los avisos: en `e2e.rs` (que se avisa al emparejar un teléfono), en `group.rs` (lo que llega
+  del grupo, una vez; nada al unirse ni al arrancar), en `server.rs` (los textos y que esperan
+  en el disco sin hub) y en `notices.rs` (tope y caducidad).
