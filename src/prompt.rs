@@ -3291,6 +3291,17 @@ const PLAN_WORKING: &str =
 
 /// Lo que pone Claude, una sola vez, debajo de los mensajes en cola.
 const SEND_NOW: &str = "ctrl+x ctrl+s to send now";
+
+/// La línea de debajo de la cola: «ctrl+x ctrl+s to send now» sola o, desde Claude Code 2.1.34x,
+/// colgando de la cola como «⎿  Queued · ctrl+x ctrl+s to send now».
+fn send_now_line(line: &str) -> bool {
+    let t = line.trim();
+    let t = t.strip_prefix('⎿').map_or(t, str::trim_start);
+    let t = t
+        .strip_prefix("Queued")
+        .map_or(t, |r| r.trim_start().trim_start_matches('·').trim_start());
+    t.starts_with(SEND_NOW)
+}
 /// ctrl+x ctrl+s: los mensajes en cola, a Claude ya (sin esperar a que acabe el turno).
 const CTRL_X: &[u8] = b"\x18";
 const CTRL_S: &[u8] = b"\x13";
@@ -3301,7 +3312,7 @@ const BACKSPACE: &[u8] = b"\x7f";
 /// dice [`queue_count`]; qué dicen, la transcripción.
 pub fn queue_shown(screen: &str) -> bool {
     let plain: Vec<String> = screen.lines().map(strip_sgr).collect();
-    let Some(at) = plain.iter().rposition(|l| l.trim().starts_with(SEND_NOW)) else {
+    let Some(at) = plain.iter().rposition(|l| send_now_line(l)) else {
         return false;
     };
     // Justo encima, los mensajes: líneas sangradas (o en blanco) hasta la primera, `❯ …`. Una
@@ -3334,7 +3345,7 @@ pub fn queue_count(screen: &str) -> Option<usize> {
         return None;
     }
     let plain: Vec<String> = screen.lines().map(strip_sgr).collect();
-    let at = plain.iter().rposition(|l| l.trim().starts_with(SEND_NOW))?;
+    let at = plain.iter().rposition(|l| send_now_line(l))?;
     let indented = |l: &str| l.starts_with([' ', '\u{a0}']);
     let mut count = 0;
     // Lo de debajo de la línea que se mira: si era un `❯`, una en blanco cierra el bloque.
@@ -5462,6 +5473,31 @@ Compound command contains cd with write operation - manual approval required to 
             )),
             None
         );
+    }
+
+    /// Claude Code 2.1.34x: la línea de debajo cuelga de la cola, «⎿  Queued · …» (copiada de
+    /// una pantalla de verdad, con sus colores).
+    #[test]
+    fn the_queue_with_queued_below() {
+        let rule = "────────────────────────────────────────";
+        let real = format!(
+            "\x1b[38;5;231m\x1b[49m⏺\x1b[39m Escribiendo el cuento.\n\x1b[38;5;246m\x1b[48;5;237m❯\u{a0}\x1b[38;5;231mprimer mensaje en cola\x1b[39m\n\x1b[38;5;246m❯\u{a0}segundo mensaje\x1b[39m\n\x1b[38;5;246m\x1b[49m  ⎿  Queued · ctrl+x ctrl+s to send now\x1b[39m\n{rule}\n❯\u{a0}\x1b[2mPress up to edit queued messages\x1b[22m\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+        );
+        assert!(queue_shown(&real));
+        assert_eq!(queue_count(&real), Some(2));
+        assert!(!something_open(&real));
+        let all = vec!["antes".to_string(), "primer mensaje en cola".into(), "segundo mensaje".into()];
+        assert_eq!(queued_on_screen(&real, all), vec!["primer mensaje en cola", "segundo mensaje"]);
+        // Uno solo, como en la terminal de Windows.
+        let one = format!(
+            "⏺ Hecho a medias.\n\n❯\u{a0}ok, estoy en el cisco\n  ⎿  Queued · ctrl+x ctrl+s to send now\n\n✶ Orbiting… (5m 31s)\n\n{rule}\n❯\u{a0}Press up to edit queued messages\n{rule}\n  ⏵⏵ bypass permissions on"
+        );
+        assert_eq!(queue_count(&one), Some(1));
+        // Claude diciéndolo en una respuesta no es la cola.
+        let said = format!(
+            "⏺ Verás esto:\n  ⎿  Queued · ctrl+x ctrl+s to send now\n\n{rule}\n❯\u{a0}\n{rule}\n  ⏵⏵ auto mode on"
+        );
+        assert!(!queue_shown(&said));
     }
 
     /// Lo que se enseña en cola: los últimos de la transcripción, tantos como hay en la pantalla.
