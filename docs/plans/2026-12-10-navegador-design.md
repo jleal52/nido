@@ -103,6 +103,30 @@ en el grupo solo hay uno conectado, se usa ese; si hay varios, la herramienta de
 que lista los conectados y pide `select_browser`. Si el elegido se desconecta, error claro
 («el navegador X no está conectado»), sin cambiar a otro por su cuenta.
 
+## Lo que hace nido con algunas herramientas
+
+La extensión no puede leer ni escribir el disco del equipo de la sesión, así que
+`nido mcp-browser` (que corre junto a la sesión) adapta estas:
+
+- **`file_upload`**: la sesión la llama con el esquema original (`{paths, ref, tabId}`, rutas
+  de su equipo). `nido mcp-browser` lee los ficheros y manda a la extensión
+  `{files:[{name, mimeType, data}], ref, tabId}` (base64), por `browser_put` si va a otro equipo.
+  Tope de 10 MB en total. La extensión solo acepta `files`: si le llega `paths`, error.
+  Dentro de `browser_batch`, `file_upload` se rechaza con un error que pide llamarla sola.
+- **`computer` (`screenshot`, `zoom`) con `save_to_disk: true`**: la extensión devuelve la imagen
+  como siempre; `nido mcp-browser` la guarda en el directorio temporal de nido del equipo de la
+  sesión y añade al resultado un texto «Saved to <ruta>».
+- **`gif_creator` con `action: "export"`**: `nido mcp-browser` añade `return_data: true` (la
+  sesión no lo ve en el esquema); la extensión, además de descargarlo en el navegador, devuelve
+  el GIF en base64 y nido lo guarda igual que las capturas, con «Saved to <ruta>».
+- **`upload_image`**: el `imageId` lo genera la extensión (guarda las capturas unos minutos), así
+  que pasa tal cual.
+- **`browser_batch`**: un `tool_call` más, con plazo de 300 s.
+
+La extensión fija su id con `key` en `manifest.json`; ese id es el permitido por defecto.
+Lo que estuviera en curso cuando muere el service worker se pierde: nido lo da por vencido al
+llegar el plazo.
+
 ## Llamar a un navegador de otro equipo
 
 Un mensaje `MODE_PEER` cabe en 64 KB y el hub espera como mucho 30 s la respuesta. Una captura
@@ -120,7 +144,7 @@ En el mismo equipo no hay trabajos: `nido mcp-browser` llama a la API local y es
 extensión directamente.
 
 `input` grandes (`upload_image`, `file_upload`) van en trozos con el mismo mecanismo al revés
-(`browser_put {job, offset, data}` antes de `browser_call`). Tope de entrada: 8 MB.
+(`browser_put {job, offset, data}` antes de `browser_call`). Tope de entrada: 10 MB.
 
 ## Qué guarda nido
 
