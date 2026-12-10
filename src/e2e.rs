@@ -416,18 +416,6 @@ impl Phones {
         Ok(phone)
     }
 
-    /// Para las pruebas: el dispositivo `id` se emparejó en `added` (segundos). Un dispositivo
-    /// recién emparejado no puede aprobar un secreto de navegador.
-    #[doc(hidden)]
-    pub fn backdate(&mut self, id: &str, added: u64) -> std::io::Result<bool> {
-        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else {
-            return Ok(false);
-        };
-        p.added = added;
-        self.save()?;
-        Ok(true)
-    }
-
     /// Apunta qué claves activas del tablero se le dan (`board_kids`), y lo guarda si cambió.
     /// Se junta con lo que ya tenía: dos peticiones a la vez con una rotación entre medias
     /// podrían apuntar la vieja después de la nueva. Solo se quita lo que está en `dead` (las
@@ -869,8 +857,6 @@ pub trait Host: Send + Sync + 'static {
     fn browser_paired(&self, _phone: &Phone) {}
     /// Se acaba de emparejar un teléfono o una web (`MODE_PAIR`, `MODE_PAIR_WEB`).
     fn device_paired(&self, _phone: &Phone) {}
-    /// Un equipo nuevo ha entrado en el grupo con una invitación nuestra.
-    fn member_joined(&self, _name: &str) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -1087,7 +1073,6 @@ async fn group_join<H: Host>(host: &H, msg1: &[u8], tx: &mpsc::Sender<Vec<u8>>) 
     g.merge(&join.state);
     g.add_member(&join.id, &key, &join.name);
     eprintln!("nido: {} se ha unido al grupo", join.name);
-    host.member_joined(&join.name);
     let reply = serde_json::to_vec(&g.snapshot()).unwrap_or_default();
     let mut msg2 = vec![0u8; MAX_MSG];
     if let Ok(n) = hs.write_message(&reply, &mut msg2) {
@@ -1648,8 +1633,7 @@ mod tests {
         replaced: Mutex<Vec<String>>,
         /// La cuenta del hub que se da a los dispositivos.
         account: Mutex<Option<serde_json::Value>>,
-        /// Los avisos de dispositivo emparejado y equipo nuevo («dispositivo: <nombre>»,
-        /// «equipo: <nombre>»).
+        /// Los avisos de dispositivo emparejado («dispositivo: <nombre>»).
         events: Mutex<Vec<String>>,
     }
 
@@ -1684,9 +1668,7 @@ mod tests {
                 .unwrap()
                 .push(format!("dispositivo: {}", phone.name));
         }
-        fn member_joined(&self, name: &str) {
-            self.events.lock().unwrap().push(format!("equipo: {name}"));
-        }
+
         fn account(&self) -> Option<serde_json::Value> {
             self.account.lock().unwrap().clone()
         }
@@ -2706,6 +2688,7 @@ mod tests {
                 name: "Colado".into(),
                 at: later,
                 removed: false,
+                machine: String::new(),
             }],
             keys: vec![crate::group::BoardKey::generate(later).unwrap()],
             browsers: vec![],
@@ -2754,6 +2737,7 @@ mod tests {
                 .is_empty()
         );
 
+        g.take_arrivals();
         g.invite("https://hub.ejemplo", "yo-id");
         let secret = g.current_invite().unwrap();
         let hello = serde_json::json!({"id": "viejo-id", "name": "Viejo", "state": empty});
@@ -2768,9 +2752,10 @@ mod tests {
         let joined: crate::group::State =
             serde_json::from_slice(&dial.finish(&reply).unwrap()).unwrap();
         assert!(joined.keys.iter().any(|k| k.kid == ours.kid), "al unirse");
+        // Se avisa de él una vez (lo que trae su estado y su alta, juntos).
         assert_eq!(
-            *host.events.lock().unwrap(),
-            vec!["equipo: Viejo".to_owned()]
+            g.take_arrivals(),
+            vec![crate::group::Arrival::Member("Viejo".into())]
         );
         assert!(
             g.snapshot()

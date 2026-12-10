@@ -120,6 +120,8 @@ pub struct AppState {
     /// Los avisos de emparejado y de equipo nuevo que se han mandado (o intentado), como
     /// «título: texto»: para las pruebas.
     pub paired_pushes: std::sync::Mutex<Vec<String>>,
+    /// Los avisos de emparejado y de equipo nuevo que esperan a poder salir (ver `notices.rs`).
+    pub pending_notices: crate::notices::Pending,
     /// Lo que las sesiones mandan al usuario (`clipboard`, `send_file`).
     pub outbox: Arc<crate::outbox::Outbox>,
     /// El plan de fases y tareas de cada sesión (`plan_*` del MCP).
@@ -399,12 +401,7 @@ impl e2e::Host for AppState {
             tokio::spawn(async move { st.paired_push("Dispositivo emparejado", &body).await });
         }
     }
-    fn member_joined(&self, name: &str) {
-        if let Some(st) = self.this() {
-            let body = name.to_owned();
-            tokio::spawn(async move { st.paired_push("Equipo nuevo en el grupo", &body).await });
-        }
-    }
+
     fn sync_group_now(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -839,6 +836,8 @@ impl AppState {
         let identity = e2e::Identity::load_or_create(&paths.config.join("hub.key"))
             .map_err(|e| RegistryError::Io(std::io::Error::other(e)))?;
         let phones = e2e::Phones::load(paths.data.join("phones.json"));
+        let pending_notices =
+            crate::notices::Pending::load(paths.state.join("avisos-pendientes.json"));
         let group = crate::group::Group::load(paths.data.join("group.json"), identity.public);
         let board = crate::board::BoardCache::load(paths.data.join("board.json"), hub.clone());
         // El equipo que sale del grupo no se lleva el tablero (decisión 8 de los proyectos).
@@ -939,6 +938,7 @@ impl AppState {
             browser_secrets,
             browser_asks: Default::default(),
             paired_pushes: Default::default(),
+            pending_notices,
             outbox,
             plans,
             progress: Default::default(),
@@ -2668,16 +2668,49 @@ impl AppState {
     /// Avisa al móvil de que se emparejó un navegador (`body`: «<nombre> en <equipo>»).
     /// Un aviso (normal) de que se ha emparejado un navegador o un dispositivo, o de que ha
     /// entrado un equipo en el grupo.
+    /// Si ahora no puede salir (sin hub o sin teléfono con avisos), se guarda y sale luego
+    /// (`flush_notices`): es la señal de que algo se emparejó a escondidas.
     pub(crate) async fn paired_push(self: &Arc<Self>, title: &str, body: &str) {
         self.paired_pushes
             .lock()
             .expect("avisos de emparejado")
             .push(format!("{title}: {body}"));
+        self.pending_notices.add(crate::notices::Notice {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            at: crate::registry::now_ms(),
+        });
+        self.flush_notices().await;
+    }
+
+    /// Manda los avisos de emparejado y de equipo nuevo que esperaban, si ya se puede.
+    pub(crate) async fn flush_notices(self: &Arc<Self>) {
         if !self.can_push() {
             return;
         }
-        let badge = attention(&self.views.borrow().sessions);
-        self.push_all(title, body, "", badge, Urgency::Normal).await;
+        for n in self.pending_notices.take() {
+            let badge = attention(&self.views.borrow().sessions);
+            self.push_all(&n.title, &n.body, "", badge, Urgency::Normal)
+                .await;
+        }
+    }
+
+    /// Avisa de los equipos y dispositivos que han llegado del grupo y no se conocían.
+    pub async fn announce_arrivals(self: &Arc<Self>) {
+        for a in self.group.take_arrivals() {
+            match a {
+                crate::group::Arrival::Member(name) => {
+                    self.paired_push("Equipo nuevo en el grupo", &name).await;
+                }
+                crate::group::Arrival::Device(name, machine) => {
+                    let body = match machine {
+                        Some(m) => format!("{name} en {m}"),
+                        None => name,
+                    };
+                    self.paired_push("Dispositivo emparejado", &body).await;
+                }
+            }
+        }
     }
 
     /// Avisa al móvil de que la sesión `id` pide el secreto de navegador `secret` para `origin`.
@@ -3014,8 +3047,24 @@ impl AppState {
         let payload = dial.finish(&reply)?;
         let theirs: crate::group::State =
             serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
-        self.group.merge(&theirs);
+        // Un aviso de todo, no uno por cada equipo y dispositivo del grupo.
+        self.group.merge_joining(&theirs);
         self.group_dirty.notify_one();
+        let others: Vec<String> = self
+            .group
+            .snapshot()
+            .members
+            .iter()
+            .filter(|m| !m.removed && m.key != self.group.own_key)
+            .map(|m| m.name.clone())
+            .collect();
+        if let Some(st) = self.this() {
+            let body = format!("con {}", others.join(", "));
+            tokio::spawn(async move {
+                st.paired_push("Este equipo se ha unido a un grupo", &body)
+                    .await;
+            });
+        }
         Ok(self.group.members())
     }
 }
@@ -3023,6 +3072,7 @@ impl AppState {
 /// El grupo: apuntarse al conectar con el hub y sincronizar cuando cambia algo (y cada 5 min).
 fn spawn_group(state: Arc<AppState>) {
     spawn_group_hub(state.clone());
+    let pending = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -3037,6 +3087,25 @@ fn spawn_group(state: Arc<AppState>) {
                 state.sync_group().await;
             } else {
                 state.apply_group();
+            }
+            // Lo que haya traído el grupo (al sincronizar, o al entrar alguien con una
+            // invitación nuestra), al móvil.
+            state.announce_arrivals().await;
+        }
+    });
+    // Los avisos que esperaban: al conectar con el hub y cada minuto (un teléfono puede dar su
+    // handle en cualquier momento).
+    tokio::spawn(async move {
+        let state = pending;
+        let mut hub = state.hub.status.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                r = hub.changed() => if r.is_err() { break },
+            }
+            if !state.pending_notices.is_empty() {
+                state.flush_notices().await;
             }
         }
     });
@@ -7849,6 +7918,50 @@ mod tests {
             server: None,
         };
         AppState::new(paths, Launcher::Detached, Some("local".into()), true).unwrap()
+    }
+
+    /// Lo que llega del grupo se avisa; sin hub, el aviso espera en el disco (también a un
+    /// reinicio) y no se pierde.
+    #[tokio::test]
+    async fn arrivals_are_told_and_wait_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = hub_state(tmp.path());
+        let now = crate::registry::now_ms();
+        let theirs = crate::group::State {
+            members: vec![crate::group::Member {
+                id: "otro".into(),
+                key: "k-otro".into(),
+                name: "mac".into(),
+                at: now,
+                removed: false,
+            }],
+            devices: vec![crate::group::Device {
+                key: "d1".into(),
+                name: "tel".into(),
+                at: now,
+                removed: false,
+                machine: "k-otro".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(st.group.merge(&theirs));
+        st.announce_arrivals().await;
+        let pushed = st.paired_pushes.lock().unwrap().clone();
+        assert_eq!(
+            pushed,
+            vec![
+                "Equipo nuevo en el grupo: mac".to_owned(),
+                "Dispositivo emparejado: tel en mac".to_owned(),
+            ]
+        );
+        assert!(!st.can_push());
+        let again = crate::notices::Pending::load(tmp.path().join("state/avisos-pendientes.json"));
+        let waiting: Vec<String> = again.take().into_iter().map(|n| n.body).collect();
+        assert_eq!(waiting, vec!["mac", "tel en mac"]);
+        // Otra vez lo mismo: ya se conocía.
+        st.group.merge(&theirs);
+        st.announce_arrivals().await;
+        assert_eq!(st.paired_pushes.lock().unwrap().len(), 2);
     }
 
     /// Al conectar (tras apuntarse con el id del hub) van los ids de los otros equipos; luego,

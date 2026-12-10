@@ -1672,11 +1672,16 @@ fn device(st: &AppState, key: [u8; 32], name: &str, age: u64) -> String {
     st.group.add_device(&key, name);
     let mut phones = st.phones.lock().unwrap();
     let p = phones.add(&key, name, None).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    assert!(phones.backdate(&p.id, now - age).unwrap());
+    // Se emparejó antes: se cambia en el disco y se vuelve a leer, como al arrancar.
+    let path = st.paths.data.join("phones.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for d in saved.as_array_mut().unwrap() {
+        if d["id"] == p.id.as_str() {
+            d["added"] = (d["added"].as_u64().unwrap() - age).into();
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    *phones = nido::e2e::Phones::load(path);
     p.token
 }
 
