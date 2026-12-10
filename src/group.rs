@@ -221,6 +221,38 @@ pub struct State {
     /// juntar es una unión, no borra las nuestras.
     #[serde(default)]
     pub keys: Vec<BoardKey>,
+    /// Los navegadores emparejados en cada equipo (ver `browser.rs`). Un nido de antes no los
+    /// conoce: le llegan y los suelta, y como juntar es una unión, no se pierden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browsers: Vec<BrowserEntry>,
+    /// La huella de la última lista de herramientas de navegador que se recibió en el grupo (la
+    /// lista entera la pide cada equipo al que la tiene: no cabe aquí con holgura).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_tools: Option<ToolsStamp>,
+}
+
+/// Un navegador emparejado en un equipo del grupo. Lo apunta su equipo; quitarlo o renombrarlo
+/// en otro deja aquí la baja o el nombre nuevo, y su equipo lo aplica al enterarse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEntry {
+    /// Su id de dispositivo en su equipo.
+    pub id: String,
+    /// La clave pública del equipo en el que está emparejado, base64 (como `Member::key`).
+    pub machine: String,
+    pub name: String,
+    /// Último cambio (ms).
+    pub at: u64,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+/// La huella de una lista de herramientas de navegador: su hash, cuándo llegó (ms) y el equipo
+/// que la tiene (su clave).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsStamp {
+    pub hash: String,
+    pub at: u64,
+    pub machine: String,
 }
 
 /// Por qué no se entiende un group.json, sin el texto de serde_json, que puede repetir un valor
@@ -283,6 +315,28 @@ impl State {
             }
         }
         self.keys = keys.into_values().collect();
+        let mut browsers: BTreeMap<String, BrowserEntry> =
+            self.browsers.drain(..).map(|b| (b.id.clone(), b)).collect();
+        for b in &other.browsers {
+            match browsers.get(&b.id) {
+                Some(cur) if !newer(cur.at, cur.removed, b.at, b.removed) => {}
+                _ => {
+                    browsers.insert(b.id.clone(), b.clone());
+                    changed = true;
+                }
+            }
+        }
+        self.browsers = browsers.into_values().collect();
+        if let Some(t) = &other.browser_tools {
+            let later = self
+                .browser_tools
+                .as_ref()
+                .is_none_or(|cur| (t.at, &t.hash) > (cur.at, &cur.hash));
+            if later {
+                self.browser_tools = Some(t.clone());
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -759,6 +813,48 @@ impl Group {
         let mut found = false;
         self.change(|st| found = mark_device_removed(st, key_b64, now_ms()));
         found
+    }
+
+    /// Los navegadores del grupo, también las bajas.
+    pub fn browsers(&self) -> Vec<BrowserEntry> {
+        self.snapshot().browsers
+    }
+
+    /// Apunta (o renueva) un navegador con su nombre, en el equipo de clave `machine`.
+    pub fn set_browser(&self, id: &str, machine: &str, name: &str) {
+        self.change(|st| {
+            st.browsers.retain(|b| b.id != id);
+            st.browsers.push(BrowserEntry {
+                id: id.into(),
+                machine: machine.into(),
+                name: clean(name),
+                at: now_ms(),
+                removed: false,
+            });
+        });
+    }
+
+    /// Da de baja un navegador en el grupo. Devuelve si estaba vivo.
+    pub fn remove_browser(&self, id: &str) -> bool {
+        let mut found = false;
+        self.change(|st| {
+            if let Some(b) = st.browsers.iter_mut().find(|b| b.id == id && !b.removed) {
+                b.removed = true;
+                b.at = now_ms();
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// La huella de la última lista de herramientas de navegador del grupo.
+    pub fn browser_tools(&self) -> Option<ToolsStamp> {
+        self.snapshot().browser_tools
+    }
+
+    /// Apunta la huella de una lista de herramientas recibida aquí.
+    pub fn set_browser_tools(&self, stamp: ToolsStamp) {
+        self.change(|st| st.browser_tools = Some(stamp));
     }
 
     /// ¿Está autorizado en el grupo? Devuelve su nombre.
@@ -1351,11 +1447,15 @@ mod tests {
             members: vec![member("wsl", 10, false)],
             devices: vec![device("iphone", 10, false), device("chrome", 20, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: None,
         };
         let b = State {
             members: vec![member("mac", 15, false)],
             devices: vec![device("iphone", 30, true), device("chrome", 20, true)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: None,
         };
         assert!(a.merge(&b));
         assert_eq!(a.live_members().count(), 2);
@@ -1368,6 +1468,8 @@ mod tests {
             members: vec![member("wsl", 10, false)],
             devices: vec![device("iphone", 10, false), device("chrome", 20, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: None,
         });
         assert_eq!(c, a);
         // Un emparejamiento posterior lo vuelve a autorizar.
@@ -1375,6 +1477,8 @@ mod tests {
             members: vec![],
             devices: vec![device("iphone", 40, false)],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: None,
         }));
         assert!(a.device("iphone").is_some());
     }
@@ -1522,6 +1626,8 @@ mod tests {
             members: vec![member("mac", now_ms() + 1, false)],
             devices: vec![],
             keys: vec![],
+            browsers: vec![],
+            browser_tools: None,
         };
         assert!(g.merge(&theirs));
         bumped(&mut rx, "merge con cambios");
@@ -1963,6 +2069,8 @@ mod tests {
             ],
             devices: vec![device("colado", later, false)],
             keys: vec![BoardKey::generate(later).unwrap()],
+            browsers: vec![],
+            browser_tools: None,
         };
         assert!(matches!(g.peer_state("k-mac"), Some(PeerState::Live(_))));
         assert!(matches!(

@@ -163,6 +163,9 @@ pub struct AppState {
     /// El propio estado, para lo que sigue en segundo plano desde donde solo se tiene `&self`
     /// (ver `watch_slow_launch`).
     this: std::sync::Weak<AppState>,
+    /// Las extensiones de navegador de este equipo: conexiones, herramientas y trabajos de otros
+    /// equipos (ver `browser.rs`).
+    pub browsers: crate::browser::Browsers,
 }
 
 /// La conversación de una sesión, fijada en el registro mientras se para (ver `stop_and_wait`):
@@ -350,6 +353,11 @@ impl e2e::Host for AppState {
     fn device_replaced(&self, old_id: &str) {
         // Sus sesiones del hub iban a nombre del id viejo: con el nuevo ya no se podrían quitar.
         self.hub.unsession(old_id);
+    }
+    fn browser_paired(&self, phone: &e2e::Phone) {
+        self.group
+            .set_browser(&phone.id, &self.group.own_key, &phone.name);
+        self.group_dirty.notify_one();
     }
     fn sync_group_now(
         &self,
@@ -789,8 +797,10 @@ impl AppState {
             group.on_leave(move || board.clear());
         }
         // Los dispositivos emparejados antes de haber grupo, también en él.
+        // Los navegadores no: se quedan en este equipo (ver `browser.rs`).
         for p in phones.list() {
-            if !group.snapshot().devices.iter().any(|d| d.key == p.key)
+            if p.scope.is_full()
+                && !group.snapshot().devices.iter().any(|d| d.key == p.key)
                 && let Ok(k) =
                     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &p.key)
             {
@@ -813,6 +823,7 @@ impl AppState {
         let models = load_models(&paths.state.join("models.json"));
         Ok(Arc::new_cyclic(|this| Self {
             this: this.clone(),
+            browsers: crate::browser::Browsers::load(paths.data.join("browser_tools.json")),
             paths,
             launcher,
             registry: Mutex::new(registry),
@@ -1987,6 +1998,8 @@ pub fn peer_wait(method: &str) -> Duration {
         "start" | "stop" | "restart" | "close" => SESSION_OP_WORST * 2,
         // Pegar y esperar a que Claude lo coja; o muchas teclas, con su pausa.
         "type" | "keys" => Duration::from_secs(60),
+        // Las retiene el otro equipo hasta 20 s (ver `browser.rs`).
+        "browser_call" | "browser_wait" => crate::browser::PEER_WAIT,
         _ => Duration::from_secs(15),
     }
 }
@@ -2841,6 +2854,11 @@ impl AppState {
         self.peer_link.set(link).is_ok()
     }
 
+    /// El propio estado, compartido (para lo que sigue en segundo plano).
+    pub(crate) fn this(&self) -> Option<Arc<AppState>> {
+        self.this.upgrade()
+    }
+
     /// Unirse al grupo de otro equipo con su código de `nido group invite`.
     pub async fn join_group(&self, code: &str) -> Result<Vec<crate::group::MemberView>, String> {
         let c = crate::group::parse_invite(code)?;
@@ -3626,6 +3644,8 @@ pub fn spawn_scanner(state: Arc<AppState>) {
     crate::board_progress::spawn(state.clone());
     // Los avisos de las suscripciones entre sesiones.
     crate::subscriptions::spawn(state.clone());
+    // Los navegadores, al día con el grupo.
+    crate::browser::spawn(state.clone());
     // Las sesiones que esperan a que haya cupo (`wait_quota`).
     crate::quota_wait::spawn(state.clone());
     // Las cuentas de Claude: lo que gasta cada una, mirado de vez en cuando.
@@ -3678,6 +3698,21 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(api_remove_account),
         )
         .route("/api/v1/e2e", get(ws_e2e))
+        // La extensión de navegador (por el túnel del canal cifrado, con su token).
+        .route(crate::browser::WS_PATH, get(crate::browser::ws))
+        .route("/api/v1/browsers", get(crate::browser::api_list))
+        .route("/api/v1/browsers/pair", post(crate::browser::api_pair))
+        .route("/api/v1/browsers/tools", get(crate::browser::api_tools))
+        .route("/api/v1/browsers/select", post(crate::browser::api_select))
+        .route(
+            "/api/v1/browsers/call",
+            post(crate::browser::api_call).layer(DefaultBodyLimit::max(crate::browser::CALL_BODY)),
+        )
+        .route("/api/v1/browsers/cancel", post(crate::browser::api_cancel))
+        .route(
+            "/api/v1/browsers/{id}",
+            axum::routing::delete(crate::browser::api_remove).patch(crate::browser::api_rename),
+        )
         .route("/api/v1/pair", post(api_pair).delete(api_pair_stop))
         .route("/api/v1/group", get(api_group))
         .route("/api/v1/group/invite", post(api_group_invite))
@@ -4820,6 +4855,7 @@ async fn api_create(State(st): State<Arc<AppState>>, Json(req): Json<CreateReque
         alerts: vec![],
         provider,
         privileged: false,
+        browser: None,
     };
     // Su configuración de Claude, con el MCP de nido (su channel lo necesita registrado allí).
     if session.provider.is_some() {
@@ -5971,6 +6007,10 @@ pub(crate) async fn delete_session(st: &AppState, id: &str) -> Result<Vec<String
     st.inbox.forget(id);
     st.launch_tokens.lock().expect("arranques").remove(id);
     st.asks.cancel_session(id);
+    // Los navegadores que usó pueden cerrar su grupo de pestañas.
+    if res.is_ok() {
+        crate::browser::session_gone(st, id);
+    }
     // Sus ficheros, sus secretos y sus envíos: se cerró. Borrar puede tardar: fuera del hilo.
     let (dir, secrets, outbox, plans) = (
         st.paths.session_state(id),
@@ -6460,6 +6500,20 @@ fn said_rotated(rotated: Option<crate::group::BoardKey>) {
 /// cambia la clave del tablero (`said_rotated`); por aquí pasa también el que se sale solo
 /// (`api_remove_me`).
 fn remove_phone(st: &AppState, id: &str) -> Response {
+    // Un navegador no está en los dispositivos del grupo: se quita como navegador.
+    let browser = st
+        .phones
+        .lock()
+        .expect("teléfonos")
+        .list()
+        .iter()
+        .any(|p| p.id == id && p.scope == e2e::Scope::Browser);
+    if browser {
+        return match crate::browser::remove(st, id) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(f) => f.into_response(),
+        };
+    }
     // Fuera de aquí antes de rotar: que no pueda pedir la clave nueva entre medias.
     let (key, given, removed) = {
         let mut phones = st.phones.lock().expect("teléfonos");
@@ -7080,6 +7134,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         assert_eq!(claude_account(&s, home), Some(link(None)));
         s.provider = Some(crate::utebo::Provider::Utebo {
@@ -9160,6 +9215,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let claude = Arc::new(std::sync::Mutex::new(prompt::fake::Claude::default()));
@@ -10043,6 +10099,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         let own = st.secrets.save_session(&id, "tok", b"v").unwrap();
@@ -10367,6 +10424,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         }
     }
 
@@ -10988,6 +11046,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         };
         let id = st.registry.lock().await.add(session).unwrap().id;
         st.scan().await;

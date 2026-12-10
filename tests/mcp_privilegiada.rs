@@ -144,6 +144,7 @@ fn session(name: &str, cwd: &Path, link: &ClaudeLink, privileged: bool) -> Sessi
         alerts: vec![],
         privileged,
         provider: None,
+        browser: None,
     }
 }
 

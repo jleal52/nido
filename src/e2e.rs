@@ -233,6 +233,28 @@ pub struct Phone {
     /// actual si está entre estas: pudo llevársela después de su baja (ver `api_board_keys`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub board_kids: Vec<String>,
+    /// Hasta dónde llega con su token: a todo (un teléfono, la web) o solo a la extensión de
+    /// navegador (`/api/v1/browser`, ver `browser.rs`).
+    #[serde(default, skip_serializing_if = "Scope::is_full")]
+    pub scope: Scope,
+}
+
+/// El alcance de un dispositivo emparejado. Lo fija nido según el emparejamiento que se abrió
+/// (`nido pair` o `nido browser pair`), nunca el dispositivo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// Toda la API (un teléfono, la web de nido).
+    #[default]
+    Full,
+    /// Solo `/api/v1/browser`: la extensión de navegador.
+    Browser,
+}
+
+impl Scope {
+    pub fn is_full(&self) -> bool {
+        *self == Scope::Full
+    }
 }
 
 /// Lo que se puede enseñar de un teléfono (sin claves ni token).
@@ -242,6 +264,8 @@ pub struct PhoneView {
     pub name: String,
     pub added: u64,
     pub push: bool,
+    /// `full` (teléfono o web) o `browser` (la extensión de navegador).
+    pub scope: Scope,
 }
 
 pub struct Phones {
@@ -272,6 +296,7 @@ impl Phones {
                 name: p.name.clone(),
                 added: p.added,
                 push: p.handle.is_some(),
+                scope: p.scope,
             })
             .collect()
     }
@@ -312,6 +337,17 @@ impl Phones {
         name: &str,
         handle: Option<String>,
     ) -> std::io::Result<Phone> {
+        self.add_scoped(key, name, handle, Scope::Full)
+    }
+
+    /// Como `add`, con su alcance.
+    pub fn add_scoped(
+        &mut self,
+        key: &[u8],
+        name: &str,
+        handle: Option<String>,
+        scope: Scope,
+    ) -> std::io::Result<Phone> {
         let k = B64.encode(key);
         // Al renovarlo, lo que se le dio del llavero sigue en sus manos.
         let board_kids = self
@@ -330,6 +366,7 @@ impl Phones {
             handle,
             added: unix_now(),
             board_kids,
+            scope,
         };
         self.list.push(phone.clone());
         self.save()?;
@@ -402,6 +439,19 @@ impl Phones {
         Ok(())
     }
 
+    /// Le cambia el nombre. `Ok(false)` si no está.
+    pub fn rename(&mut self, id: &str, name: &str) -> std::io::Result<bool> {
+        let Some(p) = self.list.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        let name = clean_name(name);
+        if p.name != name {
+            p.name = name;
+            self.save()?;
+        }
+        Ok(true)
+    }
+
     pub fn remove_by_key(&mut self, key_b64: &str) -> std::io::Result<bool> {
         let before = self.list.len();
         self.list.retain(|p| p.key != key_b64);
@@ -440,6 +490,22 @@ struct Pending {
     expires: Instant,
 }
 
+/// El emparejamiento de una extensión de navegador (`nido browser pair`), aparte del de los
+/// teléfonos: los dos pueden estar abiertos a la vez. Lo emparejado con él queda con alcance
+/// `Scope::Browser`, y con este nombre si se dio.
+struct BrowserPending {
+    psk: [u8; 32],
+    expires: Instant,
+    name: Option<String>,
+}
+
+/// Lo que da un secreto de emparejar al gastarse: el alcance y, si se fijó, el nombre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grant {
+    scope: Scope,
+    name: Option<String>,
+}
+
 /// Un código que vale varias veces y durante días (para una demostración: p. ej. la revisión
 /// de una tienda de apps). Se guarda en disco para que sobreviva a los reinicios.
 #[derive(Clone, Serialize, serde::Deserialize)]
@@ -474,6 +540,7 @@ pub const STANDING_MAX_DAYS: u64 = 90;
 #[derive(Default)]
 pub struct Pairing {
     pending: Mutex<Option<Pending>>,
+    browser: Mutex<Option<BrowserPending>>,
     standing: Mutex<Option<Standing>>,
     /// Dónde se guarda el reutilizable.
     file: Option<std::path::PathBuf>,
@@ -507,6 +574,26 @@ fn pair_uri(
     uri
 }
 
+/// El código de emparejar de una extensión de navegador: el de `pair_uri` y, en `l`, dónde
+/// escucha el canal cifrado directo de este nido (un JSON `["ws://<dirección>", …]` en base64url,
+/// primero el de este equipo): la extensión prueba antes `ws://<dirección>/api/v1/e2e` y, si no
+/// llega, el hub.
+fn browser_pair_uri(
+    id: &Identity,
+    psk: &[u8; 32],
+    expires: u64,
+    direct: &[String],
+    hub: Option<(&str, &str)>,
+    local: &[String],
+) -> String {
+    let mut uri = pair_uri(id, psk, expires, direct, hub);
+    if !local.is_empty() {
+        let list = serde_json::to_string(local).unwrap_or_default();
+        uri.push_str(&format!("&l={}", B64URL.encode(list)));
+    }
+    uri
+}
+
 impl Pairing {
     /// Con el código reutilizable guardado en `file` (si lo hay y no ha caducado).
     pub fn load(file: std::path::PathBuf) -> Self {
@@ -516,6 +603,7 @@ impl Pairing {
             .filter(|s| s.expires > unix_now());
         Self {
             pending: Mutex::new(None),
+            browser: Mutex::new(None),
             standing: Mutex::new(standing),
             file: Some(file),
         }
@@ -532,6 +620,32 @@ impl Pairing {
         let expires = unix_now() + PAIR_LIFE.as_secs();
         PairOffer {
             uri: pair_uri(id, &psk, expires, direct, hub),
+            expires,
+        }
+    }
+
+    /// Un código para emparejar una extensión de navegador (`nido browser pair`): el mismo
+    /// formato que el de `offer`, una vez y `PAIR_LIFE`, pero lo emparejado con él solo llega a
+    /// `/api/v1/browser` (`Scope::Browser`). El anterior de navegador deja de valer; el de los
+    /// teléfonos sigue.
+    pub fn offer_browser(
+        &self,
+        id: &Identity,
+        direct: &[String],
+        hub: Option<(&str, &str)>,
+        local: &[String],
+        name: Option<String>,
+    ) -> PairOffer {
+        let psk = random::<32>();
+        let name = name.map(|n| clean_name(&n)).filter(|n| !n.is_empty());
+        *self.browser.lock().expect("emparejar") = Some(BrowserPending {
+            psk,
+            expires: Instant::now() + PAIR_LIFE,
+            name,
+        });
+        let expires = unix_now() + PAIR_LIFE.as_secs();
+        PairOffer {
+            uri: browser_pair_uri(id, &psk, expires, direct, hub, local),
             expires,
         }
     }
@@ -605,6 +719,14 @@ impl Pairing {
             .into_iter()
             .collect();
         out.extend(
+            self.browser
+                .lock()
+                .expect("emparejar")
+                .as_ref()
+                .filter(|p| Instant::now() < p.expires)
+                .map(|p| p.psk),
+        );
+        out.extend(
             self.standing
                 .lock()
                 .expect("emparejar")
@@ -615,19 +737,34 @@ impl Pairing {
         out
     }
 
-    /// Gasta el secreto, si sigue siendo el mismo (solo tras un primer mensaje válido). El
-    /// reutilizable no se gasta.
-    fn consume(&self, psk: &[u8; 32]) -> bool {
+    /// Gasta el secreto, si sigue siendo el mismo (solo tras un primer mensaje válido), y dice
+    /// qué da. El reutilizable no se gasta.
+    fn consume(&self, psk: &[u8; 32]) -> Option<Grant> {
+        let full = Grant {
+            scope: Scope::Full,
+            name: None,
+        };
         let mut p = self.pending.lock().expect("emparejar");
         if p.as_ref().is_some_and(|x| &x.psk == psk) {
             *p = None;
-            return true;
+            return Some(full);
         }
+        drop(p);
+        let mut b = self.browser.lock().expect("emparejar");
+        if b.as_ref().is_some_and(|x| &x.psk == psk) {
+            let name = b.take().and_then(|x| x.name);
+            return Some(Grant {
+                scope: Scope::Browser,
+                name,
+            });
+        }
+        drop(b);
         self.standing
             .lock()
             .expect("emparejar")
             .as_ref()
             .is_some_and(|s| &s.psk == psk && s.expires > unix_now())
+            .then_some(full)
     }
 }
 
@@ -662,6 +799,8 @@ pub trait Host: Send + Sync + 'static {
     /// con la misma clave tiene otro. Lo que haya a nombre del viejo (sus sesiones del hub),
     /// fuera.
     fn device_replaced(&self, _old_id: &str) {}
+    /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
+    fn browser_paired(&self, _phone: &Phone) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -755,9 +894,9 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
     let Some((psk, mut hs, n)) = found else {
         return;
     };
-    if !host.pairing().consume(&psk) {
+    let Some(grant) = host.pairing().consume(&psk) else {
         return;
-    }
+    };
     let hello: PairHello = serde_json::from_slice(&payload[..n]).unwrap_or(PairHello {
         name: String::new(),
         push: None,
@@ -765,10 +904,19 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
     let Some(key) = hs.get_remote_static().map(<[u8]>::to_vec) else {
         return;
     };
+    let browser = grant.scope == Scope::Browser;
+    // El nombre que se dio al abrir el emparejamiento manda sobre el que diga el dispositivo.
+    let name = match grant.name {
+        Some(n) => n,
+        None if browser && hello.name.trim().is_empty() => "navegador".to_owned(),
+        None => hello.name.clone(),
+    };
+    // Una extensión de navegador no recibe avisos.
+    let handle = hello.push.filter(|h| !browser && valid_handle(h));
     let (added, old) = {
         let mut phones = host.phones().lock().expect("teléfonos");
         let old = phones.by_key(&key).map(|p| p.id.clone());
-        let added = phones.add(&key, &hello.name, hello.push.filter(|h| valid_handle(h)));
+        let added = phones.add_scoped(&key, &name, handle, grant.scope);
         (added, old)
     };
     // El id viejo ha salido de la memoria aunque no se haya podido guardar el nuevo.
@@ -782,10 +930,17 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
             return;
         }
     };
-    eprintln!("nido: teléfono emparejado: {}", phone.name);
-    if let Some(g) = host.group() {
-        g.add_device(&key, &phone.name);
-        let _ = tokio::time::timeout(Duration::from_secs(10), host.sync_group_now()).await;
+    if browser {
+        // Un navegador se queda en este equipo: no entra en los dispositivos del grupo (con los
+        // que un teléfono entra por cualquier equipo). Los demás lo usan a través de este.
+        eprintln!("nido: navegador emparejado: {}", phone.name);
+        host.browser_paired(&phone);
+    } else {
+        eprintln!("nido: teléfono emparejado: {}", phone.name);
+        if let Some(g) = host.group() {
+            g.add_device(&key, &phone.name);
+            let _ = tokio::time::timeout(Duration::from_secs(10), host.sync_group_now()).await;
+        }
     }
     let mut reply = serde_json::json!({
         "token": phone.token,
@@ -1156,7 +1311,10 @@ async fn connect<H: Host>(
         .lock()
         .expect("teléfonos")
         .by_key(&key)
-        .map(|p| p.id.clone());
+        .map(|p| (p.id.clone(), p.scope));
+    // Una extensión de navegador no recibe avisos: su handle no se apunta.
+    let browser = matches!(known, Some((_, Scope::Browser)));
+    let known = known.map(|(id, _)| id);
     // Un dispositivo emparejado con otro equipo del grupo: se apunta aquí con su propio token.
     let phone_id = match known {
         Some(id) => id,
@@ -1172,12 +1330,10 @@ async fn connect<H: Host>(
             p.id
         }
     };
-    if let Err(e) = host
-        .phones()
-        .lock()
-        .expect("teléfonos")
-        .set_handle(&phone_id, hello.push.filter(|h| valid_handle(h)))
-    {
+    if let Err(e) = host.phones().lock().expect("teléfonos").set_handle(
+        &phone_id,
+        hello.push.filter(|h| !browser && valid_handle(h)),
+    ) {
         eprintln!("nido: no se pudo guardar el handle del teléfono: {e}");
     }
     // Su token y su clave de avisos de este equipo, y cómo llegar al resto del grupo.
@@ -1634,6 +1790,42 @@ mod tests {
             .find_map(|kv| kv.strip_prefix("s="))
             .unwrap();
         B64URL.decode(s).unwrap().try_into().unwrap()
+    }
+
+    /// El emparejamiento de un navegador va aparte del de los teléfonos y da alcance «browser»
+    /// (con su nombre); su código lleva dónde escucha nido en `l`, un JSON en base64url.
+    #[test]
+    fn a_browser_pairing_grants_the_browser_scope() {
+        let id = Identity::new([1; 32], [2; 32]);
+        let p = Pairing::default();
+        let phone = p.offer(&id, &[], None);
+        let local = vec!["ws://127.0.0.1:7691".to_owned()];
+        let browser = p.offer_browser(
+            &id,
+            &[],
+            Some(("wss://hub.invalid", "nido-1")),
+            &local,
+            Some(" Chrome\u{7} casa ".into()),
+        );
+        let l = browser
+            .uri
+            .split(['?', '&'])
+            .find_map(|kv| kv.strip_prefix("l="))
+            .unwrap();
+        let l: Vec<String> = serde_json::from_slice(&B64URL.decode(l).unwrap()).unwrap();
+        assert_eq!(l, local);
+        assert!(browser.uri.starts_with("nido://pair?k="));
+        assert!(browser.uri.contains("&h=") && browser.uri.contains("&n=nido-1"));
+        assert!(!phone.uri.contains("&l="));
+        // Los dos valen a la vez, cada uno con lo suyo, y una sola vez.
+        assert_eq!(p.current().len(), 2);
+        let g = p.consume(&psk_of(&browser.uri)).unwrap();
+        assert_eq!(g.scope, Scope::Browser);
+        assert_eq!(g.name.as_deref(), Some("Chrome casa"));
+        assert_eq!(p.consume(&psk_of(&browser.uri)), None);
+        let g = p.consume(&psk_of(&phone.uri)).unwrap();
+        assert_eq!(g.scope, Scope::Full);
+        assert!(p.current().is_empty());
     }
 
     #[test]
@@ -2315,6 +2507,8 @@ mod tests {
                 removed: false,
             }],
             keys: vec![crate::group::BoardKey::generate(later).unwrap()],
+            browsers: vec![],
+            browser_tools: None,
         };
         let reply = sync_with(&host, &viejo, &sent).await.expect("contesta");
         assert!(reply.keys.is_empty());

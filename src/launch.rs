@@ -763,6 +763,44 @@ pub fn set_mcp(paths: &Paths, on: bool) -> io::Result<()> {
     }
 }
 
+/// Si existe, las sesiones de Claude de este equipo se lanzan con el MCP de navegadores
+/// (`nido mcp-browser on`). Apagado por defecto: encendido, cada sesión carga todas las
+/// herramientas del navegador.
+pub fn mcp_browser_on_file(paths: &Paths) -> PathBuf {
+    paths.config.join("mcp-browser-on")
+}
+
+/// ¿Se lanzan las sesiones de Claude con el MCP de navegadores? Solo con `nido mcp-browser on`.
+pub fn mcp_browser_on(paths: &Paths) -> bool {
+    mcp_browser_on_file(paths).exists()
+}
+
+/// `nido mcp-browser on|off`: para las sesiones que arranquen a partir de ahora.
+pub fn set_mcp_browser(paths: &Paths, on: bool) -> io::Result<()> {
+    let file = mcp_browser_on_file(paths);
+    if on {
+        std::fs::create_dir_all(&paths.config)?;
+        std::fs::write(&file, "")
+    } else {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// El fichero de `--mcp-config` con `nido mcp-browser` (`<state>/mcp-browser.json`), escrito con
+/// la ruta de este nido.
+pub fn browser_mcp_config(paths: &Paths) -> io::Result<PathBuf> {
+    let file = paths.state.join(claude::BROWSER_MCP_FILE);
+    let body = serde_json::to_vec_pretty(&crate::mcp_browser::mcp_config(&nido_exe()?))?;
+    if std::fs::read(&file).ok().as_deref() != Some(&body[..]) {
+        std::fs::create_dir_all(&paths.state)?;
+        crate::sys::write_private_atomic(&file, &body)?;
+    }
+    Ok(std::path::absolute(&file).unwrap_or(file))
+}
+
 /// Lo que ningún Claude que lance nido puede leer ni tocar: la carpeta de los secretos (ver
 /// `secrets.rs`), el token de la consola, el registro de sesiones (con ellos podría hablar con
 /// nido como el usuario, o cambiarse la marca de privilegiada) y los tokens de los teléfonos.
@@ -838,6 +876,13 @@ pub fn holder_config(
     let channel = !isolated && channel_launch(paths, &argv) == ChannelLaunch::Yes;
     if channel {
         argv = claude::with_nido_mcp(&argv, true);
+    }
+    // Los navegadores (`nido mcp-browser on`), también solo en un `claude` lanzado directamente.
+    if !isolated && claude::is_claude(&argv) && mcp_browser_on(paths) {
+        match browser_mcp_config(paths) {
+            Ok(config) => argv = claude::with_browser_mcp(&argv, &config),
+            Err(e) => eprintln!("nido: sin el MCP de navegadores en {}: {e}", session.name),
+        }
     }
     // La marca y el modo de permisos van juntos: sin ella, fuera lo que la dejaría sin permisos
     // aunque lo lleve su orden (también lo propio que se añade al retomar).
@@ -1152,6 +1197,7 @@ mod tests {
                 inside_shell,
             }),
             provider: None,
+            browser: None,
         }
     }
 
@@ -1183,6 +1229,51 @@ mod tests {
             assert_eq!(cfg.argv[1..4], ["-lic", "exec \"$@\"", "nido"]);
         }
         assert!(cfg.initial_input.is_none());
+    }
+
+    /// Con `nido mcp-browser on`, el `claude` de la sesión lleva `--mcp-config` con
+    /// `nido mcp-browser`, una vez también al retomar; apagado (lo normal), no. Sin permisos de
+    /// más: sus herramientas no van en `--allowedTools`.
+    #[test]
+    fn the_browser_mcp_goes_with_mcp_config_when_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        assert!(!mcp_browser_on(&p));
+        let cfg = holder_config(&p, &claude_session(false), 80, 24).unwrap();
+        assert!(!cfg.argv.iter().any(|a| a == "--mcp-config"));
+        set_mcp_browser(&p, true).unwrap();
+        assert!(mcp_browser_on(&p));
+        let file = std::path::absolute(p.state.join("mcp-browser.json")).unwrap();
+        let file_s = file.to_string_lossy().into_owned();
+        let mut s = claude_session(false);
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        let at = cfg.argv.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(cfg.argv[at + 1], file_s);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            v["mcpServers"]["nido-browser"]["args"],
+            serde_json::json!(["mcp-browser"])
+        );
+        assert!(!cfg.argv.iter().any(|a| a.contains("nido-browser")));
+        // Al retomar (con la orden guardada ya con ella), una sola vez.
+        s.argv = cfg.argv[cfg.argv.iter().position(|a| a == "claude").unwrap()..].to_vec();
+        let proj = p.home.join(".claude/projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sid-1.jsonl"), "{}").unwrap();
+        let cfg = holder_config(&p, &s, 80, 24).unwrap();
+        assert_eq!(
+            cfg.argv.iter().filter(|a| **a == file_s).count(),
+            1,
+            "{:?}",
+            cfg.argv
+        );
+        assert!(cfg.argv.iter().any(|a| a == "--resume"));
+        // Un Claude dentro de una shell, no.
+        let cfg = holder_config(&p, &claude_session(true), 80, 24).unwrap();
+        assert!(!cfg.argv.contains(&file_s));
+        set_mcp_browser(&p, false).unwrap();
+        set_mcp_browser(&p, false).unwrap();
+        assert!(!mcp_browser_on(&p));
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub struct Session {
     /// contestar, escribir y pulsar teclas en las demás sesiones del grupo que no lo son.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub privileged: bool,
+    /// El navegador que eligió con `select_browser` (su id; ver `browser.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
 }
 
 /// Una nota que mandó la sesión al usuario: una alerta (`alert`) o, con `kind`, un envío o un
@@ -436,6 +439,7 @@ mod tests {
             alerts: vec![],
             provider: None,
             privileged: false,
+            browser: None,
         }
     }
 

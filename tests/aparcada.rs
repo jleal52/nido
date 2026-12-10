@@ -169,6 +169,7 @@ fn session(
         alerts: vec![],
         provider: None,
         privileged: false,
+        browser: None,
     }
 }
 

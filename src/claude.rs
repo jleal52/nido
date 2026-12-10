@@ -1080,6 +1080,31 @@ pub fn with_nido_mcp(argv: &[String], on: bool) -> Vec<String> {
     insert_opts(argv, add)
 }
 
+/// El nombre del fichero de `--mcp-config` con el MCP de navegadores (`nido-browser`), en
+/// `<state>` (ver `launch::browser_mcp_config`).
+pub const BROWSER_MCP_FILE: &str = "mcp-browser.json";
+
+/// ¿Es `value` (de `--mcp-config`) el de nido para los navegadores? Lo pone nido en cada arranque
+/// (si está encendido): al retomar no se copia.
+pub fn is_browser_mcp_config(value: &str) -> bool {
+    Path::new(value)
+        .file_name()
+        .is_some_and(|n| n == BROWSER_MCP_FILE)
+}
+
+/// La orden de una sesión de Claude con el MCP de navegadores de nido (`config`, el fichero de
+/// `--mcp-config`), si no lo lleva ya. Sus herramientas no van sin permiso.
+pub fn with_browser_mcp(argv: &[String], config: &Path) -> Vec<String> {
+    if !is_claude(argv) {
+        return argv.to_vec();
+    }
+    let config = config.to_string_lossy().into_owned();
+    if option_values(argv, &["--mcp-config"]).contains(&config.as_str()) {
+        return argv.to_vec();
+    }
+    insert_opts(argv, vec!["--mcp-config".to_owned(), config])
+}
+
 /// `argv` con `add` (opciones de nido) delante de la primera opción; si no hay ninguna y detrás
 /// del programa solo hay textos sueltos (el mensaje inicial), tras un `--`.
 fn insert_opts(argv: &[String], mut add: Vec<String>) -> Vec<String> {
@@ -1438,6 +1463,7 @@ pub fn extra_args(argv: &[String]) -> Vec<String> {
     // El valor que pone nido en cada arranque: ese sale, los demás de la opción se quedan.
     let nido_value = |opt: &str, value: &str| {
         (opt == CHANNELS_OPT && value == NIDO_CHANNEL)
+            || (opt == "--mcp-config" && is_browser_mcp_config(value))
             || (ALLOWED_OPTS.contains(&opt)
                 && (NIDO_TOOLS.contains(&value) || value == OLD_NIDO_TOOLS))
     };
