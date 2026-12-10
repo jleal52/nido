@@ -1074,6 +1074,20 @@ async fn a_browser_on_another_machine_is_driven_through_jobs() {
     )
     .await;
     assert_eq!(code, 200, "{r}");
+    assert_eq!(r["selected"]["connected"], true, "{r}");
+    // Elegido: las llamadas van directas a B, sin preguntar al grupo quién está conectado.
+    methods.lock().unwrap().clear();
+    let (code, _) = call(
+        a_addr,
+        &sid,
+        "navigate",
+        json!({"url": "https://d.invalid"}),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let seen = methods.lock().unwrap().clone();
+    assert!(!seen.iter().any(|m| m == "browser_list"), "{seen:?}");
 
     // Al borrar la sesión en A, `session_closed` en el navegador de B.
     let (code, _) = request(

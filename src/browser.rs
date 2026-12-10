@@ -768,7 +768,102 @@ pub async fn list(st: &AppState) -> Vec<Listed> {
     out
 }
 
-/// El navegador de una sesión: el que eligió, o el único conectado del grupo.
+/// Los navegadores del grupo sin preguntar a nadie: los de aquí con si están conectados; los de
+/// otros equipos, como conectados (si no lo están, lo dirá su equipo al llamarlos).
+fn known_all(st: &AppState) -> Vec<Listed> {
+    let me = Machine::of(st);
+    let own = st.group.own_key.clone();
+    let mut out: Vec<Listed> = local_browsers(st)
+        .into_iter()
+        .map(|(id, name, _)| Listed {
+            connected: st.browsers.connected(&id),
+            id,
+            name,
+            machine: me.name.clone(),
+            machine_id: me.key().to_owned(),
+            error: None,
+            selected: false,
+            machine_key: own.clone(),
+        })
+        .collect();
+    for b in st.group.browsers() {
+        if b.removed || b.machine == own {
+            continue;
+        }
+        let Some(m) = me.others.iter().find(|m| m.key == b.machine) else {
+            continue;
+        };
+        out.push(Listed {
+            id: b.id,
+            name: b.name,
+            machine: Machine::name_of(m),
+            machine_id: m.id.clone(),
+            connected: true,
+            error: None,
+            selected: false,
+            machine_key: m.key.clone(),
+        });
+    }
+    out
+}
+
+/// El navegador `id`, sin preguntar a nadie (ver `known_all`). `None` si ya no está en el grupo.
+pub fn known(st: &AppState, id: &str) -> Option<Listed> {
+    known_all(st).into_iter().find(|b| b.id == id)
+}
+
+/// Si está conectado de verdad: el de aquí ya se sabe; el de otro equipo, preguntando solo a
+/// ese equipo.
+async fn refresh(st: &AppState, b: &mut Listed) {
+    if b.machine_key == st.group.own_key {
+        return;
+    }
+    let Some(m) = st
+        .group
+        .others()
+        .into_iter()
+        .find(|m| m.key == b.machine_key)
+    else {
+        return;
+    };
+    let r = tokio::time::timeout(
+        crate::mcp_api::FAN_OUT,
+        st.peer_member(&m, "browser_list", json!({})),
+    )
+    .await;
+    match r {
+        Ok(Ok(v)) => {
+            b.connected = v
+                .get("browsers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|x| x["id"] == b.id.as_str() && x["connected"] == true);
+        }
+        Ok(Err(e)) => {
+            b.connected = false;
+            b.error = Some(crate::i18n::tr(&crate::mcp_api::peer_fail(e).1));
+        }
+        Err(_) => {
+            b.connected = false;
+            b.error = Some(crate::i18n::tr("el otro equipo no contesta"));
+        }
+    }
+}
+
+/// El navegador de una sesión: el elegido (directo a él, sin preguntar al grupo) o, si no eligió,
+/// el único conectado del grupo (preguntando a todos).
+pub async fn target_of(st: &AppState, choice: Option<&str>) -> Result<Listed, Fail> {
+    match choice {
+        Some(id) => {
+            let b = known(st, id).map(|b| vec![b]).unwrap_or_default();
+            pick(Some(id), &b).cloned()
+        }
+        None => pick(None, &list(st).await).cloned(),
+    }
+}
+
+/// El navegador de una sesión en `list`: el que eligió, o el único conectado del grupo.
 pub fn pick<'a>(choice: Option<&str>, list: &'a [Listed]) -> Result<&'a Listed, Fail> {
     if let Some(id) = choice {
         let Some(b) = list.iter().find(|b| b.id == id) else {
@@ -1061,28 +1156,41 @@ async fn remote_call(
             "la entrada de la herramienta pasa de 10 MB",
         ));
     }
+    // Si se deja a medias (cancelada, vencida, con error o porque se corta la petición), B lo
+    // suelta: `browser_cancel`, en segundo plano.
+    let mut abandon = Abandon {
+        st: st.this(),
+        m: m.clone(),
+        job: job.clone(),
+    };
     let mut params = json!({"job": job, "browser_id": browser, "session": session.id,
         "session_name": session.name, "tool": tool});
     if raw.len() > INLINE_MAX {
-        for (i, piece) in raw.chunks(CHUNK).enumerate() {
-            let p = json!({"job": job, "offset": i * CHUNK, "data": B64.encode(piece)});
-            st.peer_member(m, "browser_put", p)
-                .await
-                .map_err(crate::mcp_api::peer_fail)?;
+        let upload = async {
+            for (i, piece) in raw.chunks(CHUNK).enumerate() {
+                let p = json!({"job": job, "offset": i * CHUNK, "data": B64.encode(piece)});
+                st.peer_member(m, "browser_put", p)
+                    .await
+                    .map_err(crate::mcp_api::peer_fail)?;
+            }
+            Ok::<(), Fail>(())
+        };
+        tokio::select! {
+            r = upload => r?,
+            _ = cancel.notified() => return Err(fail(StatusCode::CONFLICT, CANCELLED)),
         }
         params["put"] = true.into();
     } else {
         params["input"] = input;
     }
+    // El plazo es para la herramienta; bajar el resultado a trozos va aparte.
     let give_up = tokio::time::Instant::now() + wait + PEER_WAIT;
     let work = async {
         let mut r = st.peer_member(m, "browser_call", params).await;
         let mut silent = 0;
         loop {
             match r {
-                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => {
-                    return finished(st, m, &job, v).await.and_then(job_output);
-                }
+                Ok(v) if v.get("done") == Some(&Value::Bool(true)) => return Ok(v),
                 Ok(_) => silent = 0,
                 // Sin respuesta: puede que lo recibiera. Se sigue esperando (nunca se repite: un
                 // clic no se repite); si no lo recibió, dirá que no hay ese trabajo. Si sigue sin
@@ -1099,19 +1207,37 @@ async fn remote_call(
             r = st.peer_member(m, "browser_wait", json!({"job": job})).await;
         }
     };
-    let r = tokio::select! {
-        r = work => r,
-        _ = cancel.notified() => Err(fail(StatusCode::CONFLICT, CANCELLED)),
-        _ = tokio::time::sleep_until(give_up) => Err(fail(StatusCode::GATEWAY_TIMEOUT, TIMED_OUT)),
+    let done = tokio::select! {
+        r = work => r?,
+        _ = cancel.notified() => return Err(fail(StatusCode::CONFLICT, CANCELLED)),
+        _ = tokio::time::sleep_until(give_up) => {
+            return Err(fail(StatusCode::GATEWAY_TIMEOUT, TIMED_OUT));
+        }
     };
-    if r.as_ref()
-        .is_err_and(|f| f.1 == CANCELLED || f.1 == TIMED_OUT)
-    {
-        let _ = st
-            .peer_member(m, "browser_cancel", json!({"job": job}))
-            .await;
+    // Acabado en B: ya no hay nada que cancelar.
+    abandon.st = None;
+    finished(st, m, &job, done).await.and_then(job_output)
+}
+
+/// Un trabajo en otro equipo que se deja a medias: al soltarse, `browser_cancel`.
+struct Abandon {
+    st: Option<Arc<AppState>>,
+    m: Member,
+    job: String,
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        let Some(st) = self.st.take() else { return };
+        let (m, job) = (self.m.clone(), std::mem::take(&mut self.job));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = st
+                    .peer_member(&m, "browser_cancel", json!({"job": job}))
+                    .await;
+            });
+        }
     }
-    r
 }
 
 /// Lo que trae un trabajo acabado (`{done: true, result}` o `{done: true, size}`): el resultado,
@@ -1592,11 +1718,14 @@ pub async fn api_select(
             );
         }
     };
-    let list = list(&st).await;
-    let b = match find(&list, &req.browser) {
+    // Sin preguntar a todo el grupo: lo que se sabe de él, y luego solo a su equipo.
+    let list = known_all(&st);
+    let mut b = match find(&list, &req.browser) {
         Ok(b) => b.clone(),
         Err(f) => return f.into_response(),
     };
+    refresh(&st, &mut b).await;
+    b.selected = true;
     let saved = st
         .registry
         .lock()
@@ -1655,27 +1784,50 @@ pub async fn api_call(
     } else {
         req.input
     };
-    let list = list(&st).await;
-    let target = match pick(session.browser.as_deref(), &list) {
-        Ok(b) => b.clone(),
-        Err(f) => return f.into_response(),
-    };
+    // Cancelable desde ya (mientras se busca el navegador, también); y fuera de `calls` al acabar
+    // o si se corta la petición.
     let cancel = Arc::new(Notify::new());
-    let key = req.call.as_ref().map(|c| format!("{}:{c}", session.id));
-    if let Some(k) = &key {
+    let _registered = req.call.as_ref().map(|c| {
+        let key = format!("{}:{c}", session.id);
         st.browsers
             .calls
             .lock()
             .expect("llamadas")
-            .insert(k.clone(), cancel.clone());
-    }
+            .insert(key.clone(), cancel.clone());
+        Registered {
+            st: st.clone(),
+            key,
+        }
+    });
+    let target = tokio::select! {
+        t = target_of(&st, session.browser.as_deref()) => t,
+        _ = cancel.notified() => Err(fail(StatusCode::CONFLICT, CANCELLED)),
+    };
+    let target = match target {
+        Ok(b) => b,
+        Err(f) => return f.into_response(),
+    };
     let r = call_on(&st, &target, &session, &req.tool, input, &cancel).await;
-    if let Some(k) = &key {
-        st.browsers.calls.lock().expect("llamadas").remove(k);
-    }
     match r {
         Ok(v) => Json(v).into_response(),
         Err(f) => f.into_response(),
+    }
+}
+
+/// Una llamada apuntada en `calls` (para cancelarla): se quita al soltarse.
+struct Registered {
+    st: Arc<AppState>,
+    key: String,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.st
+            .browsers
+            .calls
+            .lock()
+            .expect("llamadas")
+            .remove(&self.key);
     }
 }
 
