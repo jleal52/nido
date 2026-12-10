@@ -288,13 +288,20 @@ impl Phones {
         };
         let mut list = read(&path);
         // De cuando iban en `phones.json`: se pasan a `browsers.json`.
-        let migrate = list.iter().any(|p| !p.scope.is_full());
-        for mut b in read(&browsers_path) {
-            b.scope = Scope::Browser;
-            if !list.iter().any(|p| p.id == b.id) {
-                list.push(b);
-            }
-        }
+        let mut migrate = list.iter().any(|p| !p.scope.is_full());
+        let browsers: Vec<Phone> = read(&browsers_path)
+            .into_iter()
+            .map(|mut b| {
+                b.scope = Scope::Browser;
+                b
+            })
+            .collect();
+        // La misma clave (o el mismo id) en los dos: vale la de `browsers.json` (la de menos
+        // acceso). Un nido de antes pudo emparejarla otra vez como teléfono.
+        let before = list.len();
+        list.retain(|p| !browsers.iter().any(|b| b.key == p.key || b.id == p.id));
+        migrate |= list.len() != before;
+        list.extend(browsers);
         let me = Self {
             path,
             browsers_path,
@@ -2014,6 +2021,20 @@ mod tests {
         assert_eq!(read("phones.json").len(), 1);
         assert_eq!(read("phones.json")[0]["name"], "tel");
         assert_eq!(read("browsers.json")[0]["id"], b.id.as_str());
+
+        // La misma clave como teléfono en `phones.json` (un nido de antes la volvió a emparejar):
+        // vale la de `browsers.json`, y sale de `phones.json`.
+        let mut phone = read("browsers.json")[0].clone();
+        phone["id"] = "otro-id".into();
+        phone["token"] = "otro-token".into();
+        phone.as_object_mut().unwrap().remove("scope");
+        let mut all = read("phones.json");
+        all.push(phone);
+        std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+        let fixed = Phones::load(path.clone());
+        assert_eq!(fixed.list().len(), 2);
+        assert!(fixed.by_token("otro-token").is_none());
+        assert_eq!(read("phones.json").len(), 1);
     }
 
     #[tokio::test]
@@ -2634,7 +2655,7 @@ mod tests {
             }],
             keys: vec![crate::group::BoardKey::generate(later).unwrap()],
             browsers: vec![],
-            browser_tools: None,
+            browser_tools: vec![],
         };
         let reply = sync_with(&host, &viejo, &sent).await.expect("contesta");
         assert!(reply.keys.is_empty());
