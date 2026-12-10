@@ -28,6 +28,7 @@ pub mod launch;
 pub mod mcp;
 pub mod mcp_api;
 pub mod mcp_browser;
+pub mod notices;
 pub mod oauth;
 pub mod outbox;
 pub mod plan;
