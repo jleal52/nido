@@ -3705,6 +3705,7 @@ mod tests {
             privileged: false,
             items_rev: 0,
             secret: None,
+            browser_secret: None,
             plan: None,
             pending: 0,
             provider: None,

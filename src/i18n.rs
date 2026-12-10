@@ -1651,6 +1651,64 @@ const TABLE: &[(&str, &str)] = &[
         "este equipo no está conectado al hub",
         "this machine is not connected to the hub",
     ),
+    // browser_secrets.rs: secretos para el navegador
+    (
+        "la extensión de este navegador no admite secretos (actualiza nido-chrome)",
+        "this browser's extension does not support secrets (update nido-chrome)",
+    ),
+    (
+        "el equipo del navegador tiene un nido sin secretos para el navegador (actualízalo)",
+        "the browser's machine runs a nido without browser secrets (update it)",
+    ),
+    (
+        "ese campo no es de contraseña, usuario ni código de un solo uso: no se escribe un secreto ahí",
+        "that field is not a password, username or one-time-code field: no secret is typed there",
+    ),
+    (
+        "el navegador no dijo bien qué campo es",
+        "the browser did not describe the field properly",
+    ),
+    (
+        "el usuario no aprobó «{}» para {}",
+        "the user did not approve «{0}» for {1}",
+    ),
+    ("la sesión dejó de esperar", "the session stopped waiting"),
+    (
+        "«{}» ya espera al usuario; vuelve a intentarlo cuando acabe",
+        "«{0}» is already waiting for the user; try again when that ends",
+    ),
+    (
+        "el secreto «{}» ya no existe",
+        "the secret «{0}» no longer exists",
+    ),
+    (
+        "nombre de secreto no válido: {} (a-z, 0-9, «_» o «-»; hasta 64)",
+        "invalid secret name: {0} (a-z, 0-9, «_» or «-»; up to 64)",
+    ),
+    ("nombre de secreto no válido", "invalid secret name"),
+    ("falta tabId", "tabId is missing"),
+    (
+        "hace falta ref o coordinate (uno de los dos)",
+        "either ref or coordinate is needed (one of them)",
+    ),
+    (
+        "ya hay una llamada con ese id",
+        "there is already a call with that id",
+    ),
+    ("id de llamada no válido", "invalid call id"),
+    (
+        "«{}» no se puede llamar desde una sesión",
+        "«{0}» cannot be called from a session",
+    ),
+    (
+        "falta el valor del secreto",
+        "the secret's value is missing",
+    ),
+    (
+        "el secreto ya existe: no se manda su valor",
+        "the secret already exists: its value is not sent",
+    ),
+    ("no hay nada que quitar", "there is nothing to remove"),
     (
         "el navegador {} ya no está emparejado: elige otro con select_browser",
         "the browser {0} is no longer paired: choose another one with select_browser",
@@ -2329,6 +2387,22 @@ mod tests {
         assert_eq!(
             english("«glm» es un modelo de utebo/ia: open abre sesiones de Claude"),
             "«glm» is a utebo/ia model: open opens Claude sessions"
+        );
+    }
+
+    #[test]
+    fn browser_secret_messages() {
+        assert_eq!(
+            english("el usuario no aprobó «gh» para https://login.example.com"),
+            "the user did not approve «gh» for https://login.example.com"
+        );
+        assert_eq!(
+            english("nombre de secreto no válido: \"A b\" (a-z, 0-9, «_» o «-»; hasta 64)"),
+            "invalid secret name: \"A b\" (a-z, 0-9, «_» or «-»; up to 64)"
+        );
+        assert_eq!(
+            english("«secret_target» no se puede llamar desde una sesión"),
+            "«secret_target» cannot be called from a session"
         );
     }
 

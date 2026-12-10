@@ -113,6 +113,10 @@ pub struct AppState {
     pub secrets: Arc<crate::secrets::Store>,
     /// Las preguntas de secretos en curso.
     pub asks: crate::secrets::Asks,
+    /// Los secretos para el navegador (`fill_secret`, aparte de los de `secret`) y sus
+    /// preguntas en curso (ver `browser_secrets.rs`).
+    pub browser_secrets: crate::browser_secrets::Store,
+    pub browser_asks: crate::browser_secrets::Asks,
     /// Lo que las sesiones mandan al usuario (`clipboard`, `send_file`).
     pub outbox: Arc<crate::outbox::Outbox>,
     /// El plan de fases y tareas de cada sesión (`plan_*` del MCP).
@@ -753,6 +757,10 @@ pub struct SessionView {
     /// El secreto que espera que le den (ver `secrets::Asks`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<crate::secrets::AskView>,
+    /// El secreto para el navegador que espera que el usuario apruebe (ver
+    /// `browser_secrets::Asks`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_secret: Option<crate::browser_secrets::AskView>,
     /// El resumen de su plan, si tiene (ver `plan::Summary`): si cambia su `rev`, la web y la app
     /// vuelven a pedirlo (`GET /api/v1/sessions/{id}/plan`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -850,6 +858,7 @@ impl AppState {
             paths.state.join("outbox"),
             secrets_dir.clone(),
         ));
+        let browser_secrets = crate::browser_secrets::Store::new(&secrets_dir);
         let secrets = Arc::new(crate::secrets::Store::new(secrets_dir));
         let utebo = Arc::new(crate::utebo::Utebo::new(
             &paths.state,
@@ -905,6 +914,8 @@ impl AppState {
             trusting: Default::default(),
             secrets,
             asks: Default::default(),
+            browser_secrets,
+            browser_asks: Default::default(),
             outbox,
             plans,
             progress: Default::default(),
@@ -1049,6 +1060,7 @@ impl AppState {
             // ruta.
             if !alive {
                 self.asks.cancel_session(&s.id);
+                self.browser_asks.cancel_session(&s.id);
             }
             views.push(SessionView {
                 id: s.id.clone(),
@@ -1064,6 +1076,7 @@ impl AppState {
                 alerts: unread_alerts(&s.alerts, s.seen),
                 items_rev: self.outbox.rev(&s.id),
                 secret: self.asks.view_for(&s.id),
+                browser_secret: self.browser_asks.view_for(&s.id),
                 plan: self.plans.summary(&s.id),
                 pending: self.inbox.count(&s.id) as u64,
                 provider: s.provider.clone(),
@@ -2629,6 +2642,35 @@ impl AppState {
         });
     }
 
+    /// Avisa al móvil de que la sesión `id` pide el secreto de navegador `secret` para `origin`.
+    pub(crate) async fn browser_secret_push(
+        self: &Arc<Self>,
+        id: &str,
+        secret: &str,
+        origin: &str,
+    ) {
+        self.scan().await;
+        if !self.can_push() {
+            return;
+        }
+        self.alert_throttle
+            .lock()
+            .expect("freno")
+            .stamp(id, std::time::Instant::now());
+        let (view, badge) = self.view_and_badge(id);
+        let Some(v) = view else {
+            return;
+        };
+        let host = <Self as e2e::Host>::host_name(self);
+        let title = format!("🔑 {} ({host})", v.name);
+        let body = format!("pide «{secret}» para {origin}");
+        let (st, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            st.push_all(&title, &body, &id, badge, Urgency::Normal)
+                .await;
+        });
+    }
+
     /// Si hay algún dispositivo (teléfono o navegador) que pueda contestar: emparejado aquí o
     /// en otro equipo del grupo (entra por el grupo).
     pub(crate) fn has_devices(&self) -> bool {
@@ -3817,6 +3859,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/sessions/{id}/secret",
             post(crate::deliver::api_secret_answer)
                 .layer(DefaultBodyLimit::max(crate::deliver::MAX_ANSWER)),
+        )
+        .route(
+            "/api/v1/sessions/{id}/browser-secret",
+            post(crate::browser_secrets::api_answer)
+                .layer(DefaultBodyLimit::max(crate::deliver::MAX_ANSWER)),
+        )
+        .route(
+            "/api/v1/browser-secrets",
+            get(crate::browser_secrets::api_list),
+        )
+        .route(
+            "/api/v1/browser-secrets/{name}",
+            axum::routing::delete(crate::browser_secrets::api_remove),
         )
         .route("/api/v1/secrets", get(crate::deliver::api_secrets))
         .route(
@@ -6075,6 +6130,7 @@ pub(crate) async fn delete_session(st: &AppState, id: &str) -> Result<Vec<String
     st.inbox.forget(id);
     st.launch_tokens.lock().expect("arranques").remove(id);
     st.asks.cancel_session(id);
+    st.browser_asks.cancel_session(id);
     // Los navegadores que usó pueden cerrar su grupo de pestañas.
     if res.is_ok() {
         crate::browser::session_gone(st, id);
@@ -9231,6 +9287,7 @@ mod tests {
             privileged: false,
             items_rev: 0,
             secret: None,
+            browser_secret: None,
             plan: None,
             pending: 0,
             provider: None,

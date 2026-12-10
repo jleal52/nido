@@ -79,6 +79,22 @@ enum BrowserCmd {
     Rm { id: String },
     /// Le cambia el nombre a un navegador.
     Rename { id: String, name: String },
+    /// Los secretos para el navegador (`fill_secret`): ver, borrar y olvidar aprobaciones. Nunca
+    /// enseña los valores.
+    Secrets {
+        #[command(subcommand)]
+        action: Option<BrowserSecretsCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserSecretsCmd {
+    /// Los secretos para el navegador de este equipo y dónde están aprobados.
+    Ls,
+    /// Borra un secreto y sus aprobaciones.
+    Rm { name: String },
+    /// Quita las aprobaciones de un origen (p. ej. https://login.example.com).
+    Forget { name: String, origin: String },
 }
 
 #[derive(Subcommand)]
@@ -1667,8 +1683,70 @@ fn browser_cmd(api: &Api, paths: &Paths, action: Option<BrowserCmd>) -> io::Resu
             api.call("PATCH", &format!("/api/v1/browsers/{id}"), Some(&body))?;
             println!("Navegador renombrado.");
         }
+        Some(BrowserCmd::Secrets { action }) => browser_secrets_cmd(api, action)?,
     }
     Ok(())
+}
+
+/// `nido browser secrets …`, por la API local. Nunca enseña valores.
+fn browser_secrets_cmd(api: &Api, action: Option<BrowserSecretsCmd>) -> io::Result<()> {
+    let checked = |name: &str| {
+        if nido::browser_secrets::valid_name(name) {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "nombre de secreto no válido: {name:?} (a-z, 0-9, «_» o «-»; hasta 64)"
+            )))
+        }
+    };
+    match action {
+        None | Some(BrowserSecretsCmd::Ls) => {
+            let v = api.call("GET", "/api/v1/browser-secrets", None)?;
+            let list = v["secrets"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("No hay secretos para el navegador.");
+            }
+            for s in list {
+                println!("{}", s["name"].as_str().unwrap_or(""));
+                for a in s["approvals"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}  {}",
+                        a["origin"].as_str().unwrap_or(""),
+                        a["kind"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Some(BrowserSecretsCmd::Rm { name }) => {
+            checked(&name)?;
+            api.call("DELETE", &format!("/api/v1/browser-secrets/{name}"), None)?;
+            println!("Borrado: {name}.");
+        }
+        Some(BrowserSecretsCmd::Forget { name, origin }) => {
+            checked(&name)?;
+            let origin = origin.trim_end_matches('/');
+            let path = format!(
+                "/api/v1/browser-secrets/{name}?origin={}",
+                query_escape(origin)
+            );
+            api.call("DELETE", &path, None)?;
+            println!("Olvidadas las aprobaciones de {name} en {origin}.");
+        }
+    }
+    Ok(())
+}
+
+/// Un valor para una consulta de URL: todo lo que no es `[A-Za-z0-9-._~]`, en `%XX`.
+fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// `nido mcp on|off`: crea o borra `<config>/mcp-off`. Vale para las sesiones que arranquen luego.

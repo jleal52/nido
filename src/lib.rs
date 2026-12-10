@@ -9,6 +9,7 @@ pub mod board_progress;
 pub mod board_tools;
 pub mod browse;
 pub mod browser;
+pub mod browser_secrets;
 pub mod claude;
 pub mod claude_store;
 pub mod client;
