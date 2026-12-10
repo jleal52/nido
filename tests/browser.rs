@@ -43,11 +43,16 @@ fn paths(root: &Path) -> Paths {
 
 /// Un nido de prueba que escucha en loopback, con los flujos del túnel a su propia API.
 async fn nido(root: &Path) -> (Arc<AppState>, SocketAddr) {
+    nido_with(root, Some(TOKEN)).await
+}
+
+/// Lo mismo, con otro token (o sin ninguno: `--no-auth`).
+async fn nido_with(root: &Path, token: Option<&str>) -> (Arc<AppState>, SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut p = paths(root);
     p.server = Some(addr);
-    let st = AppState::new(p, Launcher::Detached, Some(TOKEN.into()), true).unwrap();
+    let st = AppState::new(p, Launcher::Detached, token.map(str::to_owned), true).unwrap();
     st.tunnel_addr.set(addr).unwrap();
     {
         let st = st.clone();
@@ -306,11 +311,11 @@ impl Tunnel {
     }
 
     /// Una petición HTTP/1.0 por un flujo: el código de la respuesta.
-    async fn http(&self, method: &str, path: &str, token: &str) -> u16 {
+    async fn http(&self, method: &str, path: &str, token: Option<&str>) -> u16 {
         let mut s = self.flow().await;
+        let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
         let req = format!(
-            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
-             Content-Length: 0\r\n\r\n"
+            "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n{auth}Content-Length: 0\r\n\r\n"
         );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
@@ -579,17 +584,26 @@ async fn a_browser_pairs_connects_and_is_driven_on_its_machine() {
         "/api/v1/board/keys",
         "/api/v1/browsers",
     ] {
-        assert_eq!(tunnel.http("GET", path, &token).await, 403, "{path}");
+        assert_eq!(tunnel.http("GET", path, Some(&token)).await, 403, "{path}");
+        assert_eq!(tunnel.http("GET", path, None).await, 403, "{path}");
+        assert_eq!(tunnel.http("GET", path, Some(TOKEN)).await, 403, "{path}");
         let (code, _) = request(addr, &token, "GET", path, None, None).await;
         assert_eq!(code, 403, "{path}");
     }
     assert_eq!(
-        tunnel.http("POST", "/api/v1/browsers/pair", &token).await,
+        tunnel
+            .http("POST", "/api/v1/browsers/pair", Some(&token))
+            .await,
         403
     );
-    assert_eq!(tunnel.http("POST", "/api/v1/mcp/send", &token).await, 403);
     assert_eq!(
-        tunnel.http("DELETE", "/api/v1/phones/me", &token).await,
+        tunnel.http("POST", "/api/v1/mcp/send", Some(&token)).await,
+        403
+    );
+    assert_eq!(
+        tunnel
+            .http("DELETE", "/api/v1/phones/me", Some(&token))
+            .await,
         403
     );
     // Y su WebSocket no admite otro token (ni el de la consola).
@@ -1099,4 +1113,162 @@ async fn a_browser_on_another_machine_is_driven_through_jobs() {
     assert_eq!(errs[0]["code"], "unauthorized");
     let (_, phones) = request(b_addr, TOKEN, "GET", "/api/v1/phones", None, None).await;
     assert_eq!(phones, json!([]));
+}
+
+/// El alcance va en los flujos del túnel del navegador, no en su token: sin token principal
+/// (`--no-auth`), sin cabecera o con otro token, por ellos solo se llega a `/api/v1/browser`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_scope_does_not_depend_on_the_token() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(60));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido_with(tmp.path(), None).await;
+    let (_dev, token, _id, tunnel, ext) = paired_extension(&st, addr, false).await;
+    for (method, path) in [
+        ("GET", "/api/v1/sessions"),
+        ("GET", "/api/v1/phones"),
+        ("GET", "/api/v1/browsers"),
+        ("GET", "/api/v1/e2e"),
+        ("POST", "/api/v1/mcp/send"),
+        ("POST", "/api/v1/browsers/pair"),
+        ("POST", "/api/v1/browsers/call"),
+    ] {
+        for t in [None, Some(token.as_str()), Some(TOKEN)] {
+            assert_eq!(
+                tunnel.http(method, path, t).await,
+                403,
+                "{method} {path} {t:?}"
+            );
+        }
+    }
+    // Su WebSocket, solo con su token.
+    assert!(tunnel.browser_ws(TOKEN).await.is_err());
+    // Y la conexión de antes sigue viva.
+    ext.send
+        .send(Message::Text(r#"{"type":"ping"}"#.into()))
+        .unwrap();
+    ext.wait_for("pong", 1).await;
+    // Fuera del túnel, sin token, la API sigue abierta (es `--no-auth`): lo cierra el túnel.
+    let (code, _) = request(addr, "", "GET", "/api/v1/sessions", None, None).await;
+    assert_eq!(code, 200);
+}
+
+/// `nido mcp-browser` contra un nido de verdad: lo que verá Claude.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_server_drives_the_browser_through_the_api() {
+    use nido::mcp_browser::{Guard, LocalApi, State, handle};
+    let _limit = nido::watchdog::limit(Duration::from_secs(60));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let (_dev, _token, id, _tunnel, ext) = paired_extension(&st, addr, true).await;
+    wait_until(|| st.browsers.tools().is_some()).await;
+    let sid = session(&st, "proyecto").await;
+    let mcp = Arc::new(State {
+        session: Some(sid.clone()),
+        api: Arc::new(LocalApi {
+            client: Api {
+                addr,
+                token: Some(TOKEN.into()),
+            },
+            session: sid.clone(),
+        }),
+        save_dir: tmp.path().join("capturas"),
+        guard: Guard::default(),
+        published: Arc::default(),
+    });
+    let ask = |msg: Value| {
+        let mcp = mcp.clone();
+        async move {
+            tokio::task::spawn_blocking(move || handle(&mcp, &msg))
+                .await
+                .unwrap()
+        }
+    };
+    let out = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    let names: Vec<&str> = out[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"navigate") && names.contains(&"computer"),
+        "{names:?}"
+    );
+    assert!(names.contains(&"select_browser") && !names.contains(&"focus_window"));
+
+    let call = |id: u64, name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}})
+    };
+    let out = ask(call(
+        2,
+        "navigate",
+        json!({"url": "https://example.invalid"}),
+    ))
+    .await;
+    let r = &out[0]["result"];
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["content"][0]["text"], "fui a \"https://example.invalid\"");
+    assert!(
+        ext.seen("tool_call")[0]["session"]
+            .as_str()
+            .unwrap()
+            .ends_with(&sid)
+    );
+
+    // Un error de nido llega como `isError`, en inglés.
+    let out = ask(call(3, "huge", json!({}))).await;
+    let r = &out[0]["result"];
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("over 8 MB"),
+        "{r}"
+    );
+
+    // Las de nido.
+    let out = ask(call(4, "list_connected_browsers", json!({}))).await;
+    let text = out[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(text.contains(&id) && text.contains("Chrome casa"), "{text}");
+    let out = ask(call(5, "switch_browser", json!({"browser": id}))).await;
+    assert_eq!(out[0]["result"]["isError"], false, "{}", out[0]);
+    assert_eq!(
+        st.registry
+            .lock()
+            .await
+            .get(&sid)
+            .unwrap()
+            .browser
+            .as_deref(),
+        Some(id.as_str())
+    );
+    assert!(
+        ext.seen("tool_call")
+            .iter()
+            .any(|c| c["tool"] == "focus_window")
+    );
+    let out = ask(call(6, "select_browser", json!({"browser": "no-existe"}))).await;
+    assert_eq!(out[0]["result"]["isError"], true, "{}", out[0]);
+
+    // Una captura con `save_to_disk`: guardada en el equipo de la sesión.
+    let out = ask(call(
+        7,
+        "computer",
+        json!({"action": "screenshot", "save_to_disk": true, "size": 100}),
+    ))
+    .await;
+    let r = &out[0]["result"];
+    let text = r["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|c| c["text"].as_str())
+        .unwrap();
+    let path = text.strip_prefix("Saved to ").unwrap();
+    assert_eq!(std::fs::read(path).unwrap().len(), 100, "{r}");
 }

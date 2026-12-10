@@ -338,6 +338,9 @@ impl e2e::Host for AppState {
     fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.tunnel_addr.get().copied()
     }
+    fn scoped_flow(&self, addr: std::net::SocketAddr, open: bool) {
+        self.browsers.mark_flow(addr, open);
+    }
     fn hub_info(&self) -> Option<(String, String)> {
         self.hub.pair_info()
     }

@@ -801,6 +801,10 @@ pub trait Host: Send + Sync + 'static {
     fn device_replaced(&self, _old_id: &str) {}
     /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
     fn browser_paired(&self, _phone: &Phone) {}
+    /// Un flujo del túnel de un navegador (`Scope::Browser`) se abre (`open`) o se cierra:
+    /// `addr` es su lado en la conexión con nido. Por ellos solo se llega a `/api/v1/browser`,
+    /// lleven el token que lleven (o ninguno).
+    fn scoped_flow(&self, _addr: SocketAddr, _open: bool) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -1387,6 +1391,14 @@ async fn tunnel<H: Host>(
     let mut flows: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut plain = vec![0u8; MAX_MSG];
     let mut cipher = vec![0u8; MAX_MSG];
+    // Los flujos de un navegador van marcados: el alcance no depende de lo que mande él.
+    let scoped = host
+        .phones()
+        .lock()
+        .expect("teléfonos")
+        .list()
+        .iter()
+        .any(|p| p.id == phone_id && p.scope == Scope::Browser);
     loop {
         tokio::select! {
             msg = tokio::time::timeout(IDLE, rx.recv()) => {
@@ -1405,7 +1417,8 @@ async fn tunnel<H: Host>(
                         };
                         let (w_tx, w_rx) = mpsc::channel::<Vec<u8>>(32);
                         flows.insert(flow, w_tx);
-                        tokio::spawn(run_flow(addr, flow, w_rx, out_tx.clone()));
+                        let scoped = scoped.then(|| host.clone());
+                        tokio::spawn(run_flow(addr, flow, w_rx, out_tx.clone(), scoped));
                     }
                     FRAME_DATA => {
                         if let Some(w) = flows.get(&flow)
@@ -1434,15 +1447,28 @@ async fn tunnel<H: Host>(
 }
 
 /// Un flujo: conecta con nido y pasa los datos en los dos sentidos.
-async fn run_flow(
+async fn run_flow<H: Host>(
     addr: SocketAddr,
     flow: u32,
     mut from_phone: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Vec<u8>>,
+    scoped: Option<std::sync::Arc<H>>,
 ) {
     let Ok(stream) = tokio::net::TcpStream::connect(addr).await else {
         let _ = out.send(frame(FRAME_CLOSE, flow, &[])).await;
         return;
+    };
+    // Marcado antes de pasarle nada: nido no ve la petición hasta que llegan sus bytes.
+    let mark = match (&scoped, stream.local_addr()) {
+        (None, _) => None,
+        (Some(h), Ok(a)) => {
+            h.scoped_flow(a, true);
+            Some((h.clone(), a))
+        }
+        (Some(_), Err(_)) => {
+            let _ = out.send(frame(FRAME_CLOSE, flow, &[])).await;
+            return;
+        }
     };
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = stream.into_split();
@@ -1469,6 +1495,9 @@ async fn run_flow(
     // El teléfono cerró su lado: se cierra el nuestro y se espera a que nido termine.
     let _ = wr.shutdown().await;
     let _ = reader.await;
+    if let Some((h, a)) = mark {
+        h.scoped_flow(a, false);
+    }
 }
 
 #[cfg(test)]
