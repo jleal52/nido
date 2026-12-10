@@ -456,10 +456,11 @@ impl Entry {
 }
 
 /// Lo que se enseña de un secreto: sin el valor.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shown {
     pub name: String,
     pub at: u64,
+    #[serde(default)]
     pub approvals: Vec<Approval>,
 }
 
@@ -574,6 +575,12 @@ impl Store {
         Ok(true)
     }
 
+    /// Sin el valor: ni se lee como texto (`Shown` no tiene el campo y serde se lo salta).
+    fn shown(&self, name: &str) -> Option<Shown> {
+        let bytes = Zeroizing::new(std::fs::read(self.path(name).ok()?).ok()?);
+        serde_json::from_slice(&bytes).ok()
+    }
+
     pub fn list(&self) -> Vec<Shown> {
         let _one = self.one();
         crate::secrets::sweep_tmp(&self.dir, crate::registry::now_ms());
@@ -583,13 +590,7 @@ impl Store {
             .flatten()
             .filter_map(|f| {
                 let file = f.file_name().to_string_lossy().into_owned();
-                let name = file.strip_suffix(".json")?;
-                let e = self.read(name).ok()??;
-                Some(Shown {
-                    name: e.name.clone(),
-                    at: e.at,
-                    approvals: e.approvals.clone(),
-                })
+                self.shown(file.strip_suffix(".json")?)
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
