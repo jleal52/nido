@@ -86,7 +86,8 @@ La extensión contesta con un `tool_result` normal cuyo **único texto es un JSO
   - `"otp"`: `autocomplete=one-time-code`.
   - `null`: cualquier otro.
 - Errores, con `is_error:true` y un texto: la pestaña no es de la sesión, la pestaña está
-  «manchada», el campo no se puede editar… nido se los pasa a la sesión tal cual.
+  «manchada», el campo no se puede editar… nido se los pasa a la sesión tal cual (en este paso
+  todavía no hay valor que se pueda colar).
 - nido rechaza **sin preguntar al usuario**:
   - `kind` null.
   - `origin` que no sea `https://…` o `http://…` (p. ej. `null`, `file:`, `chrome-extension:`).
@@ -107,16 +108,32 @@ La extensión contesta con un `tool_result` normal cuyo **único texto es un JSO
 
   ```
   {"name": "github", "value": "…", "at": 1765400000000,
-   "approvals": [{"browser": "k3j9x2qa", "origin": "https://login.example.com",
+   "approvals": [{"browser": "k3j9x2qa", "machine": "<clave del equipo, base64>",
+                  "identity": "<b64url de sha256 de la clave estática>",
+                  "origin": "https://login.example.com",
+                  "top_origin": "https://www.example.com",
                   "kind": "password", "at": 1765400000000}]}
   ```
 
-- Una aprobación es **(navegador, origen, tipo)**: el id de nido del navegador, el origen del
-  documento del campo y el tipo de campo.
-  - Un navegador nuevo, o el mismo reemparejado (con otro id), siempre pregunta.
-  - Si no fuera por navegador, una sesión (que tiene el token principal y puede hacer
-    `nido browser pair`) podría emparejar una extensión falsa con su propia clave, decir un
-    origen ya aprobado y recibir el valor sellado para ella, sin que nadie preguntara.
+- Una aprobación es **(navegador, equipo, identidad, origen, top_origin, tipo)**:
+  - `browser`: el id de nido del navegador.
+  - `machine`: el equipo en el que está emparejado (su clave pública, como `Member::key`).
+  - `identity`: b64url (sin relleno) del sha256 de la **clave estática Noise** con la que se
+    emparejó la extensión (la de `Phone.key`). No cambia al reconectar. No es la `secret_key`
+    del `hello`, que cambia cada vez que arranca el service worker.
+  - `origin`: el del documento del campo; `top_origin`: el de la pestaña.
+  - `kind`: el tipo de campo.
+- Si cualquiera de los seis no cuadra, se pregunta otra vez, como si fuera nuevo (solo la
+  aprobación si el secreto ya existe). En particular:
+  - un navegador nuevo, o el mismo reemparejado (con otro id), siempre pregunta;
+  - el mismo id en otro equipo, o con otra clave, también;
+  - el mismo campo dentro de otra página (otro `top_origin`), también.
+- Si no fuera por navegador, una sesión (que tiene el token principal y puede hacer
+  `nido browser pair`) podría emparejar una extensión falsa con su propia clave, decir un
+  origen ya aprobado y recibir el valor sellado para ella, sin que nadie preguntara.
+- En el grupo, el id de un navegador no puede cambiar de equipo: al juntar estados
+  (`merge`), una entrada de `browsers` con un id que ya existe y otro `machine` se ignora y se
+  apunta en el registro.
 - No caduca: sale con `nido browser secrets rm` o `forget`. Las de un navegador quitado
   (`nido browser rm`) quedan sin efecto: su id no vuelve.
 
@@ -126,7 +143,7 @@ Con el `secret_target` ya comprobado:
 
 | Situación | Qué pasa |
 |---|---|
-| El secreto existe y (navegador, origin, kind) está aprobado | Sin preguntar: se sella y se escribe. |
+| El secreto existe y (navegador, equipo, identidad, origin, top_origin, kind) está aprobado | Sin preguntar: se sella y se escribe. |
 | El secreto existe y eso no está aprobado | Se pide **solo la aprobación**. |
 | El secreto no existe | Se pide **el valor y la aprobación**. |
 | El usuario rechaza | Error: `the user did not approve «github» for https://login.example.com`. |
@@ -155,11 +172,17 @@ nuevo, aparte de `secret`:
   "field": {"kind": "password", "label": "Contraseña"},
   "browser": {"id": "k3j9x2qa", "name": "Chrome del portátil", "machine": "mac",
               "paired_at": 1765300000000},   // cuándo se emparejó (ms)
+  "first": true,                      // ese navegador aún no ha recibido ningún secreto aprobado
   "session": {"id": "aaaa1111", "name": "deploy", "machine": "wsl"},
   "since": 1765400000000,
   "until": 1765400900000             // since + 15 min
 }
 ```
+
+- `first`: `true` si ningún secreto tiene una aprobación para ese id de navegador (nunca ha
+  recibido un secreto aprobado, o se le quitaron todas con `rm`/`forget`).
+- Que el origen sea `http://` no va en ningún campo: la web y la app lo ven en `origin` (y en
+  `top_url`).
 
 Y un aviso al móvil, como el de `secret`:
 
@@ -182,6 +205,11 @@ Y un aviso al móvil, como el de `secret`:
 > *(destacado, si `paired_at` es de hace menos de 24 h)* **Este navegador se emparejó hace
 > 5 minutos. Si no lo emparejaste tú, rechaza.**
 >
+> *(destacado, si `first`)* **Es la primera vez que este navegador recibe un secreto.**
+>
+> *(destacado, si `origin` o `top_url` empieza por `http://`)* **Esta página no usa https: el
+> secreto viajará sin cifrar por la red.**
+>
 > *(solo si `new`)* Este secreto aún no existe: escribe su valor. [campo de contraseña]
 >
 > Si apruebas, nido lo escribirá en los campos de **contraseña** de **https://login.example.com**
@@ -203,11 +231,18 @@ POST /api/v1/sessions/{id}/browser-secret
 
 - Solo con el token de un teléfono o una web emparejados (alcance completo): ni con el token
   principal (que tienen las sesiones) ni con el de un navegador. Si no, 403.
-- Respuestas:
+- Y solo si ese dispositivo se emparejó (en este equipo) **antes de que se creara la pregunta
+  y hace al menos 1 hora**. Si no, 403 con el texto fijo `this device is too new to approve`
+  (`este dispositivo es demasiado nuevo para aprobar`). Lo que cuenta es su `added` en este
+  equipo: un teléfono que entra aquí por el grupo por primera vez también espera esa hora.
+- Respuestas (el cuerpo de error es `{"error": "<texto>"}`, como en el resto de la API):
   - 200 `{"ok": true}`.
   - 400: petición no válida; falta el valor (si `new`); sobra el valor (si no `new`); valor vacío
     o de más de 16 KB.
-  - 403: no es un dispositivo.
+  - 403: no es un dispositivo (`only a paired phone or browser can answer a secret`), o es demasiado
+    nuevo (`this device is too new to approve`).
+  - 409: se mandó un valor y el secreto ya existe (`the secret already exists`): no se pisa el
+    valor que había ni se descarta en silencio. La pregunta se cierra con ese error.
   - 404: la pregunta ya no espera respuesta (otro dispositivo contestó, se canceló o caducó). La
     web y la app cierran el diálogo.
 - Los errores son textos fijos: nunca citan el valor.
@@ -222,15 +257,20 @@ valores:
 - `forget <nombre> <origen>`: quita las aprobaciones de ese origen, en todos los navegadores y
   de todos los tipos.
 
-### Aviso al emparejar un navegador
+### Avisos de dispositivos y equipos nuevos
 
-Cada vez que se empareja un navegador (`nido browser pair` termina bien), nido manda un aviso
-al teléfono del usuario (normal, no urgente):
+nido manda un aviso a los teléfonos del usuario (normal, no urgente) cada vez que:
 
-- Título: `Navegador emparejado`.
-- Texto: `<nombre> en <equipo>`.
+| Cuándo | Título | Texto |
+|---|---|---|
+| Se empareja un navegador (`nido browser pair` termina bien) | `Navegador emparejado` | `<nombre> en <equipo>` |
+| Se empareja un teléfono o una web (se consume un `POST /api/v1/pair`, `MODE_PAIR` y `MODE_PAIR_WEB`) | `Dispositivo emparejado` | `<nombre> en <equipo>` |
+| Entra un equipo nuevo en el grupo (lo manda el equipo que acepta la invitación) | `Equipo nuevo en el grupo` | `<nombre>` |
 
-Así, una extensión falsa que empareje una sesión no pasa desapercibida.
+Los avisos van en español, como los demás de nido.
+
+Así, una extensión, un teléfono o un equipo falsos que empareje una sesión no pasan
+desapercibidos.
 
 ## 4. El sellado
 
@@ -285,10 +325,27 @@ El texto en claro es este JSON:
 
 - La extensión contesta un `tool_result` normal. Su texto, si no es error, no llega a la sesión:
   nido contesta su propio texto.
-- Si es error, el texto se pasa a la sesión, salvo que contuviera el valor (nido lo cambia por
-  `the browser reported an error`).
-- Si el error empieza por `secret_key_stale`, la clave cambió: nido pide la de ahora, vuelve a
-  sellar (sobre nuevo, `id` nuevo) y reintenta **una vez**.
+- Si es error, el texto de la extensión **no** llega a la sesión. Debe empezar por uno de estos
+  códigos (seguido o no de `:` y un detalle, que nido no pasa):
+
+  | Código | Qué pasó |
+  |---|---|
+  | `secret_key_stale` | La clave no es la de ahora (`kid` distinto). |
+  | `tab_tainted` | En la pestaña se usó `javascript_tool` desde la última carga. |
+  | `target_changed` | El campo ya no es de un origen de `origins` o de un tipo de `fields`. |
+  | `field_not_found` | No hay campo en ese `ref` o esa coordenada. |
+  | `field_not_editable` | El campo no se puede editar. |
+  | `tab_not_found` | La pestaña no existe o no es de la sesión. |
+  | `bad_envelope` | El sobre no se abre (AAD, etiqueta, JSON). |
+  | `replayed_id` | Ese `id` de `tool_call` ya se usó. |
+
+  nido contesta a la sesión `the browser did not write the secret (<código>)`. Cualquier otro
+  texto: `the browser reported an error`.
+- Con `secret_key_stale`, la clave cambió: nido pide la de ahora, vuelve a sellar (sobre nuevo,
+  `id` nuevo) y reintenta **una vez**.
+- `top_origin` no va en el sobre (el vector no cambia): lo comprueba nido al aprobar, con lo que
+  dijo `secret_target`. Si la pestaña cambia de documento entre los dos pasos, el campo ya no
+  está (`field_not_found`) o es de otro origen (`target_changed`).
 
 ### El `id` del `tool_call`
 
@@ -350,11 +407,13 @@ La sesión está en A y el navegador en B:
 3. A pide a B la clave de la conexión del navegador con un método `MODE_PEER` nuevo:
 
    ```
-   browser_secret_key {browser_id} → {alg, pub, kid, paired_at}
+   browser_secret_key {browser_id} → {alg, pub, kid, paired_at, identity}
    ```
 
-   `paired_at` (ms) es cuándo se emparejó ese navegador en B: va a `browser.paired_at` de la
-   vista.
+   - `paired_at` (ms): cuándo se emparejó ese navegador en B; va a `browser.paired_at` de la
+     vista.
+   - `identity`: la huella de su clave estática (ver «Almacén»); va a la aprobación junto con la
+     clave de B como `machine`. Si no viene, A no sella (`NO_SUPPORT`).
 
    Contesta 409 si el navegador no está conectado o no tiene clave.
 4. A sella con esa clave y el `id` que elige, y manda `fill_secret` por `browser_call` con
@@ -376,6 +435,48 @@ nada.
   claro y la clave derivada. El cuerpo HTTP de la respuesta del dispositivo no se puede borrar.
 - Los tipos que lo llevan no implementan `Debug`.
 - Los errores de serde de lo que lleva el valor no se enseñan (podrían citarlo).
+- En Linux, `nido serve` se marca no volcable (`prctl(PR_SET_DUMPABLE, 0)`): sin volcados de
+  memoria y sin `ptrace` ni `/proc/<pid>/mem` desde otros procesos del mismo usuario que no sean
+  root. Lo que lanza (los `exec`) vuelve a ser volcable. En macOS no se hace nada.
+
+## 7. Modelo de amenazas
+
+**Lo que protege.** Claude no ve el valor por sus herramientas ni por la conversación, al mismo
+nivel que los secretos de `secret`: ni en la respuesta de `fill_secret`, ni en errores, ni en
+lo que devuelven las herramientas del navegador después de escribirlo. Protege del descuido
+(una sesión que lee una página, copia un error o hace una captura), no de una sesión que ataca.
+
+**Lo que no protege.** Una sesión que ejecuta programas a propósito puede saltárselo hasta que
+haya aislamiento a nivel de sistema (otro usuario o un sandbox: es otro proyecto). Caminos
+conocidos:
+
+- **Leer el disco**: el almacén, `phones.json` o `browsers.json` con un python cualquiera
+  (mismo usuario). Las reglas de permisos de Claude lo frenan; el sistema, no.
+- **Dispositivos falsos**: emparejar un teléfono o una web de mentira (la sesión tiene el token
+  principal) y aprobarse a sí misma. Lo frenan, sin cerrarlo: el aviso `Dispositivo emparejado`
+  y que un dispositivo de menos de 1 hora, o emparejado después de la pregunta, no puede
+  aprobar.
+- **Navegador falso**: emparejar una extensión de mentira. Lo frenan: la aprobación es por
+  navegador e identidad (una nueva siempre pregunta), el aviso `Navegador emparejado`, el
+  destacado de «emparejado hace menos de 24 h» y el de «primera vez».
+- **Equipo falso**: un «equipo B» con su propio nido que entra en el grupo y dice tener el
+  navegador. Lo frenan: el aviso `Equipo nuevo en el grupo` y que un id de navegador no puede
+  cambiar de equipo.
+
+**Lo que tiene que cumplir la extensión** (ya lo cumple, salvo lo último, que se añade):
+
+- No escribe en una pestaña en la que se usó `javascript_tool` desde la última carga
+  (`tab_tainted`).
+- Después de escribir, y hasta que la pestaña cambie de documento:
+  - `javascript_tool` está bloqueado en esa pestaña;
+  - el campo queda marcado (`data-nido-secret`);
+  - `read_page`, `find`, `get_page_text` y `form_input` no dan su valor;
+  - no se puede escribir en él;
+  - `-webkit-text-security` lo saca de las capturas;
+  - el valor se enmascara en todo lo que devuelven las herramientas.
+- Todo eso aguanta un reinicio del service worker.
+- **Rechaza un `id` de `tool_call` de `fill_secret` repetido** (`replayed_id`): un sobre
+  capturado no se puede volver a usar.
 
 ## Pruebas
 
@@ -384,8 +485,11 @@ nada.
   - nombres válidos;
   - comprobación de `secret_key`;
   - comprobación de `secret_target` (kind null, origen, url);
-  - almacén (aprobar, olvidar un origen, borrar; nunca devuelve el valor por la API);
-  - la respuesta del dispositivo (token, value sí/no).
+  - almacén (aprobar, olvidar un origen, borrar; nunca devuelve el valor por la API; cada uno
+    de los seis campos de la aprobación cuenta);
+  - la respuesta del dispositivo (token, value sí/no, dispositivo demasiado nuevo, 409);
+  - `merge` no deja cambiar de equipo a un navegador;
+  - códigos de error de la extensión.
 - **Integración**, con la extensión de mentira de `tests/browser.rs`, que abre el sobre con su
   clave privada:
   - escritura bien hecha (pide valor y aprobación; la segunda vez, sin preguntar);
@@ -393,4 +497,6 @@ nada.
   - `kind` null sin preguntar;
   - clave cambiada (`secret_key_stale`) con un reintento;
   - llamada entre equipos;
-  - la sesión no puede llamar a `secret_target` ni mandar `sealed`.
+  - la sesión no puede llamar a `secret_target` ni mandar `sealed`;
+  - otra identidad u otro `top_origin` vuelven a preguntar; `first`;
+  - avisos al emparejar un dispositivo y al entrar un equipo.
