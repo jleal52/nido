@@ -1698,6 +1698,10 @@ const TABLE: &[(&str, &str)] = &[
     ),
     ("el trabajo no ha acabado", "the job has not finished"),
     ("más allá del final", "past the end"),
+    (
+        "demasiados trabajos de navegador en curso desde ese equipo",
+        "too many browser jobs in progress from that machine",
+    ),
 ];
 
 #[cfg(test)]

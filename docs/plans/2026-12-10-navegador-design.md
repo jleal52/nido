@@ -213,6 +213,9 @@ pone el equipo que llama (A), y B lo guarda junto con quién lo pidió:
 Los trozos van en base64 y no como texto: el texto JSON escapado no tiene tope y un corte podría
 partir un carácter UTF-8.
 
+B guarda para cada equipo como mucho 16 trabajos, 4 subidas a medias y 32 MB (96 MB entre
+todos); si no cabe, contesta 429. Lo olvidado se limpia cada 30 s.
+
 `session` lo pone B con el id de A en el grupo (`<id de A>/<id de la sesión>`), no lo que diga A.
 
 En el mismo equipo no hay trabajos: `nido mcp-browser` llama a la API local y esta a la

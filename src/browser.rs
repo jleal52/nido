@@ -1024,6 +1024,7 @@ pub fn reconcile(st: &AppState) {
 /// Lo de fondo: poner al día los navegadores con el grupo cuando cambia, y traer la lista de
 /// herramientas de otro equipo si la suya es más nueva.
 pub fn spawn(st: Arc<AppState>) {
+    let weak = Arc::downgrade(&st);
     tokio::spawn(async move {
         let mut rev = st.group.subscribe();
         loop {
@@ -1032,6 +1033,15 @@ pub fn spawn(st: Arc<AppState>) {
             if rev.changed().await.is_err() {
                 return;
             }
+        }
+    });
+    // Los trabajos de otros equipos que nadie vuelve a pedir, fuera aunque no llegue nada más.
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            every.tick().await;
+            let Some(st) = weak.upgrade() else { return };
+            sweep(&st.browsers);
         }
     });
 }
@@ -1366,6 +1376,55 @@ fn valid_job(params: &Value) -> Result<(), (u16, String)> {
     Ok(())
 }
 
+/// Topes de lo que guarda este equipo para otro (por su clave): trabajos, subidas a medias y
+/// bytes (subidas y resultados); y de todo junto.
+pub const MAX_JOBS_PER_MACHINE: usize = 16;
+pub const MAX_PUTS_PER_MACHINE: usize = 4;
+pub const MAX_BYTES_PER_MACHINE: usize = 32 * 1024 * 1024;
+pub const MAX_BYTES_TOTAL: usize = 96 * 1024 * 1024;
+
+const TOO_MUCH: &str = "demasiados trabajos de navegador en curso desde ese equipo";
+
+/// Lo que ocupa (trabajos, subidas y bytes) lo de `prefix` (`<clave>:`), o todo con `""`.
+fn held(b: &Browsers, prefix: &str) -> (usize, usize, usize) {
+    let mut bytes = 0;
+    let jobs = {
+        let jobs = b.jobs.lock().expect("trabajos");
+        jobs.iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(_, j)| bytes += j.result.borrow().as_ref().map_or(0, |r| r.len()))
+            .count()
+    };
+    let puts = {
+        let puts = b.puts.lock().expect("subidas");
+        puts.iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(_, p)| bytes += p.data.len())
+            .count()
+    };
+    (jobs, puts, bytes)
+}
+
+/// ¿Cabe algo más de `member`: otro trabajo (`job`), otra subida (`put`) o `more` bytes?
+fn room(
+    b: &Browsers,
+    member: &Member,
+    job: bool,
+    put: bool,
+    more: usize,
+) -> Result<(), (u16, String)> {
+    let (jobs, puts, bytes) = held(b, &format!("{}:", member.key));
+    let (_, _, total) = held(b, "");
+    if (job && jobs >= MAX_JOBS_PER_MACHINE)
+        || (put && puts >= MAX_PUTS_PER_MACHINE)
+        || bytes + more > MAX_BYTES_PER_MACHINE
+        || total + more > MAX_BYTES_TOTAL
+    {
+        return Err((429, TOO_MUCH.into()));
+    }
+    Ok(())
+}
+
 /// Fuera lo acabado y leído hace más de `job_keep`, y lo subido a medias y olvidado.
 fn sweep(b: &Browsers) {
     let keep = b.timings().job_keep;
@@ -1390,6 +1449,8 @@ fn peer_put(st: &AppState, member: &Member, params: &Value) -> e2e::PeerResult {
         .and_then(Value::as_str)
         .and_then(|d| B64.decode(d).ok())
         .ok_or((400, "trozo no válido".to_owned()))?;
+    let new = !st.browsers.puts.lock().expect("subidas").contains_key(&key);
+    room(&st.browsers, member, false, new, data.len())?;
     let mut puts = st.browsers.puts.lock().expect("subidas");
     let p = puts.entry(key).or_insert_with(|| Put {
         data: Vec::new(),
@@ -1443,6 +1504,7 @@ fn peer_tools(st: &AppState, member: &Member, params: &Value) -> e2e::PeerResult
     };
     // La lista tal cual (sin el `{"ok": …}` de los resultados de las llamadas).
     let bare = serde_json::to_vec(&file).map_err(|e| (500, e.to_string()))?;
+    room(&st.browsers, member, true, false, bare.len())?;
     let out = store_done(st, job_key(member, params), bare);
     Ok(job_reply(Some(&out)))
 }
@@ -1482,6 +1544,7 @@ async fn peer_start(st: &AppState, member: &Member, params: &Value) -> e2e::Peer
     if !local_browsers(st).iter().any(|b| b.0 == browser) {
         return Err((404, "ese navegador no está en este equipo".into()));
     }
+    room(&st.browsers, member, true, false, 0)?;
     let input = if params.get("put") == Some(&Value::Bool(true)) {
         let p = st.browsers.puts.lock().expect("subidas").remove(&key);
         let p = p.ok_or((400, "falta la entrada subida".to_owned()))?;
@@ -1957,6 +2020,53 @@ mod tests {
             job_reply(Some(&big)),
             json!({"done": true, "size": big.len()})
         );
+    }
+
+    /// Lo que se guarda para otro equipo tiene tope: trabajos, subidas y bytes por equipo.
+    #[test]
+    fn jobs_of_other_machines_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Browsers::load(dir.path().join("browser_tools.json"));
+        let member = |key: &str| Member {
+            id: key.into(),
+            key: key.into(),
+            name: key.into(),
+            at: 0,
+            removed: false,
+        };
+        let (a, other) = (member("A"), member("B"));
+        let job = |b: &Browsers, key: String, size: usize| {
+            let (tx, rx) = watch::channel(Some(Arc::new(vec![0u8; size])));
+            drop(tx);
+            b.jobs.lock().unwrap().insert(
+                key,
+                Job {
+                    result: rx,
+                    cancel: Arc::default(),
+                    last: Instant::now(),
+                },
+            );
+        };
+        for i in 0..MAX_JOBS_PER_MACHINE {
+            assert!(room(&b, &a, true, false, 0).is_ok());
+            job(&b, format!("A:{i}"), 10);
+        }
+        assert_eq!(room(&b, &a, true, false, 0).unwrap_err().0, 429);
+        assert!(room(&b, &other, true, false, 0).is_ok());
+        for i in 0..MAX_PUTS_PER_MACHINE {
+            b.puts.lock().unwrap().insert(
+                format!("B:p{i}"),
+                Put {
+                    data: vec![0; 10],
+                    last: Instant::now(),
+                },
+            );
+        }
+        assert!(room(&b, &other, false, true, 0).is_err());
+        assert!(room(&b, &other, false, false, 1).is_ok());
+        assert!(room(&b, &other, false, false, MAX_BYTES_PER_MACHINE).is_err());
+        job(&b, "C:big".into(), MAX_BYTES_TOTAL - 100);
+        assert!(room(&b, &member("D"), true, false, 1000).is_err());
     }
 
     /// Lo que se acepta como lista de herramientas.
