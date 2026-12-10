@@ -609,7 +609,9 @@ async fn answer(call: Value, send: mpsc::UnboundedSender<Message>, keyed: Option
                     |n| n.checked_sub(1),
                 )
                 .is_ok();
-            if stale {
+            // Sellado para otra clave: como la extensión de verdad, `secret_key_stale`.
+            let own_kid = k.hello_key()["kid"].clone();
+            if stale || input["sealed"]["kid"] != own_kid {
                 let _ = send.send(reply(
                     text("secret_key_stale: the key changed".into()),
                     true,
@@ -1745,6 +1747,13 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
     assert_eq!(view["title"], "Entrar");
     assert_eq!(view["field"], json!({"kind": "password", "label": "Clave"}));
     assert_eq!(view["browser"]["id"], id.as_str());
+    // Recién emparejado: lo dice la vista (el diálogo lo destaca) y salió el aviso.
+    let paired = view["browser"]["paired_at"].as_u64().unwrap();
+    let now = nido::registry::now_ms();
+    assert!(paired <= now && now - paired < 60_000, "{view}");
+    let pushed = st.paired_pushes.lock().unwrap().clone();
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert!(pushed[0].starts_with("Chrome casa en "), "{pushed:?}");
     assert_eq!(view["session"]["name"], "deploy");
     assert_eq!(view["session"]["id"], sid.as_str());
     // También en la lista de sesiones.
@@ -1790,6 +1799,7 @@ async fn a_secret_is_typed_without_the_session_seeing_it() {
     assert!(!list.to_string().contains(VALUE), "{list}");
     assert_eq!(list["secrets"][0]["name"], "example-login");
     assert_eq!(list["secrets"][0]["approvals"][0]["origin"], ORIGIN);
+    assert_eq!(list["secrets"][0]["approvals"][0]["browser"], id.as_str());
 
     // Un campo de usuario del mismo secreto: solo la aprobación.
     let pending = fill_in(addr, &sid, "user", "example-login");
@@ -1893,15 +1903,14 @@ async fn a_stale_key_is_sealed_again_once() {
     let tmp = tempfile::tempdir().unwrap();
     let (st, addr) = nido(tmp.path()).await;
     let keyed = Keyed::new(9);
-    let (_dev, _t, _id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    let (_dev, _t, id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    let at = nido::browser_secrets::Spot {
+        browser: &id,
+        origin: ORIGIN,
+        kind: nido::browser_secrets::Kind::Password,
+    };
     st.browser_secrets
-        .create(
-            "example-login",
-            VALUE,
-            ORIGIN,
-            nido::browser_secrets::Kind::Password,
-            1,
-        )
+        .create("example-login", VALUE, at, 1)
         .unwrap();
     let sid = session(&st, "deploy").await;
     keyed.stale.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -1927,7 +1936,8 @@ async fn a_stale_key_is_sealed_again_once() {
 }
 
 /// La sesión en A y el navegador en B: A pregunta y sella con la clave que le da B; B solo pasa
-/// el sobre (con el id que eligió A) y nunca guarda nada.
+/// el sobre (con el id que eligió A), nunca ve el valor y no guarda nada. Y la extensión cambia
+/// de clave entre medias: el primer sobre da `secret_key_stale` y el segundo vale.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
     let _limit = nido::watchdog::limit(Duration::from_secs(120));
@@ -1951,20 +1961,44 @@ async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
         st.group.add_member(&ma.id, &ma.key, &ma.name);
         st.group.add_member(&mb.id, &mb.key, &mb.name);
     }
+    // Todo lo que pasa entre los equipos (ida y vuelta), y la clave de otra conexión en las dos
+    // primeras `browser_secret_key`: la extensión «cambió de clave» entre medias.
     let methods = Arc::new(Mutex::new(Vec::<String>::new()));
-    let link =
-        |to: Arc<AppState>, from: Member, methods: Arc<Mutex<Vec<String>>>| -> server::PeerLink {
-            Box::new(move |_m: Member, method: String, params: Value| {
-                let (to, from, methods) = (to.clone(), from.clone(), methods.clone());
-                Box::pin(async move {
-                    methods.lock().unwrap().push(method.clone());
-                    let params = serde_json::from_str(&params.to_string()).unwrap();
-                    nido::mcp_api::peer_call(&to, &from, &method, params).await
-                })
+    let traffic = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fake_keys = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let other_key = Keyed::new(99).hello_key();
+    let link = |to: Arc<AppState>, from: Member| -> server::PeerLink {
+        let (methods, traffic) = (methods.clone(), traffic.clone());
+        let (fake_keys, other_key) = (fake_keys.clone(), other_key.clone());
+        Box::new(move |_m: Member, method: String, params: Value| {
+            let (to, from) = (to.clone(), from.clone());
+            let (methods, traffic) = (methods.clone(), traffic.clone());
+            let (fake_keys, other_key) = (fake_keys.clone(), other_key.clone());
+            Box::pin(async move {
+                methods.lock().unwrap().push(method.clone());
+                traffic.lock().unwrap().push(params.to_string());
+                let params = serde_json::from_str(&params.to_string()).unwrap();
+                let mut r = nido::mcp_api::peer_call(&to, &from, &method, params).await;
+                let swap = method == "browser_secret_key"
+                    && fake_keys
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |n| n.checked_sub(1),
+                        )
+                        .is_ok();
+                if swap {
+                    let mut k = other_key.clone();
+                    k["paired_at"] = r.as_ref().unwrap()["paired_at"].clone();
+                    r = Ok(k);
+                }
+                traffic.lock().unwrap().push(format!("{r:?}"));
+                r
             })
-        };
-    assert!(a.set_peer_link(link(b.clone(), ma.clone(), methods.clone())));
-    assert!(b.set_peer_link(link(a.clone(), mb.clone(), methods.clone())));
+        })
+    };
+    assert!(a.set_peer_link(link(b.clone(), ma.clone())));
+    assert!(b.set_peer_link(link(a.clone(), mb.clone())));
 
     let keyed = Keyed::new(10);
     let (_dev, _t, id, _tunnel, ext) = paired_with(&b, b_addr, true, Some(keyed.clone())).await;
@@ -1977,6 +2011,7 @@ async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
     let ask = asked(&a, &sid).await;
     assert_eq!(ask.browser.id, id);
     assert_eq!(ask.browser.machine, "equipo-b");
+    assert!(ask.browser.paired_at > 0);
     let (code, r) = answer_ask(
         a_addr,
         &tel,
@@ -1990,23 +2025,61 @@ async fn a_secret_goes_sealed_to_a_browser_on_another_machine() {
     assert_eq!(r["is_error"], false, "{r}");
     assert_eq!(opened(&keyed), vec![plain("example-login", "password")]);
     let f = fills(&ext);
-    assert_eq!(f.len(), 1);
-    assert!(nido::browser_secrets::SEALED_IDS.contains(&f[0]["id"].as_u64().unwrap()));
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0]["input"]["sealed"]["kid"], other_key["kid"]);
+    assert_eq!(f[1]["input"]["sealed"]["kid"], keyed.hello_key()["kid"]);
+    assert_ne!(f[0]["id"], f[1]["id"]);
+    for c in &f {
+        assert!(nido::browser_secrets::SEALED_IDS.contains(&c["id"].as_u64().unwrap()));
+        assert!(c["session"].as_str().unwrap().starts_with("a-id/"), "{c}");
+    }
+    let keys = methods
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| *m == "browser_secret_key")
+        .count();
+    assert_eq!(keys, 3, "la comprobación, el primer sobre y el segundo");
+    // B nunca vio el valor: ni por el enlace entre equipos ni en lo que mandó a la extensión.
+    let all = traffic.lock().unwrap().join("\n");
+    assert!(all.contains("fill_secret"), "{all}");
+    assert!(!all.contains(VALUE));
     assert!(
-        f[0]["session"].as_str().unwrap().starts_with("a-id/"),
-        "{}",
-        f[0]
-    );
-    assert!(
-        methods
+        !ext.seen
             .lock()
             .unwrap()
             .iter()
-            .any(|m| m == "browser_secret_key")
+            .any(|m| m.to_string().contains(VALUE))
     );
     // El secreto vive en A; B no guarda nada.
     assert_eq!(a.browser_secrets.list().len(), 1);
     assert!(b.browser_secrets.list().is_empty());
-    // Lo que pasó por el enlace entre equipos nunca llevó el valor: solo el sobre.
-    // (`methods` solo guarda los nombres; el sobre ya se comprobó arriba.)
+}
+
+/// Nadie contesta a tiempo: error, la pregunta desaparece, una respuesta tardía da 404 y no se
+/// guarda ni se escribe nada.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_nobody_answers_in_time() {
+    let _limit = nido::watchdog::limit(Duration::from_secs(120));
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, addr) = nido(tmp.path()).await;
+    let keyed = Keyed::new(11);
+    let (_dev, _t, _id, _tunnel, ext) = paired_with(&st, addr, true, Some(keyed.clone())).await;
+    let tel = phone(&st);
+    let (sid, _holder) = live_session(&st, "deploy").await;
+    st.browser_asks.set_wait(Duration::from_millis(500));
+    let pending = fill_in(addr, &sid, "pw", "example-login");
+    let ask = asked(&st, &sid).await;
+    let (code, r) = pending.await.unwrap();
+    assert_eq!(code, 408, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("no answer within"),
+        "{r}"
+    );
+    assert!(st.browser_asks.view_for(&sid).is_none());
+    let late = json!({"ask": ask.id, "approve": true, "value": VALUE});
+    let (code, r) = answer_ask(addr, &tel, &sid, late).await;
+    assert_eq!(code, 404, "{r}");
+    assert!(st.browser_secrets.list().is_empty());
+    assert!(fills(&ext).is_empty());
 }

@@ -130,7 +130,7 @@ Con el `secret_target` ya comprobado:
 | El secreto existe y eso no está aprobado | Se pide **solo la aprobación**. |
 | El secreto no existe | Se pide **el valor y la aprobación**. |
 | El usuario rechaza | Error: `the user did not approve «github» for https://login.example.com`. |
-| Nadie contesta en 15 min | Error: `nobody answered in 15 minutes`. |
+| Nadie contesta en 15 min | Error: `no answer within 15 minutes`. |
 | No hay teléfono ni web emparejados | Error, sin preguntar (como `secret`). |
 
 - Una pregunta en curso por sesión. Si en este equipo ya hay otra en curso para el mismo
