@@ -129,6 +129,27 @@ Cómo funciona:
   su propio token, y `nido phones rm` lo deja fuera en el momento.
 - **En casa**, si nido escucha en la LAN, el móvil puede ir directo, por el mismo canal cifrado.
 
+### Manejar un navegador (nido-chrome)
+
+Las sesiones de Claude del grupo pueden manejar uno o varios Chrome (o Edge, Brave…) con la
+extensión nido-chrome (id `hdhakgigeopmjfmcnnnebkhgdplffnbi`): abrir pestañas, navegar, leer la
+página, hacer clic, escribir, capturar la pantalla. El navegador no necesita nido en su equipo: se
+empareja y conecta como la web, por el mismo canal cifrado (directo a un nido de su equipo o su
+red, o por el hub).
+
+```sh
+nido browser pair --name Casa    # código para pegar en las opciones de la extensión (10 minutos, una vez)
+nido browser ls                  # los navegadores del grupo, conectados o no
+nido browser rename <id> <nombre>  # `nido browser rm <id>` quita uno
+nido mcp-browser on              # las sesiones que arranquen desde ahora tienen sus herramientas; `off` (lo normal)
+```
+
+Un navegador emparejado solo puede usar su WebSocket (`/api/v1/browser`): cualquier otra ruta de
+la API contesta 403. Las sesiones tienen las herramientas de la extensión como
+`mcp__nido-browser__…` (Claude Code pide permiso como con cualquier otra), y además
+`list_connected_browsers`, `select_browser` y `switch_browser`; un navegador emparejado en otro
+equipo del grupo funciona igual.
+
 ### Varios equipos
 
 ```sh
