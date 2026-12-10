@@ -827,6 +827,23 @@ impl AppState {
                 group.add_device(&k, &p.name);
             }
         }
+        // Un teléfono que se volvió a emparejar como navegador deja de ser dispositivo del grupo
+        // (`device_replaced`). Si se cortó a medias (antes de darlo de baja, o con la clave aún en
+        // `phones.json`, que `Phones::load` ya quita), se termina aquí, con la rotación de siempre.
+        let stale: Vec<String> = {
+            let devices = group.snapshot().devices;
+            phones
+                .list()
+                .iter()
+                .filter(|p| !p.scope.is_full())
+                .filter(|p| devices.iter().any(|d| d.key == p.key && !d.removed))
+                .map(|p| p.key.clone())
+                .collect()
+        };
+        for key in stale {
+            let (_, rotated) = group.remove_device_rotating(&key);
+            said_rotated(rotated);
+        }
         let accounts = accounts::Accounts::new(&paths.home, &paths.data);
         let secrets_dir = paths.state.join("secrets");
         let outbox = Arc::new(crate::outbox::Outbox::new(
@@ -8286,6 +8303,35 @@ mod tests {
             json!({"error": "the board key could not be saved; try again"})
         );
         assert!(st.group.snapshot().keys.is_empty());
+    }
+
+    /// Un teléfono que se volvía a emparejar como navegador y se cortó a medias (la clave ya en
+    /// `browsers.json` y aún en `phones.json` y en el grupo): al arrancar sale de los
+    /// dispositivos del grupo, con la clave del tablero rotada.
+    #[tokio::test]
+    async fn a_phone_half_turned_into_a_browser_leaves_the_group_on_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = hub_state(tmp.path());
+        let phone = board_device(&st, 1);
+        let key = st.group.ensure_board_key().unwrap();
+        drop(st);
+        let data = tmp.path().join("data");
+        let mut browser: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join("phones.json")).unwrap()).unwrap();
+        browser[0]["id"] = "nuevo".into();
+        browser[0]["token"] = "otro".into();
+        browser[0]["scope"] = "browser".into();
+        std::fs::write(data.join("browsers.json"), browser.to_string()).unwrap();
+        let st = hub_state(tmp.path());
+        let g = st.group.snapshot();
+        assert!(
+            g.devices.iter().any(|d| d.key == phone.key && d.removed),
+            "{g:?}"
+        );
+        assert_ne!(st.group.board_keys().current().unwrap().kid, key.kid);
+        let phones = st.phones.lock().unwrap();
+        assert_eq!(phones.list().len(), 1);
+        assert!(!phones.list()[0].scope.is_full());
     }
 
     /// Si no se puede apuntar en su `Phone` qué claves se le dan, no se le da ninguna: tras un
