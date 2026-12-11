@@ -1585,14 +1585,27 @@ pub const MAX_BYTES_TOTAL: usize = 96 * 1024 * 1024;
 
 const TOO_MUCH: &str = "demasiados trabajos de navegador en curso desde ese equipo";
 
-/// Lo que ocupa (trabajos, subidas y bytes) lo de `prefix` (`<clave>:`), o todo con `""`.
+/// Lo que cuenta en bytes, como poco, cada trabajo acabado que se guarda: así su número también
+/// tiene tope, aunque sus resultados sean pequeños.
+const JOB_OVERHEAD: usize = 4096;
+
+/// Lo que ocupa lo de `prefix` (`<clave>:`), o todo con `""`: los trabajos que siguen en marcha,
+/// las subidas y los bytes. Los trabajos acabados (se guardan `job_keep` por si hay que volver a
+/// pedir el resultado) solo cuentan en bytes: si contaran en el tope de trabajos, una sesión que
+/// hace más de `MAX_JOBS_PER_MACHINE` cosas en ese rato se quedaría sin poder seguir.
 fn held(b: &Browsers, prefix: &str) -> (usize, usize, usize) {
     let mut bytes = 0;
     let jobs = {
         let jobs = b.jobs.lock().expect("trabajos");
         jobs.iter()
             .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(_, j)| bytes += j.result.borrow().as_ref().map_or(0, |r| r.len()))
+            .filter(|(_, j)| match j.result.borrow().as_ref() {
+                Some(r) => {
+                    bytes += r.len().max(JOB_OVERHEAD);
+                    false
+                }
+                None => true,
+            })
             .count()
     };
     let puts = {
@@ -2284,9 +2297,20 @@ mod tests {
                 },
             );
         };
+        // En marcha (sin resultado): los que cuentan en el tope de trabajos.
+        let mut running = Vec::new();
         for i in 0..MAX_JOBS_PER_MACHINE {
             assert!(room(&b, &a, true, false, 0).is_ok());
-            job(&b, format!("A:{i}"), 10);
+            let (tx, rx) = watch::channel(None);
+            running.push(tx);
+            b.jobs.lock().unwrap().insert(
+                format!("A:{i}"),
+                Job {
+                    result: rx,
+                    cancel: Arc::default(),
+                    last: Instant::now(),
+                },
+            );
         }
         assert_eq!(room(&b, &a, true, false, 0).unwrap_err().0, 429);
         assert!(room(&b, &other, true, false, 0).is_ok());
@@ -2304,6 +2328,51 @@ mod tests {
         assert!(room(&b, &other, false, false, MAX_BYTES_PER_MACHINE).is_err());
         job(&b, "C:big".into(), MAX_BYTES_TOTAL - 100);
         assert!(room(&b, &member("D"), true, false, 1000).is_err());
+    }
+
+    /// El tope de trabajos es de los que siguen en marcha: los acabados (que se guardan un rato
+    /// por si hay que volver a pedir el resultado) no lo llenan, o una sesión que hace más de 16
+    /// cosas en el navegador de otro equipo en dos minutos se quedaría parada.
+    #[test]
+    fn finished_jobs_do_not_fill_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Browsers::load(dir.path().join("browser_tools.json"));
+        let a = Member {
+            id: "A".into(),
+            key: "A".into(),
+            name: "A".into(),
+            at: 0,
+            removed: false,
+        };
+        for i in 0..MAX_JOBS_PER_MACHINE * 4 {
+            assert!(room(&b, &a, true, false, 0).is_ok(), "trabajo {i}");
+            let (tx, rx) = watch::channel(Some(Arc::new(vec![0u8; 10])));
+            drop(tx);
+            b.jobs.lock().unwrap().insert(
+                format!("A:done{i}"),
+                Job {
+                    result: rx,
+                    cancel: Arc::default(),
+                    last: Instant::now(),
+                },
+            );
+        }
+        // Los que siguen en marcha sí tienen tope.
+        let mut senders = Vec::new();
+        for i in 0..MAX_JOBS_PER_MACHINE {
+            assert!(room(&b, &a, true, false, 0).is_ok());
+            let (tx, rx) = watch::channel(None);
+            senders.push(tx);
+            b.jobs.lock().unwrap().insert(
+                format!("A:run{i}"),
+                Job {
+                    result: rx,
+                    cancel: Arc::default(),
+                    last: Instant::now(),
+                },
+            );
+        }
+        assert_eq!(room(&b, &a, true, false, 0).unwrap_err().0, 429);
     }
 
     /// Un `browser_tools.json` de otro formato (el de una versión anterior de la rama, una sola
