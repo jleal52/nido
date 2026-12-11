@@ -855,6 +855,8 @@ pub trait Host: Send + Sync + 'static {
     fn device_replaced(&self, _old: &Phone, _now: Scope) {}
     /// Se acaba de emparejar una extensión de navegador (`Scope::Browser`): se cuenta al grupo.
     fn browser_paired(&self, _phone: &Phone) {}
+    /// Se acaba de emparejar un teléfono o una web (`MODE_PAIR`, `MODE_PAIR_WEB`).
+    fn device_paired(&self, _phone: &Phone) {}
     /// Lo mismo, pero esperando a que se lo hayan contado (al emparejar: el dispositivo recibe la
     /// lista de equipos y puede ir a cualquiera en el momento).
     fn sync_group_now(
@@ -991,6 +993,7 @@ async fn pair<H: Host>(host: &H, pattern: &'static str, msg1: &[u8], tx: &mpsc::
         host.browser_paired(&phone);
     } else {
         eprintln!("nido: teléfono emparejado: {}", phone.name);
+        host.device_paired(&phone);
         if let Some(g) = host.group() {
             g.add_device(&key, &phone.name);
             let _ = tokio::time::timeout(Duration::from_secs(10), host.sync_group_now()).await;
@@ -1630,6 +1633,8 @@ mod tests {
         replaced: Mutex<Vec<String>>,
         /// La cuenta del hub que se da a los dispositivos.
         account: Mutex<Option<serde_json::Value>>,
+        /// Los avisos de dispositivo emparejado («dispositivo: <nombre>»).
+        events: Mutex<Vec<String>>,
     }
 
     impl Host for TestHost {
@@ -1657,6 +1662,13 @@ mod tests {
         fn device_replaced(&self, old: &super::Phone, _now: Scope) {
             self.replaced.lock().unwrap().push(old.id.clone());
         }
+        fn device_paired(&self, phone: &super::Phone) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("dispositivo: {}", phone.name));
+        }
+
         fn account(&self) -> Option<serde_json::Value> {
             self.account.lock().unwrap().clone()
         }
@@ -1688,6 +1700,7 @@ mod tests {
             group: None,
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }
@@ -1718,6 +1731,7 @@ mod tests {
             group: Some(g),
             replays: PeerReplays::since(started),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }
@@ -1923,6 +1937,7 @@ mod tests {
             group: None,
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         });
         let server_key = host.id.public.to_vec();
@@ -2218,6 +2233,12 @@ mod tests {
             32
         );
         assert!(host.phones.lock().unwrap().token_ok(&token));
+        // Y se avisa (que una sesión no empareje un teléfono sin que se sepa).
+        let paired = host.phones.lock().unwrap().list()[0].name.clone();
+        assert_eq!(
+            *host.events.lock().unwrap(),
+            vec![format!("dispositivo: {paired}")]
+        );
         // De un solo uso.
         assert!(Phone::new().pair(&host, &server_key, &psk).await.is_none());
 
@@ -2667,6 +2688,7 @@ mod tests {
                 name: "Colado".into(),
                 at: later,
                 removed: false,
+                machine: String::new(),
             }],
             keys: vec![crate::group::BoardKey::generate(later).unwrap()],
             browsers: vec![],
@@ -2715,6 +2737,7 @@ mod tests {
                 .is_empty()
         );
 
+        g.take_arrivals();
         g.invite("https://hub.ejemplo", "yo-id");
         let secret = g.current_invite().unwrap();
         let hello = serde_json::json!({"id": "viejo-id", "name": "Viejo", "state": empty});
@@ -2729,6 +2752,11 @@ mod tests {
         let joined: crate::group::State =
             serde_json::from_slice(&dial.finish(&reply).unwrap()).unwrap();
         assert!(joined.keys.iter().any(|k| k.kid == ours.kid), "al unirse");
+        // Se avisa de él una vez (lo que trae su estado y su alta, juntos).
+        assert_eq!(
+            g.take_arrivals(),
+            vec![crate::group::Arrival::Member("Viejo".into())]
+        );
         assert!(
             g.snapshot()
                 .member_by_key(&B64.encode(viejo.public))
@@ -2760,6 +2788,7 @@ mod tests {
             group: Some(g),
             replays: PeerReplays::default(),
             replaced: Default::default(),
+            events: Default::default(),
             account: Default::default(),
         })
     }

@@ -121,6 +121,8 @@ struct Conn {
     generation: u64,
     out: mpsc::UnboundedSender<Out>,
     pending: Pending,
+    /// La clave para los secretos de esta conexión (la del `hello`; ver `browser_secrets.rs`).
+    secret_key: Option<crate::browser_secrets::SecretKey>,
 }
 
 /// Un trabajo para otro equipo (`browser_call`, `browser_tools`): su resultado, cuando lo hay,
@@ -284,6 +286,16 @@ impl Browsers {
         self.conns.lock().expect("conexiones").contains_key(id)
     }
 
+    /// La clave para los secretos de la conexión del navegador `id`: `None` si no está
+    /// conectado; `Some(None)` si su extensión no mandó ninguna (o no valía).
+    pub fn secret_key(&self, id: &str) -> Option<Option<crate::browser_secrets::SecretKey>> {
+        self.conns
+            .lock()
+            .expect("conexiones")
+            .get(id)
+            .map(|c| c.secret_key.clone())
+    }
+
     /// Avisa de cada cambio de lo conectado.
     pub fn watch_connected(&self) -> watch::Receiver<u64> {
         self.connected_rev.subscribe()
@@ -390,15 +402,37 @@ impl Browsers {
         input: Value,
         cancel: &Notify,
     ) -> CallResult {
+        self.call_local_as(browser, session, session_name, tool, input, cancel, None)
+            .await
+    }
+
+    /// Como `call_local`, con el id del `tool_call` que se pida (el de un sobre sellado: ver
+    /// `browser_secrets::SEALED_IDS`). Si ya hay una llamada en curso con ese id, falla.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_local_as(
+        &self,
+        browser: &str,
+        session: &str,
+        session_name: &str,
+        tool: &str,
+        input: Value,
+        cancel: &Notify,
+        call_id: Option<u64>,
+    ) -> CallResult {
         let wait = deadline(&self.timings(), tool, &input);
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = call_id.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         let (out, pending) = {
             let conns = self.conns.lock().expect("conexiones");
             let Some(c) = conns.get(browser) else {
                 return Err(not_connected(browser));
             };
-            c.pending.lock().expect("pendientes").insert(id, tx);
+            let mut p = c.pending.lock().expect("pendientes");
+            if p.contains_key(&id) {
+                return Err(fail(StatusCode::CONFLICT, "ya hay una llamada con ese id"));
+            }
+            p.insert(id, tx);
+            drop(p);
             (c.out.clone(), c.pending.clone())
         };
         let mut guard = CallGuard {
@@ -545,6 +579,12 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
             .await;
         return;
     }
+    let secret_key = hello
+        .get("secret_key")
+        .and_then(crate::browser_secrets::SecretKey::parse);
+    if hello.get("secret_key").is_some() && secret_key.is_none() {
+        eprintln!("nido: la clave para secretos del navegador {id} no vale; sin secretos");
+    }
     let version: String = hello
         .get("version")
         .and_then(Value::as_str)
@@ -591,6 +631,7 @@ async fn run(st: Arc<AppState>, socket: WebSocket, id: String) {
                 generation,
                 out: out_tx,
                 pending: pending.clone(),
+                secret_key,
             },
         ) {
             let _ = old.out.send(Out::Replaced);
@@ -1229,18 +1270,34 @@ pub async fn call_on(
     input: Value,
     cancel: &Notify,
 ) -> CallResult {
+    call_on_as(st, target, session, tool, input, cancel, None).await
+}
+
+/// Como `call_on`, con el id del `tool_call` (el de un sobre sellado): aquí o en el equipo del
+/// navegador (`call_id` en `browser_call`).
+#[allow(clippy::too_many_arguments)]
+pub async fn call_on_as(
+    st: &AppState,
+    target: &Listed,
+    session: &crate::registry::Session,
+    tool: &str,
+    input: Value,
+    cancel: &Notify,
+    call_id: Option<u64>,
+) -> CallResult {
     let me = Machine::of(st);
     st.browsers.note_used(&session.id, &target.machine_key);
     if target.machine_key == st.group.own_key {
         return st
             .browsers
-            .call_local(
+            .call_local_as(
                 &target.id,
                 &me.address(&session.id),
                 &session.name,
                 tool,
                 input,
                 cancel,
+                call_id,
             )
             .await;
     }
@@ -1251,7 +1308,10 @@ pub async fn call_on(
         ));
     };
     let wait = deadline(&st.browsers.timings(), tool, &input);
-    remote_call(st, m, &target.id, session, tool, input, cancel, wait).await
+    remote_call(
+        st, m, &target.id, session, tool, input, cancel, wait, call_id,
+    )
+    .await
 }
 
 /// Una llamada a un navegador de otro equipo, en un trabajo (ver el diseño): la entrada grande en
@@ -1267,6 +1327,7 @@ async fn remote_call(
     input: Value,
     cancel: &Notify,
     wait: Duration,
+    call_id: Option<u64>,
 ) -> CallResult {
     let job = new_job_id();
     let raw = serde_json::to_vec(&input).unwrap_or_default();
@@ -1285,6 +1346,9 @@ async fn remote_call(
     };
     let mut params = json!({"job": job, "browser_id": browser, "session": session.id,
         "session_name": session.name, "tool": tool});
+    if let Some(id) = call_id {
+        params["call_id"] = id.into();
+    }
     if raw.len() > INLINE_MAX {
         let upload = async {
             for (i, piece) in raw.chunks(CHUNK).enumerate() {
@@ -1447,6 +1511,32 @@ pub async fn peer_call(
         }).collect::<Vec<_>>()}),
         ),
         "browser_tools" => peer_tools(st, member, params),
+        // La clave de la conexión de un navegador de aquí, para sellarle un secreto.
+        "browser_secret_key" => {
+            let id = params
+                .get("browser_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match (
+                st.browsers.secret_key(id),
+                crate::browser_secrets::pairing(st, id),
+            ) {
+                // Con su identidad (la huella de su clave estática): la aprobación va ligada a
+                // ella, no a la clave de la conexión, que cambia.
+                (Some(Some(k)), Some((paired, identity))) => {
+                    let mut v = k.to_json();
+                    v["paired_at"] = paired.into();
+                    v["identity"] = identity.into();
+                    Ok(v)
+                }
+                (Some(None), _) => Err((
+                    409,
+                    "la extensión de este navegador no admite secretos (actualiza nido-chrome)"
+                        .into(),
+                )),
+                _ => Err((409, format!("el navegador {id} no está conectado"))),
+            }
+        }
         "browser_put" => peer_put(st, member, params),
         "browser_call" => peer_start(st, member, params).await,
         "browser_wait" => peer_wait_job(st, member, params).await,
@@ -1666,6 +1756,14 @@ async fn peer_start(st: &AppState, member: &Member, params: &Value) -> e2e::Peer
     // La sesión es del equipo que pide, por su id en el grupo: no lo que él diga.
     let session = format!("{}/{session_id}", member.id);
     let session_name = s("session_name");
+    // El id que eligió quien selló (ver `browser_secrets::SEALED_IDS`): nunca uno del contador.
+    let call_id = match params.get("call_id") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(id) if crate::browser_secrets::SEALED_IDS.contains(&id) => Some(id),
+            _ => return Err((400, "id de llamada no válido".into())),
+        },
+    };
     let (tx, rx) = watch::channel(None);
     let cancel = Arc::new(Notify::new());
     st.browsers.jobs.lock().expect("trabajos").insert(
@@ -1682,7 +1780,15 @@ async fn peer_start(st: &AppState, member: &Member, params: &Value) -> e2e::Peer
         let Some(st) = this else { return };
         let r = st
             .browsers
-            .call_local(&browser, &session, &session_name, &tool, input, &cancel)
+            .call_local_as(
+                &browser,
+                &session,
+                &session_name,
+                &tool,
+                input,
+                &cancel,
+                call_id,
+            )
             .await;
         let v = match r {
             Ok(v) => json!({"ok": v}),
@@ -1964,6 +2070,16 @@ pub async fn api_call(
     } else {
         req.input
     };
+    // Las de los secretos son de nido: la sesión no las manda a la extensión (ver
+    // `browser_secrets.rs`). `fill_secret` es la de nido.
+    if req.tool == "secret_target"
+        || (req.tool == "browser_batch" && crate::browser_secrets::mentions_internal(&input))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("«{}» no se puede llamar desde una sesión", req.tool),
+        );
+    }
     // Cancelable desde ya (mientras se busca el navegador, también); y fuera de `calls` al acabar
     // o si se corta la petición.
     let cancel = Arc::new(Notify::new());
@@ -1987,7 +2103,11 @@ pub async fn api_call(
         Ok(b) => b,
         Err(f) => return f.into_response(),
     };
-    let r = call_on(&st, &target, &session, &req.tool, input, &cancel).await;
+    let r = if req.tool == "fill_secret" {
+        crate::browser_secrets::fill(&st, &target, &session, input, &cancel).await
+    } else {
+        call_on(&st, &target, &session, &req.tool, input, &cancel).await
+    };
     match r {
         Ok(v) => Json(v).into_response(),
         Err(f) => f.into_response(),

@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.3"
+hkdf = "0.12"
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 libc = "0.2"
 portable-pty = "0.9"
@@ -31,6 +32,7 @@ unicode-normalization = "0.1"
 unicode-width = "0.2"
 vt100 = "0.18.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

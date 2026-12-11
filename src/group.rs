@@ -79,7 +79,65 @@ pub struct Device {
     pub at: u64,
     #[serde(default)]
     pub removed: bool,
+    /// El equipo en el que se emparejó (su clave, como `Member::key`), para el aviso de los
+    /// demás. Vacío si lo apuntó un nido de antes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine: String,
 }
+
+/// Algo que este equipo no conocía y le ha llegado del grupo (al juntar estados o al entrar un
+/// equipo con una invitación nuestra): se avisa al usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arrival {
+    /// Un equipo nuevo en el grupo: su nombre.
+    Member(String),
+    /// Un teléfono o una web: su nombre y el del equipo en el que se emparejó, si se sabe.
+    Device(String, Option<String>),
+}
+
+/// Los miembros vivos (menos este) y los dispositivos vivos de `st`.
+fn live_ids(st: &State, own_key: &str) -> (Vec<String>, Vec<String>) {
+    (
+        st.members
+            .iter()
+            .filter(|m| !m.removed && m.key != own_key)
+            .map(|m| m.id.clone())
+            .collect(),
+        st.devices
+            .iter()
+            .filter(|d| !d.removed)
+            .map(|d| d.key.clone())
+            .collect(),
+    )
+}
+
+/// Lo que hay vivo en `after` y no en `before` (de `live_ids`).
+fn arrivals(st: &State, before: &(Vec<String>, Vec<String>), own_key: &str) -> Vec<Arrival> {
+    let mut out: Vec<Arrival> = st
+        .members
+        .iter()
+        .filter(|m| !m.removed && m.key != own_key && !before.0.contains(&m.id))
+        .map(|m| Arrival::Member(m.name.clone()))
+        .collect();
+    out.extend(
+        st.devices
+            .iter()
+            .filter(|d| !d.removed && !before.1.contains(&d.key))
+            .map(|d| {
+                let machine = st
+                    .members
+                    .iter()
+                    .find(|m| !d.machine.is_empty() && m.key == d.machine)
+                    .map(|m| m.name.clone());
+                Arrival::Device(d.name.clone(), machine)
+            }),
+    );
+    out
+}
+
+/// Los ids de navegador de otro equipo que ya se han apuntado en el registro (una vez cada uno,
+/// no en cada sincronización).
+static IGNORED_BROWSERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Una clave del tablero de la cuenta (el llavero que comparten los equipos del grupo y que se
 /// da a sus dispositivos). Es secreta: no sale en `Debug`.
@@ -426,6 +484,18 @@ impl State {
             self.browsers.drain(..).map(|b| (b.id.clone(), b)).collect();
         for b in &other.browsers {
             match browsers.get(&b.id) {
+                // Un navegador no cambia de equipo: con el mismo id en otro, es otro que se hace
+                // pasar por él (le llegarían sus secretos). Se ignora, también si es una baja.
+                Some(cur) if cur.machine != b.machine => {
+                    let mut said = IGNORED_BROWSERS.lock().expect("navegadores ignorados");
+                    if !said.contains(&b.id) {
+                        said.push(b.id.clone());
+                        eprintln!(
+                            "nido: se ignora el navegador {} de otro equipo: ese id ya es de uno",
+                            b.id
+                        );
+                    }
+                }
                 Some(cur) if !newer(cur.at, cur.removed, b.at, b.removed) => {}
                 _ => {
                     browsers.insert(b.id.clone(), b.clone());
@@ -536,6 +606,8 @@ pub struct Group {
     rotation_said: Mutex<Option<Instant>>,
     /// Lo que se hace cuando este equipo sale del grupo (vaciar la copia del tablero).
     on_leave: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Lo que ha llegado del grupo y aún no se ha avisado (`take_arrivals`).
+    arrivals: Mutex<Vec<Arrival>>,
 }
 
 impl Group {
@@ -579,7 +651,14 @@ impl Group {
             many_live_said: Mutex::new(None),
             rotation_said: Mutex::new(None),
             on_leave: std::sync::OnceLock::new(),
+            arrivals: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Los equipos y dispositivos que han llegado del grupo desde la última vez, para avisar.
+    /// No cuenta lo que ya estaba al arrancar ni lo que se empareja aquí (`add_device`).
+    pub fn take_arrivals(&self) -> Vec<Arrival> {
+        std::mem::take(&mut *self.arrivals.lock().expect("llegadas"))
     }
 
     /// Lo que hay que hacer cuando este equipo sale del grupo: se llama al enterarse, con el
@@ -642,7 +721,13 @@ impl Group {
     /// Junta el estado de otro equipo; si cambió, lo guarda. Si a este equipo lo han sacado del
     /// grupo, se queda solo (con sus dispositivos, pero sin el llavero del tablero).
     pub fn merge(&self, other: &State) -> bool {
-        self.merge_if(other, |_| true)
+        self.merge_if(other, true, |_| true)
+    }
+
+    /// Como `merge`, sin apuntar lo que llega para avisar: al unirse este equipo a un grupo, se
+    /// avisa una vez de todo (ver `AppState::join_group`).
+    pub fn merge_joining(&self, other: &State) -> bool {
+        self.merge_if(other, false, |_| true)
     }
 
     /// Lo que se le cuenta a otro equipo (por su clave) al sincronizar: nada si no es del grupo;
@@ -666,17 +751,22 @@ impl Group {
     /// como la actual, y en la siguiente se llevaría el llavero. Volver es con una invitación
     /// nueva (`merge` desde `group_join`). Vale igual para quien llama y para quien contesta.
     pub fn merge_from(&self, key_b64: &str, other: &State) -> bool {
-        self.merge_if(other, |st| st.member_by_key(key_b64).is_some())
+        self.merge_if(other, true, |st| st.member_by_key(key_b64).is_some())
     }
 
-    fn merge_if(&self, other: &State, heard: impl FnOnce(&State) -> bool) -> bool {
+    fn merge_if(&self, other: &State, record: bool, heard: impl FnOnce(&State) -> bool) -> bool {
         let other = self.fitting_keys(other);
         let mut st = self.state.lock().expect("grupo");
         if !heard(&st) {
             return false;
         }
         let other = without_old_tombs(&st, other, now_ms());
+        let before = live_ids(&st, &self.own_key);
         let changed = st.merge(&other);
+        if changed && record {
+            let new = arrivals(&st, &before, &self.own_key);
+            self.arrivals.lock().expect("llegadas").extend(new);
+        }
         if changed {
             if st
                 .members
@@ -842,8 +932,16 @@ impl Group {
             .collect()
     }
 
+    /// Apunta un equipo que entra con una invitación nuestra. Si no estaba ya, se avisa
+    /// (`take_arrivals`).
     pub fn add_member(&self, id: &str, key_b64: &str, name: &str) {
         self.change(|st| {
+            if !st.members.iter().any(|m| m.id == id && !m.removed) && key_b64 != self.own_key {
+                self.arrivals
+                    .lock()
+                    .expect("llegadas")
+                    .push(Arrival::Member(clean(name)));
+            }
             st.members.retain(|m| m.id != id);
             st.members.push(Member {
                 id: id.into(),
@@ -920,6 +1018,7 @@ impl Group {
                 name: clean(name),
                 at: now_ms(),
                 removed: false,
+                machine: self.own_key.clone(),
             });
         });
     }
@@ -1590,6 +1689,7 @@ mod tests {
             name: key.into(),
             at,
             removed,
+            machine: String::new(),
         }
     }
 
@@ -2067,6 +2167,7 @@ mod tests {
                 name: "Firefox en el portátil de casa".into(),
                 at: now_ms(),
                 removed: i % 3 == 0,
+                machine: String::new(),
             });
         }
         for i in 0..8 {
@@ -2099,6 +2200,7 @@ mod tests {
                 name: "Firefox en el portátil de casa".into(),
                 at: now_ms(),
                 removed: false,
+                machine: String::new(),
             });
         }
         for i in 0..MAX_KEY_ENTRIES {
@@ -2638,6 +2740,104 @@ mod tests {
             browsers: vec![old],
             ..Default::default()
         }));
+    }
+
+    /// Lo que llega del grupo y no se conocía se apunta para avisar, una vez; lo de este equipo,
+    /// lo que ya estaba y lo que llega al unirse (`merge_joining`), no.
+    #[test]
+    fn arrivals_are_told_once() {
+        let now = now_ms();
+        let dir = tempfile::tempdir().unwrap();
+        let g = Group::load(dir.path().join("group.json"), [1u8; 32]);
+        g.add_device(&[3u8; 32], "tel de aquí");
+        let member = |id: &str, key: &str, name: &str, at| Member {
+            id: id.into(),
+            key: key.into(),
+            name: name.into(),
+            at,
+            removed: false,
+        };
+        let device = |key: &str, name: &str, machine: &str, removed| Device {
+            key: key.into(),
+            name: name.into(),
+            at: now,
+            removed,
+            machine: machine.into(),
+        };
+        let theirs = State {
+            members: vec![
+                member("yo", &g.own_key, "este", now),
+                member("m2", "k2", "mac", now),
+            ],
+            devices: vec![
+                device("d1", "tel", "k2", false),
+                device("d2", "web", "", false),
+                device("d3", "quitado", "k2", true),
+            ],
+            ..Default::default()
+        };
+        assert!(g.merge(&theirs));
+        assert_eq!(
+            g.take_arrivals(),
+            vec![
+                Arrival::Member("mac".into()),
+                Arrival::Device("tel".into(), Some("mac".into())),
+                Arrival::Device("web".into(), None),
+            ]
+        );
+        // Lo mismo otra vez (o más nuevo): ya se conocía.
+        let mut newer = theirs.clone();
+        newer.members[1].at = now + 1;
+        newer.members[1].name = "mac nuevo".into();
+        g.merge(&newer);
+        assert!(g.take_arrivals().is_empty());
+        // Al unirse a un grupo, nada por separado.
+        let joined = State {
+            members: vec![member("m3", "k3", "linux", now)],
+            ..Default::default()
+        };
+        assert!(g.merge_joining(&joined));
+        assert!(g.take_arrivals().is_empty());
+        // Ni al volver a cargarlo del disco.
+        let again = Group::load(dir.path().join("group.json"), [1u8; 32]);
+        assert!(again.take_arrivals().is_empty());
+        // Un equipo que entra con una invitación: una vez.
+        g.add_member("m4", "k4", "nuevo");
+        g.add_member("m4", "k4", "nuevo");
+        assert_eq!(g.take_arrivals(), vec![Arrival::Member("nuevo".into())]);
+    }
+
+    /// El id de un navegador no cambia de equipo al juntar estados: ni con una entrada más
+    /// nueva ni con una baja.
+    #[test]
+    fn a_browser_does_not_change_machine() {
+        let now = now_ms();
+        let entry = |machine: &str, at: u64, removed: bool| BrowserEntry {
+            id: "b1".into(),
+            machine: machine.into(),
+            name: "Chrome".into(),
+            at,
+            removed,
+        };
+        let mut mine = State {
+            browsers: vec![entry("equipo-a", now - DAY, false)],
+            ..Default::default()
+        };
+        for fake in [entry("equipo-b", now, false), entry("equipo-b", now, true)] {
+            let other = State {
+                browsers: vec![fake],
+                ..Default::default()
+            };
+            assert!(!mine.merge(&other));
+            assert_eq!(mine.browsers, vec![entry("equipo-a", now - DAY, false)]);
+        }
+        // Del mismo equipo, sí.
+        let other = State {
+            browsers: vec![entry("equipo-a", now, true)],
+            ..Default::default()
+        };
+        assert!(mine.merge(&other));
+        assert!(mine.browsers[0].removed);
     }
 
     #[test]

@@ -5486,8 +5486,15 @@ Compound command contains cd with write operation - manual approval required to 
         assert!(queue_shown(&real));
         assert_eq!(queue_count(&real), Some(2));
         assert!(!something_open(&real));
-        let all = vec!["antes".to_string(), "primer mensaje en cola".into(), "segundo mensaje".into()];
-        assert_eq!(queued_on_screen(&real, all), vec!["primer mensaje en cola", "segundo mensaje"]);
+        let all = vec![
+            "antes".to_string(),
+            "primer mensaje en cola".into(),
+            "segundo mensaje".into(),
+        ];
+        assert_eq!(
+            queued_on_screen(&real, all),
+            vec!["primer mensaje en cola", "segundo mensaje"]
+        );
         // Uno solo, como en la terminal de Windows.
         let one = format!(
             "⏺ Hecho a medias.\n\n❯\u{a0}ok, estoy en el cisco\n  ⎿  Queued · ctrl+x ctrl+s to send now\n\n✶ Orbiting… (5m 31s)\n\n{rule}\n❯\u{a0}Press up to edit queued messages\n{rule}\n  ⏵⏵ bypass permissions on"
