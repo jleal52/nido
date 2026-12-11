@@ -311,7 +311,8 @@ En el `hello`, la extensión manda:
    info=`"nido-secret-v1"`, L=32).
 4. AES-256-GCM con `key`, `nonce` aleatorio de 12 bytes y
    AAD = `"nido-secret-v1|" + browser_id + "|" + id` (`id`, el del `tool_call` de
-   `fill_secret`, en decimal).
+   `fill_secret`, en decimal). `browser_id` es el id que nido asigna al navegador y le manda
+   en el `welcome`, no el que la extensión se pone a sí misma en el `hello`.
 5. `ct` = el cifrado seguido de la etiqueta de 16 bytes (lo que dan WebCrypto y el crate
    `aes-gcm`).
 
