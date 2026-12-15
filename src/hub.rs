@@ -419,6 +419,27 @@ pub struct Hub {
     /// Cuántas escrituras del tablero (`board_put`, `board_del`) se han pedido: para que quien
     /// escribe mucho de una vez se pueda medir (`board_progress`).
     board_writes: AtomicU64,
+    /// Cada cuánto se hace ping al hub y cuánto silencio basta para dar la conexión por muerta.
+    keepalive: Mutex<Keepalive>,
+}
+
+/// Ver [`Hub::keepalive`].
+#[derive(Clone, Copy)]
+struct Keepalive {
+    ping: Duration,
+    /// Sin nada del hub en este tiempo (ni el pong de los pings), la conexión se da por muerta y
+    /// se vuelve a conectar: cuando la red cambia (otra wifi, el punto de acceso del móvil), la
+    /// conexión puede quedarse muda sin que nadie la cierre.
+    dead: Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            ping: Duration::from_secs(25),
+            dead: Duration::from_secs(70),
+        }
+    }
 }
 
 impl Hub {
@@ -442,7 +463,13 @@ impl Hub {
             sent: Default::default(),
             next_req: AtomicU64::new(1),
             board_writes: AtomicU64::new(0),
+            keepalive: Default::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_keepalive(&self, ping: Duration, dead: Duration) {
+        *self.keepalive.lock().expect("hub") = Keepalive { ping, dead };
     }
 
     /// Cambia el hub (o lo quita) y reconecta.
@@ -1231,82 +1258,101 @@ async fn run<H: e2e::Host>(
 
     // Cada móvil que llega por el hub: su canal cifrado, como por la LAN.
     let mut phones: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    let keep = *hub.keepalive.lock().expect("hub");
+    let mut ping = tokio::time::interval(keep.ping);
+    // Lo último que llegó del hub: si pasa `keep.dead` sin nada, la conexión está muerta. Cada
+    // envío tiene el mismo plazo: con la red caída, uno puede quedarse esperando sin fin.
+    let mut heard = tokio::time::Instant::now();
+    let send = async |tx: &mut futures_util::stream::SplitSink<Ws, Message>, m: Message| {
+        match tokio::time::timeout(keep.dead, tx.send(m)).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err(DEAD.to_owned()),
+        }
+    };
     loop {
         tokio::select! {
             _ = ping.tick() => {
-                tx.send(Message::Ping(Default::default())).await.map_err(|e| e.to_string())?;
+                if heard.elapsed() >= keep.dead {
+                    return Err(DEAD.into());
+                }
+                send(&mut tx, Message::Ping(Default::default())).await?;
             }
             m = out_rx.recv() => {
                 let Some(m) = m else { return Ok(()) };
-                tx.send(m).await.map_err(|e| e.to_string())?;
+                send(&mut tx, m).await?;
             }
             Some(c) = control_rx.recv() => {
                 // Un pedido que ya no hace falta (venció o nadie lo espera) no sale.
                 if hub.wanted(&c) {
-                    tx.send(Message::Text(c.text.into())).await.map_err(|e| e.to_string())?;
+                    send(&mut tx, Message::Text(c.text.into())).await?;
                 }
             }
-            msg = rx.next() => match msg {
-                Some(Ok(Message::Binary(b))) if b.len() >= 5 => {
-                    let conn = u32::from_be_bytes(b[1..5].try_into().expect("4 bytes"));
-                    match b[0] {
-                        FRAME_OPEN => {
-                            let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
-                            let (e2e_tx, mut e2e_rx) = mpsc::channel::<Vec<u8>>(64);
-                            phones.insert(conn, in_tx);
-                            tokio::spawn(e2e::serve(host.clone(), in_rx, e2e_tx));
-                            let out = out_tx.clone();
-                            tokio::spawn(async move {
-                                while let Some(m) = e2e_rx.recv().await {
-                                    if out.send(Message::Binary(frame(FRAME_DATA, conn, &m).into())).await.is_err() {
-                                        return;
+            msg = rx.next() => {
+                heard = tokio::time::Instant::now();
+                match msg {
+                    Some(Ok(Message::Binary(b))) if b.len() >= 5 => {
+                        let conn = u32::from_be_bytes(b[1..5].try_into().expect("4 bytes"));
+                        match b[0] {
+                            FRAME_OPEN => {
+                                let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+                                let (e2e_tx, mut e2e_rx) = mpsc::channel::<Vec<u8>>(64);
+                                phones.insert(conn, in_tx);
+                                tokio::spawn(e2e::serve(host.clone(), in_rx, e2e_tx));
+                                let out = out_tx.clone();
+                                tokio::spawn(async move {
+                                    while let Some(m) = e2e_rx.recv().await {
+                                        if out.send(Message::Binary(frame(FRAME_DATA, conn, &m).into())).await.is_err() {
+                                            return;
+                                        }
                                     }
+                                    let _ = out.send(Message::Binary(frame(FRAME_CLOSE, conn, &[]).into())).await;
+                                });
+                            }
+                            FRAME_DATA => {
+                                if let Some(p) = phones.get(&conn)
+                                    && p.send(b[5..].to_vec()).await.is_err()
+                                {
+                                    phones.remove(&conn);
                                 }
-                                let _ = out.send(Message::Binary(frame(FRAME_CLOSE, conn, &[]).into())).await;
-                            });
-                        }
-                        FRAME_DATA => {
-                            if let Some(p) = phones.get(&conn)
-                                && p.send(b[5..].to_vec()).await.is_err()
-                            {
+                            }
+                            FRAME_CLOSE => {
                                 phones.remove(&conn);
                             }
+                            _ => {}
                         }
-                        FRAME_CLOSE => {
-                            phones.remove(&conn);
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        if let Ok(Pushed { pushed: p }) = serde_json::from_str::<Pushed>(&t)
+                            && let Some(waiter) = hub.pending.lock().expect("avisos").remove(&p.req)
+                        {
+                            let r = if p.ok {
+                                Ok(())
+                            } else if p.gone {
+                                Err(PushError::Gone(p.error.unwrap_or_default()))
+                            } else {
+                                Err(PushError::Other(p.error.unwrap_or_default()))
+                            };
+                            let _ = waiter.send(r);
+                        } else if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&t) {
+                            // Cada uno dice si era suyo; lo que no conoce nadie se ignora.
+                            let _ = hub.voiced(&mut v)
+                                || hub.sessioned(&mut v)
+                                || hub.boarded(&mut v)
+                                || hub.board_noticed(&v)
+                                || hub.account(&v);
                         }
-                        _ => {}
                     }
+                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Err(e)) => return Err(e.to_string()),
+                    Some(Ok(_)) => {}
                 }
-                Some(Ok(Message::Text(t))) => {
-                    if let Ok(Pushed { pushed: p }) = serde_json::from_str::<Pushed>(&t)
-                        && let Some(waiter) = hub.pending.lock().expect("avisos").remove(&p.req)
-                    {
-                        let r = if p.ok {
-                            Ok(())
-                        } else if p.gone {
-                            Err(PushError::Gone(p.error.unwrap_or_default()))
-                        } else {
-                            Err(PushError::Other(p.error.unwrap_or_default()))
-                        };
-                        let _ = waiter.send(r);
-                    } else if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&t) {
-                        // Cada uno dice si era suyo; lo que no conoce nadie se ignora.
-                        let _ = hub.voiced(&mut v)
-                            || hub.sessioned(&mut v)
-                            || hub.boarded(&mut v)
-                            || hub.board_noticed(&v)
-                            || hub.account(&v);
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Err(e)) => return Err(e.to_string()),
-                Some(Ok(_)) => {}
             }
         }
     }
 }
+
+/// Por qué se corta una conexión con el hub que se ha quedado muda.
+const DEAD: &str = "el hub no contesta: se vuelve a conectar";
 
 fn frame(kind: u8, conn: u32, data: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(5 + data.len());
@@ -1492,6 +1538,35 @@ mod tests {
             .unwrap();
         hub.send_group(vec!["a".into()]);
         assert_eq!(rec.next("group").await["ids"], serde_json::json!(["a"]));
+    }
+
+    /// Una conexión que se queda muda (la red cambió y el hub ya no llega, sin que nadie la
+    /// cierre) se da por muerta y se vuelve a conectar: si no, nido se cree conectado y todo lo
+    /// que pide al hub se queda sin respuesta.
+    #[tokio::test]
+    async fn a_silent_hub_connection_is_dropped_and_redialed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = fake::recording(|_| None).await;
+        let hub = Hub::new(tmp.path().join("hub.json"));
+        hub.set_keepalive(Duration::from_millis(100), Duration::from_millis(500));
+        let host = Arc::new(fake::Host::new(tmp.path()));
+        fake::connect(&hub, host, rec.addr).await;
+        let mut rec = rec;
+        rec.next("pub").await;
+        let mut status = hub.status.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| s.connected))
+            .await
+            .unwrap()
+            .unwrap();
+        let before = hub.status.borrow().connections;
+        rec.tell(fake::Tell::Freeze);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            status.wait_for(|s| s.connected && s.connections > before),
+        )
+        .await
+        .expect("no volvió a conectar")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2550,6 +2625,9 @@ pub(crate) mod fake {
         Send(serde_json::Value),
         /// Que cuelgue (y espere a la siguiente conexión).
         Hangup,
+        /// Que deje la conexión abierta pero muda, como una red que se ha ido sin avisar: no lee
+        /// (ni contesta a los pings) ni cierra. Y que espere a la siguiente.
+        Freeze,
     }
 
     /// Un hub de mentira que graba lo que le manda el nido.
@@ -2624,6 +2702,7 @@ pub(crate) mod fake {
                 {
                     continue;
                 }
+                let mut frozen = false;
                 loop {
                     tokio::select! {
                         m = ws.next() => {
@@ -2655,11 +2734,22 @@ pub(crate) mod fake {
                                 let _ = ws.send(Message::Text(v.to_string().into())).await;
                             }
                             Some(Tell::Hangup) => break,
+                            Some(Tell::Freeze) => {
+                                frozen = true;
+                                break;
+                            }
                             None => return,
                         },
                     }
                 }
-                let _ = ws.close(None).await;
+                if frozen {
+                    tokio::spawn(async move {
+                        let _held = ws;
+                        std::future::pending::<()>().await;
+                    });
+                } else {
+                    let _ = ws.close(None).await;
+                }
             }
         });
         Recorder { addr, got, tell }
@@ -2694,6 +2784,16 @@ pub(crate) mod fake {
         phones: Mutex<e2e::Phones>,
     }
 
+    impl Host {
+        pub fn new(dir: &Path) -> Self {
+            Self {
+                id: e2e::Identity::load_or_create(&dir.join("nido.key")).unwrap(),
+                pairing: e2e::Pairing::default(),
+                phones: Mutex::new(e2e::Phones::load(dir.join("phones.json"))),
+            }
+        }
+    }
+
     impl e2e::Host for Host {
         fn identity(&self) -> &e2e::Identity {
             &self.id
@@ -2715,12 +2815,7 @@ pub(crate) mod fake {
     /// Un nido (con su configuración en `dir`) conectado al hub de mentira de `addr`.
     pub async fn nido(dir: &Path, addr: std::net::SocketAddr) -> Arc<Hub> {
         let hub = Hub::new(dir.join("hub.json"));
-        let host = Arc::new(Host {
-            id: e2e::Identity::load_or_create(&dir.join("nido.key")).unwrap(),
-            pairing: e2e::Pairing::default(),
-            phones: Mutex::new(e2e::Phones::load(dir.join("phones.json"))),
-        });
-        connect(&hub, host, addr).await;
+        connect(&hub, Arc::new(Host::new(dir)), addr).await;
         hub
     }
 
